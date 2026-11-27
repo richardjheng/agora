@@ -205,34 +205,209 @@ def call_error(message: str, result, *texts: str, **kwargs) -> CallError:
 
 CLAUDE_TOOL_ACTIONS = {"Bash": "command", "WebFetch": "read_url", "WebSearch": "web_search", "Read": "read_file",
                        "Edit": "write_file", "Write": "write_file", "MultiEdit": "write_file", "NotebookEdit": "write_file"}
-TOOL_KEYS = ("file_path", "path", "AbsolutePath", "TargetFile", "notebook_path", "command", "CommandLine",
+TOOL_KEYS = ("file_path", "path", "Path", "AbsolutePath", "TargetFile", "notebook_path", "command", "CommandLine",
              "pattern", "Query", "query", "url", "Url", "SearchPath")
+AGY_ACTION_ALIASES = {
+    "command": ("run_command",),
+}
+_AGY_NON_TOOL_STEPS = {"agent_response", "subagent", "thinking", "thought", "user_message", "system"}
+_AGY_DENIED_STATES = {"DENIED", "REJECTED", "ERROR", "FAILED", "CANCELLED", "CANCELED"}
+_AGY_PENDING_STATES = {"PENDING", "WAITING", "AWAITING_APPROVAL", "REQUIRES_APPROVAL"}
+_AGY_COMPLETED_STATES = {"COMPLETE", "COMPLETED", "SUCCESS", "SUCCEEDED", "DONE"}
 
 
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (name or "").lower())
 
 
+def _build_agy_alias_groups() -> Dict[str, set]:
+    groups: Dict[str, set] = {}
+    for canonical_action, aliases in AGY_ACTION_ALIASES.items():
+        members = {_norm(canonical_action), *(_norm(a) for a in aliases)} - {""}
+        for member in members:
+            groups.setdefault(member, set()).update(members)
+    return groups
+
+
+_AGY_ALIAS_GROUPS = _build_agy_alias_groups()
+
+
+def _agy_action_names(*raw_names: Optional[str]) -> set:
+    names = {_norm(n) for n in raw_names if n} - {""}
+    expanded = set(names)
+    for n in names:
+        expanded.update(_AGY_ALIAS_GROUPS.get(n, ()))
+    return expanded
+
+
+def _param_value(params: dict, keys: tuple = TOOL_KEYS) -> str:
+    if not isinstance(params, dict) or not params:
+        return ""
+    lower = {}
+    for k, v in params.items():
+        if isinstance(k, str) and v and str(v).strip():
+            lower.setdefault(k.lower(), v)
+    for k in keys:
+        if k in params and params[k] and str(params[k]).strip():
+            return str(params[k])
+        lk = k.lower()
+        if lk in lower:
+            return str(lower[lk])
+    return ""
+
+
 def tool_target(params: dict, keys: tuple = TOOL_KEYS) -> Optional[str]:
-    value = next((str(params[k]) for k in keys if isinstance(params, dict) and params.get(k)), "")
-    value = " ".join(value.split())
+    value = " ".join(_param_value(params, keys).split())
     return (value[:200] + ("…" if len(value) > 200 else "")) or None
 
 
-def agy_denials(denied: list, steps: list) -> list:
-    """優先採用拒絕事件明示的目標，否則從最近一次同名工具步驟推定。"""
+def _extract_agy_step_params(step: dict) -> dict:
+    """從 step_update 取出工具參數 dict；支援巢狀 parameters/arguments/args/input 或直接掛載的欄位。"""
+    tool_info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+    for container in (tool_info, step):
+        for field in ("parameters", "arguments", "args", "input"):
+            raw = container.get(field)
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except json.JSONDecodeError:
+                    raw = None
+            if isinstance(raw, dict) and raw:
+                return raw
     keys = ("target", *TOOL_KEYS)
-    out = []
+    for container in (tool_info, step):
+        if container and tool_target(container, keys):
+            return container
+    return {}
+
+
+def collect_agy_step(steps: list, e: dict):
+    """從 Antigravity 串流事件收集工具步驟（含狀態與 step_id），供被拒時推定目標。"""
+    if not isinstance(e, dict) or e.get("event") != "step_update":
+        return
+    step = e.get("step_update")
+    if not isinstance(step, dict):
+        return
+    step_type = str(step.get("step_type") or "").lower()
+    if step_type in _AGY_NON_TOOL_STEPS:
+        return
+    tool_info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+    name = (step.get("tool_name") or tool_info.get("tool_name") or tool_info.get("name")
+            or step.get("name") or step.get("action") or step.get("display_name") or "")
+    params = _extract_agy_step_params(step)
+    if step_type != "tool" and not (name and (tool_info or params)):
+        return
+    state = str(step.get("state") or tool_info.get("state") or "").upper()
+    step_id = step.get("step_id") or step.get("id") or tool_info.get("step_id") or tool_info.get("id")
+    if not name and not params and step_id in (None, ""):
+        return
+    steps.append({
+        "name": str(name),
+        "params": params,
+        "state": state,
+        "step_id": str(step_id) if step_id not in (None, "") else None,
+    })
+
+
+def _collapse_agy_steps(steps: list) -> list:
+    collapsed = []
+    by_id: Dict[str, dict] = {}
+    for raw in steps or []:
+        if isinstance(raw, dict):
+            sid = raw.get("step_id")
+            entry = {
+                "name": str(raw.get("name") or raw.get("tool_name") or ""),
+                "params": raw.get("params") if isinstance(raw.get("params"), dict) else {},
+                "state": str(raw.get("state") or "").upper(),
+                "step_id": str(sid) if sid not in (None, "") else None,
+            }
+        elif isinstance(raw, (tuple, list)) and len(raw) == 2:
+            entry = {
+                "name": str(raw[0] or ""),
+                "params": raw[1] if isinstance(raw[1], dict) else {},
+                "state": "",
+                "step_id": None,
+            }
+        elif isinstance(raw, (tuple, list)) and len(raw) >= 3:
+            entry = {
+                "name": str(raw[1] or ""),
+                "params": raw[2] if isinstance(raw[2], dict) else {},
+                "state": str(raw[0] or "").upper(),
+                "step_id": None,
+            }
+        else:
+            continue
+        sid = entry["step_id"]
+        if sid and sid in by_id:
+            prev = by_id[sid]
+            if entry["name"]:
+                prev["name"] = entry["name"]
+            if entry["params"]:
+                prev["params"] = entry["params"]
+            if entry["state"]:
+                prev["state"] = entry["state"]
+        else:
+            collapsed.append(entry)
+            if sid:
+                by_id[sid] = entry
+    return collapsed
+
+
+def _infer_agy_target(d: dict, collapsed_steps: list, keys: tuple, peer_inferred_count: int) -> Optional[str]:
+    denial_step_id = d.get("step_id") or d.get("id")
+    if denial_step_id not in (None, ""):
+        sid = str(denial_step_id)
+        for s in reversed(collapsed_steps):
+            if s["step_id"] == sid:
+                target = tool_target(redact(s["params"]), keys)
+                if target:
+                    return target
+    names = _agy_action_names(d.get("action"), d.get("display_name"))
+    if not names:
+        return None
+    candidates = []
+    for s in collapsed_steps:
+        if _norm(s["name"]) not in names or s["state"] in _AGY_COMPLETED_STATES:
+            continue
+        target = tool_target(redact(s["params"]), keys)
+        if target:
+            candidates.append((s, target))
+    if not candidates:
+        return None
+    for tier_states in (_AGY_DENIED_STATES, _AGY_PENDING_STATES):
+        tier = [(s, t) for s, t in candidates if s["state"] in tier_states]
+        if tier:
+            targets = {t for _, t in tier}
+            return next(iter(targets)) if len(targets) == 1 and peer_inferred_count == 1 else None
+    if peer_inferred_count > 1:
+        return None
+    id_targets = {t for s, t in candidates if s["step_id"]}
+    if len(id_targets) > 1:
+        return None
+    return candidates[-1][1]
+
+
+def agy_denials(denied: list, steps: list) -> list:
+    """優先採用拒絕事件明示的目標，否則在無歧義時從同名／別名工具步驟推定。"""
+    keys = ("target", *TOOL_KEYS)
+    collapsed = _collapse_agy_steps(steps)
+    entries = []
+    unexplicit_names = []
     for d in denied or []:
         if not isinstance(d, dict):
             continue
         fields = redact(d)
         target = tool_target(fields, keys) or tool_target(fields.get("parameters"), keys)
+        names = frozenset(_agy_action_names(d.get("action"), d.get("display_name")))
+        if not target and names:
+            unexplicit_names.append(names)
+        entries.append((d, fields, target, names))
+    out = []
+    for d, fields, target, names in entries:
         inferred = False
         if not target:
-            names = {_norm(d.get("action")), _norm(d.get("display_name"))} - {""}
-            step = next((params for name, params in reversed(steps) if _norm(name) in names), None)
-            target = tool_target(redact(step), keys)
+            peer_count = sum(1 for other in unexplicit_names if other & names) if names else 0
+            target = _infer_agy_target(d, collapsed, keys, peer_count)
             inferred = bool(target)
         out.append({"action": fields.get("action") or fields.get("display_name") or "unknown",
                     "target": f"推定目標：{target}" if inferred else target,
@@ -298,7 +473,7 @@ class Live:
 
 
 def describe_tool(name: str, params: dict, workspace: Path) -> str:
-    value = next((str(params[k]) for k in TOOL_KEYS if params.get(k)), "")
+    value = _param_value(params, TOOL_KEYS)
     try:
         value = Path(value).resolve().relative_to(workspace.resolve()).as_posix() if Path(value).is_absolute() else value
     except (ValueError, OSError):
@@ -761,15 +936,11 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
             cmd += ["--model", opts["model"]]
         if opts.get("effort"):
             cmd += ["--effort", opts["effort"]]
-        steps = []   # 這輪的工具動作（名稱, 參數），被拒時用來找出目標
+        steps = []   # 這輪的工具動作（名稱、參數、狀態、step_id），被拒時用來找出目標
 
         def on_event(e):
             stats.event(e)
-            step = e.get("step_update") or {}
-            if e.get("event") == "step_update" and step.get("step_type") == "tool":
-                params = (step.get("tool_info") or {}).get("parameters")
-                if isinstance(params, dict) and params:
-                    steps.append((step.get("tool_name") or "", params))
+            collect_agy_step(steps, e)
             if live:
                 antigravity_event(live, e)
 
@@ -795,8 +966,11 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
             error = type(exc)(str(failure))
             error.diagnostics = failure.diagnostics
             raise error from None
+        collect_from_events = not steps
         for e in events:
             stats.event(e)   # 也支援非串流 JSON fallback；重播不增加計數
+            if collect_from_events:
+                collect_agy_step(steps, e)
         result = next((e["result"] for e in reversed(events) if e.get("event") == "result" and e.get("result")),
                       events[-1])
         reply = (result.get("response") or "").strip()

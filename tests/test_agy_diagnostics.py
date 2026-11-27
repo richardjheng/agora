@@ -209,6 +209,150 @@ class TestAgyDiagnostics(unittest.TestCase):
         self.assertIsNone(error.denials[0]["target"])
         self.assertFalse(error.denials[0]["target_inferred"])
 
+    def fail_stream(self, stream_events):
+        events = parties._RunEvents(stream_events)
+        events.exit_code = 1
+
+        def run(cmd, workspace, stdin_text, timeout, on_event=None, extra_env=None):
+            for event in stream_events:
+                if on_event:
+                    on_event(event)
+            return events, ""
+
+        with patch.object(parties, "_run", side_effect=run), self.assertRaises(parties.CallError) as caught:
+            parties.call_antigravity("prompt", None, {}, True, self.workspace, 3, self.root)
+        return caught.exception
+
+    def test_fixture_command_and_read_file_denials_infer_targets(self):
+        fixture_path = Path(__file__).resolve().parent / "fixtures" / "agy_denial_streams.json"
+        fixtures = json.loads(fixture_path.read_text(encoding="utf-8"))
+
+        cmd_error = self.fail_stream(fixtures["command_denied"])
+        self.assertEqual(cmd_error.kind, "denied")
+        self.assertEqual(cmd_error.denials, [{
+            "action": "command",
+            "target": "推定目標：git push origin main",
+            "target_inferred": True,
+        }])
+
+        read_error = self.fail_stream(fixtures["read_file_denied_after_completed_read"])
+        self.assertEqual(read_error.kind, "denied")
+        self.assertEqual(read_error.denials, [{
+            "action": "read_file",
+            "target": "推定目標：/outside/workspace/secret.txt",
+            "target_inferred": True,
+        }])
+
+        ambiguous_error = self.fail_stream(fixtures["ambiguous_parallel_read_denied"])
+        self.assertEqual(ambiguous_error.kind, "denied")
+        self.assertEqual(ambiguous_error.denials, [{
+            "action": "read_file",
+            "target": None,
+            "target_inferred": False,
+        }])
+
+    def test_command_alias_matches_run_command_without_display_name(self):
+        error, _ = self.fail(
+            {"status": "ERROR", "denied_actions": [{"action": "command"}]},
+            steps=[("PENDING", "run_command", {"CommandLine": "rm -rf tmp"})],
+        )
+        self.assertEqual(error.denials, [{
+            "action": "command",
+            "target": "推定目標：rm -rf tmp",
+            "target_inferred": True,
+        }])
+
+    def test_case_insensitive_parameter_keys_including_Path(self):
+        cases = (
+            ({"Path": "docs/spec.md"}, "docs/spec.md"),
+            ({"PATH": "docs/upper.md"}, "docs/upper.md"),
+            ({"commandline": "echo hi"}, "echo hi"),
+            ({"COMMANDLINE": "git status"}, "git status"),
+            ({"path": "   ", "Path": "docs/real.md"}, "docs/real.md"),
+        )
+        for params, expected in cases:
+            with self.subTest(params=params):
+                self.assertEqual(parties.tool_target(params), expected)
+                self.assertIn(expected, parties.describe_tool("read_file", params, self.workspace))
+        error, _ = self.fail(
+            {"status": "ERROR", "denied_actions": [{"action": "read_file"}]},
+            steps=[("PENDING", "read_file", {"Path": "/outside/file.py"})],
+        )
+        self.assertEqual(error.denials, [{
+            "action": "read_file",
+            "target": "推定目標：/outside/file.py",
+            "target_inferred": True,
+        }])
+
+    def test_ambiguous_or_completed_only_steps_leave_target_none(self):
+        # Multiple ERROR steps with different targets
+        err1, _ = self.fail(
+            {"status": "ERROR", "denied_actions": [{"action": "read_file"}]},
+            steps=[("ERROR", "read_file", {"Path": "a.md"}), ("ERROR", "read_file", {"Path": "b.md"})],
+        )
+        self.assertIsNone(err1.denials[0]["target"])
+        self.assertFalse(err1.denials[0]["target_inferred"])
+
+        # Multiple uncompleted ACTIVE steps with distinct step_ids
+        err2 = self.fail_stream([
+            {"event": "step_update", "step_update": {
+                "step_id": "s1", "step_type": "tool", "state": "ACTIVE",
+                "tool_name": "read_file", "tool_info": {"parameters": {"Path": "a.md"}}}},
+            {"event": "step_update", "step_update": {
+                "step_id": "s2", "step_type": "tool", "state": "ACTIVE",
+                "tool_name": "read_file", "tool_info": {"parameters": {"Path": "b.md"}}}},
+            {"event": "result", "result": {
+                "status": "ERROR", "denied_actions": [{"action": "read_file"}]}},
+        ])
+        self.assertIsNone(err2.denials[0]["target"])
+        self.assertFalse(err2.denials[0]["target_inferred"])
+
+        # Multiple denials for the same action without explicit targets
+        err3, _ = self.fail(
+            {"status": "ERROR", "denied_actions": [{"action": "command"}, {"display_name": "RunCommand"}]},
+            steps=[("ACTIVE", "run_command", {"CommandLine": "cmd1"}), ("ACTIVE", "run_command", {"CommandLine": "cmd2"})],
+        )
+        self.assertEqual(err3.denials, [
+            {"action": "command", "target": None, "target_inferred": False},
+            {"action": "RunCommand", "target": None, "target_inferred": False},
+        ])
+
+        # Only COMPLETE steps exist -> never blame a completed call
+        err4, _ = self.fail(
+            {"status": "ERROR", "denied_actions": [{"action": "read_file"}]},
+            steps=[("COMPLETE", "read_file", {"Path": "already-ok.md"})],
+        )
+        self.assertIsNone(err4.denials[0]["target"])
+        self.assertFalse(err4.denials[0]["target_inferred"])
+
+    def test_expanded_step_collection_shapes_and_explicit_target_precedence(self):
+        # Parameters directly on step_update, JSON-encoded string, or non-tool step_type with tool_info
+        err = self.fail_stream([
+            {"event": "step_update", "step_update": {
+                "step_type": "agent_response", "text_delta": "hello"}},
+            {"event": "step_update", "step_update": {
+                "step_id": "p1", "step_type": "permission", "state": "PENDING",
+                "tool_name": "run_command", "parameters": '{"CommandLine": "git push"}'}},
+            {"event": "result", "result": {
+                "status": "ERROR", "denied_actions": [{"action": "command"}]}},
+        ])
+        self.assertEqual(err.denials, [{
+            "action": "command",
+            "target": "推定目標：git push",
+            "target_inferred": True,
+        }])
+
+        # Explicit target on denial event still wins even when steps are ambiguous
+        err_explicit, _ = self.fail(
+            {"status": "ERROR", "denied_actions": [{"action": "read_file", "Path": "exact.md"}]},
+            steps=[("PENDING", "read_file", {"Path": "a.md"}), ("PENDING", "read_file", {"Path": "b.md"})],
+        )
+        self.assertEqual(err_explicit.denials, [{
+            "action": "read_file",
+            "target": "exact.md",
+            "target_inferred": False,
+        }])
+
     def test_work_adds_control_directory_and_check_slots_once(self):
         control = str(self.root / "thread")
         slots = str(self.root / "check-slots")
