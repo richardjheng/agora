@@ -255,7 +255,7 @@ sys.exit(code)
 '''
 
 
-def rerun(meta, target, selected, ids, directory, label, can_continue=lambda: True):
+def rerun(meta, target, selected, ids, directory, label, can_continue=lambda: True, *, verification=None):
     env = worktree.environment(meta)
     env.pop(RECORD_ENV, None)
     if selected.get("env"):
@@ -291,9 +291,14 @@ def rerun(meta, target, selected, ids, directory, label, can_continue=lambda: Tr
             command = [str(worktree.python_path(Path(meta["worktree"]))), "-c", RUNNER,
                        str(target), meta["worktree"], selected["start"], selected["top"], selected["framework"],
                        *selected["flags"], *args, test]
-        proc = subprocess.run(command, cwd=target, env=env, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", **quota.NO_WINDOW)
+        run = verification.run if verification else subprocess.run
+        proc = run(command, cwd=target, env=env, capture_output=True, text=True,
+                   encoding="utf-8", errors="replace", **quota.NO_WINDOW)
         output = proc.stdout + proc.stderr
+        if verification and verification.status in checkqueue.INTERRUPTED:
+            verification.finish()
+            path.write_text(output.rstrip() + "\n" + verification.note() + "\n", encoding="utf-8")
+            raise checkqueue.CheckStopped(verification.note())
         path.write_text(output, encoding="utf-8")
         parsed = parse(output, selected["framework"], proc.returncode)
         state = "unknown"
@@ -321,6 +326,7 @@ def rerun(meta, target, selected, ids, directory, label, can_continue=lambda: Tr
 
 def compare(meta, result, can_continue=lambda: True):
     ids = []
+    verification = None
     comparison = {"time": now(), "checked_tree": meta.get("checked_tree"),
                   "commands": json.loads(json.dumps(meta.get("commands"))), "initial": dict(result), "classifications": {},
                   "base": {}, "dispatch": {}, "cache_hit": False}
@@ -331,7 +337,8 @@ def compare(meta, result, can_continue=lambda: True):
             selected = plan_custom(commands.get("check_framework"), root=target)
         else:
             selected = plan(commands.get("check"))
-        if (not result.get("complete") or result.get("syntax_errors") != 0
+        if (result.get("status") in checkqueue.INTERRUPTED or
+                not result.get("complete") or result.get("syntax_errors") != 0
                 or result.get("exit_code") != 1 or result.get("test_exit_code") != 1):
             raise ValueError("首次驗證未完整執行或有語法錯誤")
         output = Path(result.get("test_log") or result["log"]).read_text(encoding="utf-8")
@@ -347,27 +354,37 @@ def compare(meta, result, can_continue=lambda: True):
         directory.mkdir()
         root = Path(meta["control_root"])
         cache_home = root / ".agora" / "baselines" / key
+        verification = checkqueue.Verification(root, target, "baseline", config.check_timeout_seconds(commands),
+                                               thread=meta.get("thread"), dispatch_id=meta["dispatch_id"])
         # The original check has exited and released its slot. No nested slot.
-        with checkqueue.acquire_slot(root, label=meta["dispatch_id"] + " baseline",
-                                     stop_check=lambda: not can_continue()):
-            with completions.report_lock(cache_home, wait=300):
-                cache_path = cache_home / "result.json"
-                cached = completions.read_object(cache_path)
-                if cached_results_valid(cached, key, ids):
-                    comparison.update(base=cached["base"], cache_hit=True)
-                else:
-                    base = root / ".agora" / "worktrees" / ("base-" + meta["base_sha"][:12] + "-" + uuid.uuid4().hex[:12])
-                    worktree.git(root, "worktree", "add", "--detach", str(base), meta["base_sha"])
-                    comparison["base_worktree"] = str(base)
-                    comparison["base"] = rerun(meta, base, selected, ids, directory, "base", can_continue)
-                    # Tests that rewrite tracked base sources cannot establish a baseline.
-                    if worktree.git(base, "diff", "HEAD"):
-                        raise ValueError("基準重跑改動了起點來源")
-                    if all(item["state"] in ("passed", "failed") for item in comparison["base"].values()):
-                        completions.atomic_write(cache_path, {"key": key, "base": comparison["base"]})
-            if not can_continue():
-                raise ValueError("已要求停止，未執行診斷重跑")
-            comparison["dispatch"] = rerun(meta, target, selected, ids, directory, "dispatch", can_continue)
+        with verification.acquire(label=meta["dispatch_id"] + " baseline", stop_check=lambda: not can_continue()):
+            try:
+                with completions.report_lock(cache_home, wait=300, stop_check=verification.interrupted):
+                    cache_path = cache_home / "result.json"
+                    cached = completions.read_object(cache_path)
+                    if cached_results_valid(cached, key, ids):
+                        comparison.update(base=cached["base"], cache_hit=True)
+                    else:
+                        base = root / ".agora" / "worktrees" / ("base-" + meta["base_sha"][:12] + "-" + uuid.uuid4().hex[:12])
+                        worktree.git(root, "worktree", "add", "--detach", str(base), meta["base_sha"])
+                        comparison["base_worktree"] = str(base)
+                        comparison["base"] = rerun(meta, base, selected, ids, directory, "base", can_continue,
+                                                   verification=verification)
+                        # Tests that rewrite tracked base sources cannot establish a baseline.
+                        if worktree.git(base, "diff", "HEAD"):
+                            raise ValueError("基準重跑改動了起點來源")
+                        if all(item["state"] in ("passed", "failed") for item in comparison["base"].values()):
+                            completions.atomic_write(cache_path, {"key": key, "base": comparison["base"]})
+                comparison["dispatch"] = rerun(meta, target, selected, ids, directory, "dispatch", can_continue,
+                                               verification=verification)
+                verification.finish(passed=all(item["state"] in ("passed", "failed")
+                                               for side in ("base", "dispatch")
+                                               for item in comparison[side].values()))
+            finally:
+                if verification.run_seconds is None:
+                    verification.finish()
+        if verification.status in checkqueue.INTERRUPTED:
+            raise checkqueue.CheckStopped(verification.note())
         for test in ids:
             base_state = comparison["base"][test]["state"]
             task_state = comparison["dispatch"][test]["state"]
@@ -376,8 +393,12 @@ def compare(meta, result, can_continue=lambda: True):
                 "unknown" if task_state != "failed" or base_state not in ("passed", "failed") else
                 "new" if base_state == "passed" else "preexisting")
     except (OSError, ValueError, KeyError, TypeError, worktree.WorktreeError, checkqueue.CheckStopped, subprocess.SubprocessError) as exc:
-        comparison["error"] = str(exc)
+        comparison["error"] = (verification.note() if verification else "") or str(exc)
         comparison["classifications"] = {test: "unknown" for test in ids or ["<unparsed>"]}
+        if verification and verification.status in checkqueue.INTERRUPTED:
+            log = directory / "verification.log"
+            log.write_text(comparison["error"] + "\n", encoding="utf-8")
+            comparison["verification"] = {**verification.result(), "log": str(log)}
     return comparison
 
 

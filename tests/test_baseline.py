@@ -141,6 +141,28 @@ class BaselineTests(unittest.TestCase):
         worktree.recover_commit(meta)
         self.assertEqual(meta["commit_sha"], sha)
 
+    def test_baseline_timeout_preserves_output_and_makes_comparison_unknown(self):
+        meta = self.prepare(
+            "from pathlib import Path\nimport time, unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_old(self):\n"
+            "        if Path.cwd().name.startswith('base-'):\n"
+            "            print('base rerun started', flush=True)\n"
+            "            time.sleep(60)\n"
+            "        self.fail('baseline failure')\n"
+        )
+        initial = self.check(meta)
+        self.assertEqual(initial["status"], "failed", initial)
+        meta["commands"]["check_timeout_seconds"] = 2
+        comparison = baseline.compare(meta, initial)
+        self.assertEqual(comparison["classifications"], {"test_demo.T.test_old": "unknown"}, comparison)
+        self.assertEqual(comparison["verification"]["status"], "timeout")
+        self.assertFalse(baseline.eligible(comparison))
+        directory = Path(comparison["verification"]["log"]).parent
+        log = (directory / "base-0.log").read_text(encoding="utf-8")
+        self.assertIn("base rerun started", log)
+        self.assertIn("驗證逾時（上限 2 秒）", log)
+
     def test_mixed_new_and_old_cannot_be_approved(self):
         meta = self.prepare()
         self.modify(meta, text="VALUE = 3\n")

@@ -5,6 +5,7 @@ import io
 import json
 import multiprocessing
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -87,6 +88,31 @@ class TestCheckConcurrencyConfig(unittest.TestCase):
 
 
 class TestCheckQueueUnit(unittest.TestCase):
+    def test_timeout_setting_and_guard(self):
+        self.assertEqual(config.check_timeout_seconds({}), 7200)
+        self.assertEqual(config.check_timeout_seconds({"check_timeout_seconds": 0}), 0)
+        for invalid in (-1, True, False, None, "1", 1.0, [], {}):
+            with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, "check_timeout_seconds"):
+                config.check_timeout_seconds({"check_timeout_seconds": invalid})
+        self.assertIn("check_timeout_seconds", cli.GUARDED_KEYS)
+        self.assertIn("check_timeout_seconds", cli.LOCKED_KEYS)
+        self.assertNotEqual(cli.guarded_settings({}), cli.guarded_settings({"check_timeout_seconds": None}))
+        self.assertNotEqual(cli.guarded_settings({"check_timeout_seconds": 1}),
+                            cli.guarded_settings({"check_timeout_seconds": True}))
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_timeout_escalates_for_process_ignoring_sigterm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            verification = checkqueue.Verification(root, root, "check", 1)
+            command = [sys.executable, "-c", "import signal, time; "
+                       "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+            with patch.object(cli.jobs, "CHECK_TERMINATION_GRACE", 0.1), verification.acquire(label="sigkill"):
+                proc = cli.run_configured_command(command, root, verification=verification)
+                verification.finish()
+            self.assertEqual(proc.returncode, -signal.SIGKILL)
+            self.assertEqual(verification.result()["status"], "timeout")
+
     def test_releases_slot_on_exception_keyboard_interrupt_and_system_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -339,6 +365,155 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         self.assertEqual(list(slots.glob("wait-*.json")), [])
         # worktree 內不應各自建立獨立 check-slots
         self.assertFalse(checkqueue.slots_dir(Path(meta["worktree"])).exists())
+
+    def _start_check(self, meta, name):
+        output = self.root / f"{name}.json"
+        env = worktree.environment(meta)
+        env[cli.LOCKED_ENV] = json.dumps(meta["commands"])
+        worker = self.ctx.Process(target=_cmd_check_worker, args=(meta["worktree"], env, str(output)))
+        worker.start()
+        self.procs.append(worker)
+        return worker, output
+
+    def _recall_check(self):
+        with patch.dict(os.environ, {cli.NESTED_ENV: "", worktree.MANIFEST_ENV: "", worktree.DISPATCH_ENV: ""}), \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            cli.cmd_recall(cli.Workspace(self.root), argparse.Namespace(
+                thread=self.thread.name, abort_check=True, wait=None))
+            return stdout.getvalue()
+
+    def test_timeout_stops_child_tree_and_releases_slot(self):
+        meta = self._prepare_task("timeout-tree")
+        child_pid = Path(meta["worktree"]) / "child.pid"
+        script = ("from pathlib import Path; import subprocess, sys; "
+                  "child = subprocess.Popen([sys.argv[1], '-c', 'import time; time.sleep(60)']); "
+                  "Path(sys.argv[2]).write_text(str(child.pid)); "
+                  "print('starting child', flush=True); child.wait()")
+        meta["commands"] = {"check_timeout_seconds": 4,
+                            "check": [sys._base_executable, "-c", script, sys._base_executable, child_pid.name]}
+        worktree.save(meta)
+        # The live config is deliberately different from the dispatch manifest.
+        config.save(self.root, {"check_timeout_seconds": 0})
+        result = cli.run_task_check(meta)
+        self.assertEqual(result["status"], "timeout", result)
+        self.assertEqual(result["timeout_seconds"], 4)
+        self.assertNotEqual(result["exit_code"], 0)
+        log = Path(result["test_log"]).read_text(encoding="utf-8")
+        self.assertTrue(child_pid.is_file(), log)
+        pid = int(child_pid.read_text())
+        stat = Path(f"/proc/{pid}/stat")
+        if stat.exists():
+            try:
+                self.assertEqual(stat.read_text().rsplit(")", 1)[1].split()[0], "Z")
+            except FileNotFoundError:
+                pass
+        else:
+            self.assertFalse(cli.jobs.pid_alive(pid))
+        self.assertIn("starting child", log)
+        self.assertTrue(log.rstrip().endswith("原因為已達執行時間上限。"))
+        with checkqueue.acquire_slot(self.root, output=lambda _: None):
+            self.assertEqual(len(list(checkqueue.slots_dir(self.root).glob("slot-*.json"))), 1)
+
+    def test_recall_running_check_and_next_batch_starts_fresh(self):
+        meta = self._prepare_task("abort-running")
+        ready = Path(meta["worktree"]) / "running"
+        script = "from pathlib import Path; import sys, time; Path(sys.argv[1]).touch(); time.sleep(60)"
+        meta["commands"] = {"check_timeout_seconds": 0,
+                            "check": [sys._base_executable, "-c", script, ready.name]}
+        worktree.save(meta)
+        worker, output = self._start_check(meta, "running-check")
+        try:
+            _wait_until(ready.is_file)
+        finally:
+            recalled = self._recall_check()
+            worker.join(15)
+        self.assertIn("已要求中止驗證", recalled)
+        self.assertEqual(worker.exitcode, 0)
+        self.assertIn("驗證被主持方中止", json.loads(output.read_text(encoding="utf-8"))["output"])
+        self.assertFalse(cli.stop_requested(self.thread))
+        self.assertIn("目前沒有進行中的驗證", self._recall_check())
+        cli.update_relay(self.thread, worker="codex", status="done",
+                         **{key: meta.get(key) for key in worktree.FIELDS})
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            cli.cmd_status(cli.Workspace(self.root), argparse.Namespace(thread=self.thread.name, wait=None, json=False))
+        self.assertIn("手動驗證｜驗證被主持方中止", stdout.getvalue())
+        meta["commands"]["check"] = [sys._base_executable, "-c", "pass"]
+        worktree.save(meta)
+        self.assertEqual(cli.run_task_check(meta)["status"], "passed")
+
+    def test_recall_queued_check_exits_before_slot_is_available(self):
+        meta = self._prepare_task("abort-queued")
+        slots = checkqueue.slots_dir(self.root)
+        with checkqueue.acquire_slot(self.root, output=lambda _: None):
+            worker, output = self._start_check(meta, "queued-check")
+            _wait_until(lambda: bool(list(slots.glob("wait-*.json"))))
+            self.assertIn("已要求中止驗證", self._recall_check())
+            worker.join(15)
+            self.assertEqual(worker.exitcode, 0)
+            data = json.loads(output.read_text(encoding="utf-8"))
+            self.assertIn("已退出排隊", data["output"])
+            records = list(Path(meta["manifest"]).parent.glob("manual-check-*.json"))
+            record = json.loads(records[0].read_text(encoding="utf-8"))
+            self.assertEqual((record["status"], record["run_seconds"]), ("aborted", 0))
+            self.assertEqual(list(slots.glob("wait-*.json")), [])
+            self.assertIn("目前沒有進行中的驗證", self._recall_check())
+
+    def test_timeout_excludes_time_spent_queued(self):
+        meta = self._prepare_task("queue-does-not-count")
+        meta["commands"]["check_timeout_seconds"] = 1
+        meta["commands"]["check"] = [sys._base_executable, "-c", "pass"]
+        worktree.save(meta)
+        with checkqueue.acquire_slot(self.root, output=lambda _: None):
+            worker, output = self._start_check(meta, "queued-time")
+            _wait_until(lambda: any(checkqueue.slots_dir(self.root).glob("wait-*.json")))
+            time.sleep(1.1)
+        worker.join(15)
+        self.assertEqual(worker.exitcode, 0)
+        data = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(data["code"], 0, data["output"])
+        record, = Path(meta["manifest"]).parent.glob("manual-check-*.json")
+        evidence = json.loads(record.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(evidence["wait_seconds"], 1.0)
+        self.assertEqual(evidence["status"], "passed")
+
+    def test_abort_check_is_host_only(self):
+        ws = cli.Workspace(self.root)
+        args = argparse.Namespace(thread=self.thread.name, abort_check=True, wait=None)
+        for key in (cli.NESTED_ENV, worktree.MANIFEST_ENV, worktree.DISPATCH_ENV):
+            with self.subTest(key=key), patch.dict(os.environ, {key: "1"}), \
+                    patch.object(checkqueue, "matching_verifications") as request:
+                with self.assertRaises(SystemExit):
+                    cli.cmd_recall(ws, args)
+                request.assert_not_called()
+
+    def test_status_reports_elapsed_and_same_workspace_success_median(self):
+        ws = cli.Workspace(self.root)
+        cli.update_relay(self.thread, worker="codex", status="done", dispatch_id="status-test")
+        args = argparse.Namespace(thread=self.thread.name, wait=None, json=False)
+
+        def batch(kind="check"):
+            return checkqueue.Verification(self.root, self.root, kind, 0,
+                                           thread=self.thread, dispatch_id="status-test")
+
+        def status():
+            with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                cli.cmd_status(ws, args)
+                return stdout.getvalue()
+
+        first = batch()
+        with first.acquire(label="status-test"):
+            self.assertIn("完整驗證已執行", status())
+            self.assertNotIn("平常約", status())
+            first.run_start -= 60
+            first.finish(passed=True)
+        second = batch()
+        with second.acquire(label="status-test"):
+            second.run_start -= 180
+            second.finish(passed=True)
+        with batch("merge").acquire(label="status-test"):
+            self.assertNotIn("平常約", status())
+        with batch().acquire(label="status-test"):
+            self.assertIn("平常約 2:00", status())
 
     def test_manual_check_in_worktree_uses_control_slots_and_preserves_pytest_options(self):
         meta = self._prepare_task("manual")

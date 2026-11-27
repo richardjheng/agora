@@ -23,7 +23,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from agoralib import config, jobs, parties, quota, snapshot
+from agoralib import checkqueue, config, jobs, parties, quota, snapshot
 
 try:
     import tomllib
@@ -383,7 +383,7 @@ def environment(meta):
 def project_environment(env):
     """Keep the project runtime environment and withhold controller state from project code."""
     controller_keys = (RECORD_ENV, parties.LOCKED_ENV, MANIFEST_ENV, CONTROL_ENV, DISPATCH_ENV,
-                       jobs.JOB_ENV, INTEGRATION_CHECK_ENV, quota.PROBE_ENV)
+                       jobs.JOB_ENV, INTEGRATION_CHECK_ENV, checkqueue.INTEGRATION_CONTEXT_ENV, quota.PROBE_ENV)
     return {key: value for key, value in env.items() if key not in controller_keys}
 
 
@@ -678,9 +678,10 @@ def recover_commit(meta):
             approval = meta["preexisting_approval"]
             approved = ("Agora-Preexisting-Failures: " + ", ".join(approval["ids"]) in body.splitlines()
                         and f"Agora-Approval: by={approval['by']} reason={approval['reason']}" in body.splitlines())
+        result = meta.get("check_result") or {}
         if (f"Agora-Dispatch: {meta['dispatch_id']}" in body and parent == meta["base_sha"]
-                and ((meta.get("check_result") or {}).get("exit_code") == 0
-                     or approved)
+                and result.get("status") not in checkqueue.INTERRUPTED
+                and (result.get("exit_code") == 0 or approved)
                 and meta.get("checked_tree") == git(target, "rev-parse", "HEAD^{tree}")):
             meta.update(commit_sha=head, commit_status="committed")
             save(meta)
@@ -713,6 +714,12 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
     save(meta)
     result = run_check(meta)
     meta["check_result"] = result
+    retry = f'agora finalize "{Path(meta["thread"]).name}" --dispatch-id {meta["dispatch_id"]}'
+    interruption = checkqueue.interruption_summary(result)
+    if interruption:
+        meta["commit_status"] = "check_" + result["status"]
+        save(meta)
+        raise WorktreeError(f"{interruption}，成果已保留。重跑指令：{retry}")
     meta["commit_status"] = "check_failed" if result.get("exit_code") != 0 else "checked"
     save(meta)
     if result.get("exit_code") != 0:
@@ -720,6 +727,8 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         all_preexisting = baseline.eligible(meta["baseline_comparison"])
         meta["commit_status"] = "check_failed_preexisting" if all_preexisting else "check_failed"
         save(meta)
+        if checkqueue.interruption_summary(meta["baseline_comparison"].get("verification")):
+            raise WorktreeError(f"基準重跑未完成，成果已保留。重跑指令：{retry}\n" + baseline.describe(meta))
         if not accept_preexisting or not all_preexisting:
             raise WorktreeError("agora check 失敗或未執行，成果保留但不提交\n" + baseline.describe(meta))
         # An approval request made against old content cannot authorize new content,
