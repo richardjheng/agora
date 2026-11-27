@@ -1,0 +1,148 @@
+{
+  "note": "Synthetic sanitized fixtures modeled after Antigravity CLI stream-json format (agy could not be executed in the restricted dispatch environment).",
+  "command_denied": [
+    {
+      "event": "step_update",
+      "step_update": {
+        "step_id": "step-cmd-1",
+        "step_type": "tool",
+        "state": "PENDING",
+        "tool_name": "run_command",
+        "tool_info": {
+          "parameters": {
+            "CommandLine": "git push origin main"
+          }
+        }
+      }
+    },
+    {
+      "event": "step_update",
+      "step_update": {
+        "step_id": "step-cmd-1",
+        "step_type": "tool",
+        "state": "ERROR",
+        "tool_name": "run_command",
+        "tool_info": {}
+      }
+    },
+    {
+      "event": "result",
+      "result": {
+        "status": "ERROR",
+        "error": "permission denied",
+        "denied_actions": [
+          {
+            "action": "command",
+            "display_name": "RunCommand"
+          }
+        ]
+      }
+    }
+  ],
+  "read_file_denied_after_completed_read": [
+    {
+      "event": "step_update",
+      "step_update": {
+        "step_id": "step-read-1",
+        "step_type": "tool",
+        "state": "ACTIVE",
+        "tool_name": "read_file",
+        "tool_info": {
+          "parameters": {
+            "Path": "/workspace/project/README.md"
+          }
+        }
+      }
+    },
+    {
+      "event": "step_update",
+      "step_update": {
+        "step_id": "step-read-1",
+        "step_type": "tool",
+        "state": "COMPLETE",
+        "tool_name": "read_file",
+        "tool_info": {}
+      }
+    },
+    {
+      "event": "step_update",
+      "step_update": {
+        "step_id": "step-read-2",
+        "step_type": "tool",
+        "state": "PENDING",
+        "tool_name": "read_file",
+        "tool_info": {
+          "parameters": {
+            "Path": "/outside/workspace/secret.txt"
+          }
+        }
+      }
+    },
+    {
+      "event": "step_update",
+      "step_update": {
+        "step_id": "step-read-2",
+        "step_type": "tool",
+        "state": "ERROR",
+        "tool_name": "read_file",
+        "tool_info": {}
+      }
+    },
+    {
+      "event": "result",
+      "result": {
+        "status": "ERROR",
+        "error": "permission denied",
+        "denied_actions": [
+          {
+            "action": "read_file",
+            "display_name": "ReadFile"
+          }
+        ]
+      }
+    }
+  ],
+  "ambiguous_parallel_read_denied": [
+    {
+      "event": "step_update",
+      "step_update": {
+        "step_id": "step-amb-1",
+        "step_type": "tool",
+        "state": "PENDING",
+        "tool_name": "read_file",
+        "tool_info": {
+          "parameters": {
+            "Path": "/outside/a.txt"
+          }
+        }
+      }
+    },
+    {
+      "event": "step_update",
+      "step_update": {
+        "step_id": "step-amb-2",
+        "step_type": "tool",
+        "state": "PENDING",
+        "tool_name": "read_file",
+        "tool_info": {
+          "parameters": {
+            "Path": "/outside/b.txt"
+          }
+        }
+      }
+    },
+    {
+      "event": "result",
+      "result": {
+        "status": "ERROR",
+        "error": "permission denied",
+        "denied_actions": [
+          {
+            "action": "read_file",
+            "display_name": "ReadFile"
+          }
+        ]
+      }
+    }
+  ]
+}
