@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 
 from agoralib import checkqueue, jobs
 
@@ -49,10 +50,22 @@ def event(thread, kind, record, topic=""):
     elif record.get("resume_id"):
         identity = [identity, record["resume_id"]]
     key = hashlib.sha256(json.dumps([thread.name, kind, identity], ensure_ascii=False).encode()).hexdigest()
-    return {"id": key, "thread": thread.name, "topic": topic, "type": kind,
+    item = {"id": key, "thread": thread.name, "topic": topic, "type": kind,
             **{k: record.get(k) for k in ("dispatch_id", "job_id", "worker", "kind", "status", "branch",
                                          "commit_sha", "commit_status", "error", "blocked_reason",
-                                         "check_result", "baseline_comparison", "merge_record", "cleanup_record")}}
+                                         "check_result", "baseline_comparison", "merge_record", "cleanup_record",
+                                         "targeted_test_offered")}}
+    if kind == "relay":
+        from agoralib import targeted
+        dispatch_dir = None
+        if record.get("manifest"):
+            dispatch_dir = Path(record["manifest"]).parent
+        elif record.get("dispatch_id") and isinstance(thread, Path):
+            dispatch_dir = thread / "dispatches" / record["dispatch_id"]
+        summary = targeted.dispatch_test_summary(record, dispatch_dir=dispatch_dir)
+        if summary is not None:
+            item["targeted_test"] = summary
+    return item
 
 
 def archive(thread, kind, record, topic=""):
@@ -211,7 +224,9 @@ def describe(item):
     error = item.get("blocked_reason") or item.get("error")
     outcomes = "｜".join(summary for summary in (check_summary, merge_summary)
                         if summary and summary not in (error or ""))
+    targeted_summary = (item.get("targeted_test") or {}).get("summary")
     return one_line(f"{kind} {item['thread']} / {identity}｜{item.get('topic') or ''}｜{status}｜{details}"
                     + (f"｜{error}" if error else "") + (f"｜{outcomes}" if outcomes else "")
+                    + (f"｜{targeted_summary}" if targeted_summary else "")
                     + f"｜下一步：{next_step}"
                     + ("｜" + baseline.describe(item) if item.get("baseline_comparison") else ""))

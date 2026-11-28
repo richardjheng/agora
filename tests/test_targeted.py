@@ -369,6 +369,15 @@ class TestIsolatedWorkflowAndSlots(unittest.TestCase):
             logs = list(Path(meta["manifest"]).parent.glob("test-*.log"))
             self.assertEqual(len(logs), 1)
             self.assertIn("Ran 1 test", logs[0].read_text(encoding="utf-8"))
+            # 寫入小型 test-last.json 供 status／結案摘要輕量讀取
+            last_json = Path(meta["manifest"]).parent / targeted.LAST_RESULT_FILENAME
+            self.assertTrue(last_json.is_file())
+            last_data = json.loads(last_json.read_text(encoding="utf-8"))
+            self.assertEqual(last_data["exit_code"], 0)
+            self.assertTrue(last_data["passed"])
+            self.assertEqual(last_data["tests_count"], 1)
+            self.assertEqual(last_data["targets_count"], 1)
+            self.assertEqual(last_data["log"], logs[0].name)
             # 不寫 meta.check_result
             fresh_meta = json.loads(Path(meta["manifest"]).read_text(encoding="utf-8"))
             self.assertIsNone(fresh_meta.get("check_result"))
@@ -418,7 +427,8 @@ class TestPermissionsAndPrompts(unittest.TestCase):
         self.assertIn("test", cli.AGENT_COMMANDS)
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
             ws = cli.Workspace(Path(tmp))
-            with patch.object(Path, "home", return_value=Path(home)), patch("sys.stdout", io.StringIO()):
+            with patch.dict(os.environ, {parties.NESTED_ENV: ""}), \
+                    patch.object(Path, "home", return_value=Path(home)), patch("sys.stdout", io.StringIO()):
                 cli.cmd_install(ws, None)
                 settings_path = Path(home) / ".gemini" / "antigravity-cli" / "settings.json"
                 data = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -474,6 +484,15 @@ class TestPermissionsAndPrompts(unittest.TestCase):
             with self.assertRaises(targeted.TargetedError) as ctx:
                 targeted.resolve_runner(root, ["npm", "test"])
             self.assertIn("無法推導測試框架", str(ctx.exception))
+            self.assertIn(".agora/config.json", str(ctx.exception))
+            self.assertIn("check_framework", str(ctx.exception))
+            self.assertIn("target_format", str(ctx.exception))
+
+            with self.assertRaises(targeted.TargetedError) as ctx_multi:
+                targeted.resolve_runner(root, [["python", "-V"], ["npm", "test"]])
+            self.assertIn(".agora/config.json", str(ctx_multi.exception))
+            self.assertIn("check_framework", str(ctx_multi.exception))
+            self.assertIn("target_format", str(ctx_multi.exception))
 
             with patch.object(cli, "has_module", return_value=False):
                 with self.assertRaises(targeted.TargetedError) as ctx:
@@ -552,6 +571,185 @@ class TestPermissionsAndPrompts(unittest.TestCase):
                 cli.cmd_work(ws, argparse.Namespace(thread="t1"))
 
             self.assertNotIn("agora test", seen_non_iso["prompt"].replace(cli.agora_cmd(), "agora"))
+
+
+class TestUntestedFlagAndSummaries(unittest.TestCase):
+    def _run_status(self, ws, thread_name, *, as_json=False):
+        out = io.StringIO()
+        with patch("sys.stdout", out), patch.object(cli.checkqueue, "matching_verifications", return_value=[]):
+            cli.cmd_status(ws, argparse.Namespace(thread=thread_name, wait=None, json=as_json))
+        return json.loads(out.getvalue()) if as_json else out.getvalue()
+
+    def _run_work_once(self, root, thread, meta, *, worker="codex", reply="完成\n【工作完成】",
+                       missing_agy_cmds=(), resume_count=0):
+        ws = cli.Workspace(root)
+        did = meta["dispatch_id"]
+        state = {
+            "topic": "untested-flag",
+            "parties": {"claude": {"session_id": None, "seen": 0, "model": None},
+                        worker: {"session_id": None, "seen": 0, "model": None}},
+            "messages": [],
+            "relay": {
+                "worker": worker, "from": "claude", "handoff": "工作單", "rounds": 0,
+                "status": "starting", "dispatch_created": True,
+                "resume_count": resume_count,
+                **{k: meta.get(k) for k in worktree.FIELDS},
+                "allowed_paths": meta["allowed_paths"],
+            },
+        }
+        cli.save_state(thread, state)
+        (thread / "transcript.md").write_text("", encoding="utf-8")
+        (thread / "progress.md").write_text("# 進度\n", encoding="utf-8")
+        (thread / "control.json").write_text('{"stop_requested": false}', encoding="utf-8")
+
+        def fake_worker(prompt, session_id, opts, work, workspace, timeout, scratch, live=None):
+            return reply, "s1", "1s"
+
+        def fake_finalize(task_meta, run_check, can_commit=lambda: True):
+            task_meta.update(commit_status="committed", commit_sha="a" * 40)
+            worktree.save(task_meta)
+            return task_meta
+
+        with patch.dict(cli.CALLERS, {worker: fake_worker}), \
+                patch.object(cli.sandbox, "network_restricted", return_value=False), \
+                patch.object(cli.sandbox, "is_codex_sandbox", return_value=False), \
+                patch.object(cli, "missing_agy_commands", return_value=tuple(missing_agy_cmds)), \
+                patch.object(cli, "party_usage", return_value={"remaining_pct": 80, "resets_at": time.time() + 3600, "updated_at": time.time()}), \
+                patch.object(cli, "git_status", return_value=""), \
+                patch.object(cli.quota, "refresh"), \
+                patch.object(worktree, "setup_environment"), \
+                patch.object(worktree, "finalize", side_effect=fake_finalize), \
+                patch.object(cli.shares, "dispatch_state", return_value={"dispatches": {did: {}}}), \
+                patch.object(cli.shares, "recover_dispatch", return_value={"dispatches": {did: {}}}), \
+                patch("sys.stdout", io.StringIO()):
+            cli.cmd_work(ws, argparse.Namespace(thread=thread.name, dispatch_id=did, run_id=None))
+        return ws, cli.load_state(thread)["relay"]
+
+    def test_offered_without_record_warns_in_status_completions_and_system_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_repo(tmp)
+            thread, meta = _make_isolated_dispatch(root, "disp-untested-1")
+            ws, relay = self._run_work_once(root, thread, meta)
+            self.assertTrue(relay.get("targeted_test_offered"))
+
+            status_text = self._run_status(ws, thread.name)
+            self.assertIn(targeted.UNTESTED_WARNING, status_text)
+            status_json = self._run_status(ws, thread.name, as_json=True)
+            self.assertFalse(status_json["targeted_test"]["executed"])
+            self.assertEqual(status_json["targeted_test"]["warning"], targeted.UNTESTED_WARNING)
+
+            transcript = (thread / "transcript.md").read_text(encoding="utf-8")
+            self.assertIn(targeted.UNTESTED_WARNING, transcript)
+
+            from agoralib import completions
+            items, _ = completions.snapshot(root)
+            item = next(it for it in items if it.get("dispatch_id") == "disp-untested-1")
+            self.assertIn(targeted.UNTESTED_WARNING, completions.describe(item))
+
+    def test_offered_with_pass_or_fail_record_shows_last_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_repo(tmp)
+            thread, meta = _make_isolated_dispatch(root, "disp-tested-pass")
+            dispatch_dir = Path(meta["manifest"]).parent
+            targeted._write_last_result(dispatch_dir, {
+                "exit_code": 0, "passed": True, "timed_out": False,
+                "tests_count": 3, "targets_count": 1, "time": "2026-11-28 12:00:00",
+                "log": "test-20261128-120000.log",
+            })
+            ws, relay = self._run_work_once(root, thread, meta)
+            self.assertTrue(relay.get("targeted_test_offered"))
+
+            status_text = self._run_status(ws, thread.name)
+            self.assertIn("最後一次 agora test：通過（3 項）", status_text)
+            self.assertNotIn(targeted.UNTESTED_WARNING, status_text)
+            self.assertIn("最後一次 agora test：通過（3 項）", (thread / "transcript.md").read_text(encoding="utf-8"))
+
+            from agoralib import completions
+            items, _ = completions.snapshot(root)
+            item = next(it for it in items if it.get("dispatch_id") == "disp-tested-pass")
+            desc = completions.describe(item)
+            self.assertIn("最後一次 agora test：通過（3 項）", desc)
+            self.assertNotIn(targeted.UNTESTED_WARNING, desc)
+
+            # 改成失敗紀錄
+            targeted._write_last_result(dispatch_dir, {
+                "exit_code": 1, "passed": False, "timed_out": False,
+                "tests_count": 2, "targets_count": 1, "time": "2026-11-28 12:05:00",
+                "log": "test-20261128-120500.log",
+            })
+            fail_text = self._run_status(ws, thread.name)
+            self.assertIn("最後一次 agora test：失敗", fail_text)
+            self.assertNotIn(targeted.UNTESTED_WARNING, fail_text)
+
+    def test_omitted_due_to_missing_permission_or_target_format_never_warns(self):
+        from agoralib import completions
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_repo(tmp)
+            # 1) 權限不足（Antigravity 缺少 agora test 權限）
+            thread1, meta1 = _make_isolated_dispatch(root, "disp-no-perm")
+            ws, relay1 = self._run_work_once(root, thread1, meta1, worker="antigravity", missing_agy_cmds=("test",))
+            self.assertFalse(relay1.get("targeted_test_offered"))
+            self.assertNotIn(targeted.UNTESTED_WARNING, self._run_status(ws, thread1.name))
+            self.assertIsNone(self._run_status(ws, thread1.name, as_json=True)["targeted_test"])
+            self.assertNotIn(targeted.UNTESTED_WARNING, (thread1 / "transcript.md").read_text(encoding="utf-8"))
+            items, _ = completions.snapshot(root)
+            item1 = next(it for it in items if it.get("dispatch_id") == "disp-no-perm")
+            self.assertNotIn(targeted.UNTESTED_WARNING, completions.describe(item1))
+
+            # 2) 自訂入口未宣告 target_format
+            (root / "ops").mkdir(exist_ok=True)
+            (root / "ops" / "run_tests.py").write_text("print('ok')\n", encoding="utf-8")
+            thread2, meta2 = _make_isolated_dispatch(root, "disp-no-fmt")
+            meta2["commands"]["check_framework"] = {"output": "unittest", "rerun": ["ops/run_tests.py", "{ids}"]}
+            worktree.save(meta2)
+            ws, relay2 = self._run_work_once(root, thread2, meta2, worker="codex")
+            self.assertFalse(relay2.get("targeted_test_offered"))
+            self.assertNotIn(targeted.UNTESTED_WARNING, self._run_status(ws, thread2.name))
+            self.assertIsNone(self._run_status(ws, thread2.name, as_json=True)["targeted_test"])
+            self.assertNotIn(targeted.UNTESTED_WARNING, (thread2 / "transcript.md").read_text(encoding="utf-8"))
+            items2, _ = completions.snapshot(root)
+            item2 = next(it for it in items2 if it.get("dispatch_id") == "disp-no-fmt")
+            self.assertNotIn(targeted.UNTESTED_WARNING, completions.describe(item2))
+
+    def test_resume_preserves_prior_test_record_without_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_repo(tmp)
+            thread, meta = _make_isolated_dispatch(root, "disp-resume-tested")
+            dispatch_dir = Path(meta["manifest"]).parent
+            # 續跑前已留下舊版 test-*.log（無 test-last.json 也算有執行紀錄，不重讀 log 檔）
+            (dispatch_dir / "test-20261128-110000.log").write_text("Ran 1 test\nOK\n", encoding="utf-8")
+            ws, relay = self._run_work_once(root, thread, meta, resume_count=1)
+            self.assertTrue(relay.get("targeted_test_offered"))
+            status_text = self._run_status(ws, thread.name)
+            self.assertNotIn(targeted.UNTESTED_WARNING, status_text)
+            self.assertIn("最後一次 agora test：已有紀錄", status_text)
+
+    def test_checking_status_warns_early_and_pytest_count_and_timeout_format(self):
+        self.assertEqual(targeted._parse_tests_count("pytest", "=== 7 passed, 1 skipped in 0.12s ===\n"), 7)
+        self.assertEqual(targeted._parse_tests_count("unittest", "Ran 4 tests in 0.1s\nRan 1 test in 0.01s\n"), 5)
+        self.assertEqual(
+            targeted.format_test_result({"passed": False, "timed_out": True}),
+            "最後一次 agora test：失敗（逾時）",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_repo(tmp)
+            ws = cli.Workspace(root)
+            thread, meta = _make_isolated_dispatch(root, "disp-checking-1")
+            for status_name, expect_warn in (("running", False), ("checking", True)):
+                cli.save_state(thread, {
+                    "topic": "t", "parties": {}, "messages": [],
+                    "relay": {
+                        "worker": "codex", "from": "claude", "status": status_name, "rounds": 1,
+                        "pid": 999999, "targeted_test_offered": True,
+                        **{k: meta.get(k) for k in worktree.FIELDS},
+                    },
+                })
+                with patch.object(cli, "relay_alive", return_value=True):
+                    out = self._run_status(ws, thread.name)
+                if expect_warn:
+                    self.assertIn(targeted.UNTESTED_WARNING, out)
+                else:
+                    self.assertNotIn(targeted.UNTESTED_WARNING, out)
 
 
 class _noop_ctx:

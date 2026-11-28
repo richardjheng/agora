@@ -210,7 +210,7 @@ TOOL_KEYS = ("file_path", "path", "Path", "AbsolutePath", "TargetFile", "noteboo
 AGY_ACTION_ALIASES = {
     "command": ("run_command",),
 }
-_AGY_NON_TOOL_STEPS = {"agent_response", "subagent", "thinking", "thought", "user_message", "system"}
+_AGY_NON_TOOL_STEPS = {"agent_response", "subagent", "thinking", "thought", "user_input", "user_message", "system"}
 _AGY_DENIED_STATES = {"DENIED", "REJECTED", "ERROR", "FAILED", "CANCELLED", "CANCELED"}
 _AGY_PENDING_STATES = {"PENDING", "WAITING", "AWAITING_APPROVAL", "REQUIRES_APPROVAL"}
 _AGY_COMPLETED_STATES = {"COMPLETE", "COMPLETED", "SUCCESS", "SUCCEEDED", "DONE"}
@@ -298,7 +298,18 @@ def collect_agy_step(steps: list, e: dict):
     if step_type != "tool" and not (name and (tool_info or params)):
         return
     state = str(step.get("state") or tool_info.get("state") or "").upper()
-    step_id = step.get("step_id") or step.get("id") or tool_info.get("step_id") or tool_info.get("id")
+    step_id = None
+    for candidate in (
+        step.get("step_id"),
+        step.get("id"),
+        step.get("step_index"),
+        tool_info.get("step_id"),
+        tool_info.get("id"),
+        tool_info.get("step_index"),
+    ):
+        if candidate not in (None, ""):
+            step_id = candidate
+            break
     if not name and not params and step_id in (None, ""):
         return
     steps.append({

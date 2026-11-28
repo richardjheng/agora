@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -26,6 +27,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from agoralib import baseline, checkqueue, config, jobs, quota, worktree
 
 TARGETS_FILENAME = "test-targets.txt"
+LAST_RESULT_FILENAME = "test-last.json"
+UNTESTED_WARNING = "⚠️ 開發中未執行 agora test"
 TEST_ROOT = "tests"
 MAX_TARGETS = 20
 TEST_CONCURRENCY = 2
@@ -38,7 +41,10 @@ _NODE_ID_RE = re.compile(
     r"^[A-Za-z0-9_]+(?:\[[A-Za-z0-9_]+\])?(?:::[A-Za-z0-9_]+(?:\[[A-Za-z0-9_]+\])?)*$"
 )
 _UNITTEST_ZERO_RE = re.compile(r"^Ran 0 tests\b", re.M)
+_UNITTEST_COUNT_RE = re.compile(r"^Ran (\d+) tests?\b", re.M)
 _PYTEST_ZERO_RE = re.compile(r"(?:^no tests ran\b|\bcollected 0 items\b)", re.M | re.I)
+_PYTEST_SUMMARY_LINE_RE = re.compile(r"^\s*=*.*\bin \d+(?:\.\d+)?s\b.*$", re.M)
+_PYTEST_PASSED_RE = re.compile(r"(?:^|[=,\s])(\d+)\s+passed\b")
 
 
 class TargetedError(RuntimeError):
@@ -270,14 +276,14 @@ def resolve_runner(
 
     if isinstance(spec, list) and spec and all(isinstance(x, list) for x in spec):
         raise TargetedError(
-            "無法從複合 check 指令清單推導單一測試框架；若使用自訂測試入口，請在 .agora/config.json 宣告 check_framework。"
+            "無法從複合 check 指令清單推導單一測試框架；若使用自訂測試入口，請在 .agora/config.json 宣告 check_framework，並加上 target_format。"
         )
 
     try:
         planned = baseline.plan(spec)
     except ValueError as exc:
         raise TargetedError(
-            f"無法推導測試框架：{exc}；若使用自訂測試入口，請在 .agora/config.json 宣告 check_framework。"
+            f"無法推導測試框架：{exc}；若使用自訂測試入口，請在 .agora/config.json 宣告 check_framework，並加上 target_format。"
         ) from exc
 
     framework = planned["framework"]
@@ -504,6 +510,126 @@ def _next_log_path(dispatch_dir: Path) -> Path:
     return dispatch_dir / f"test-{stamp}-{uuid.uuid4().hex[:6]}.log"
 
 
+def _parse_tests_count(framework: str, output: str) -> Optional[int]:
+    """從局部測試輸出解析執行／通過的測試項數；無法解析時回傳 None。"""
+    if not output:
+        return None
+    if framework == "unittest":
+        matches = _UNITTEST_COUNT_RE.findall(output)
+        if matches:
+            return sum(int(m) for m in matches)
+    elif framework == "pytest":
+        total = 0
+        found = False
+        for line in _PYTEST_SUMMARY_LINE_RE.findall(output):
+            for m in _PYTEST_PASSED_RE.findall(line):
+                total += int(m)
+                found = True
+        if found:
+            return total
+    return None
+
+
+def _write_last_result(dispatch_dir: Path, record: Dict[str, object]) -> Path:
+    """將最後一次局部測試摘要以原子寫入方式存成小型 JSON，供 status／結案摘要輕量讀取。"""
+    path = dispatch_dir / LAST_RESULT_FILENAME
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def format_test_result(record: Dict[str, object]) -> str:
+    """將單筆局部測試紀錄格式化為人類可讀的一行摘要。"""
+    passed = record.get("passed")
+    if passed is True:
+        count = record.get("tests_count")
+        if isinstance(count, int) and count > 0:
+            return f"最後一次 agora test：通過（{count} 項）"
+        return "最後一次 agora test：通過"
+    if passed is False:
+        if record.get("timed_out"):
+            return "最後一次 agora test：失敗（逾時）"
+        return "最後一次 agora test：失敗"
+    return "最後一次 agora test：已有紀錄"
+
+
+def latest_test_record(dispatch_dir: Path) -> Optional[Dict[str, object]]:
+    """輕量讀取分派控制目錄的最後一次 agora test 結果；不重新解析大型 .log 檔。"""
+    if not dispatch_dir or not dispatch_dir.is_dir():
+        return None
+    last_path = dispatch_dir / LAST_RESULT_FILENAME
+    if last_path.is_file():
+        try:
+            data = json.loads(last_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            return data
+    first_log = next(dispatch_dir.glob("test-*.log"), None)
+    if first_log is not None:
+        return {
+            "exit_code": None,
+            "passed": None,
+            "timed_out": False,
+            "tests_count": None,
+            "targets_count": None,
+            "time": None,
+            "log": first_log.name,
+        }
+    return None
+
+
+def dispatch_test_summary(
+    relay: Optional[dict],
+    *,
+    dispatch_dir: Optional[Path] = None,
+) -> Optional[Dict[str, object]]:
+    """依工作說明實際記錄的 `targeted_test_offered` 旗標與分派控制目錄紀錄，產生局部測試摘要。
+
+    只有在工作說明實際要求接手方使用 `agora test`（`targeted_test_offered is True`）時才判斷；
+    省略 `agora test`（權限不足或自訂入口未宣告 target_format）與非隔離分派皆回傳 None。
+    """
+    if not isinstance(relay, dict) or relay.get("targeted_test_offered") is not True:
+        return None
+    target_dir = dispatch_dir
+    if target_dir is None and relay.get("manifest"):
+        target_dir = Path(relay["manifest"]).parent
+    if target_dir is None:
+        return None
+    record = latest_test_record(target_dir)
+    if record is None:
+        return {
+            "offered": True,
+            "executed": False,
+            "passed": None,
+            "exit_code": None,
+            "timed_out": False,
+            "tests_count": None,
+            "targets_count": None,
+            "time": None,
+            "log": None,
+            "summary": UNTESTED_WARNING,
+            "warning": UNTESTED_WARNING,
+        }
+    return {
+        "offered": True,
+        "executed": True,
+        "passed": record.get("passed"),
+        "exit_code": record.get("exit_code"),
+        "timed_out": bool(record.get("timed_out")),
+        "tests_count": record.get("tests_count"),
+        "targets_count": record.get("targets_count"),
+        "time": record.get("time"),
+        "log": record.get("log"),
+        "summary": format_test_result(record),
+        "warning": None,
+    }
+
+
 def run_targeted_tests(
     ws,
     *,
@@ -594,6 +720,18 @@ def run_targeted_tests(
     )
     full_output = header + result["output"]
     log_path.write_text(full_output, encoding="utf-8")
+    _write_last_result(dispatch_dir, {
+        "exit_code": result["exit_code"],
+        "passed": result["exit_code"] == 0,
+        "timed_out": bool(result["timed_out"]),
+        "tests_count": _parse_tests_count(str(runner["framework"]), str(result["output"])),
+        "targets_count": len(validated),
+        "targets": list(validated),
+        "framework": str(runner["framework"]),
+        "elapsed": result["elapsed"],
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "log": log_path.name,
+    })
 
     tail = result["output"].strip()[-TAIL_CHARS:]
     if tail:
