@@ -98,6 +98,7 @@ $A changes <id> [--json]                            # 分派期間的變更（�
 $A finalize <id> [--dispatch-id <分派ID>]             # 程序結束後，完整驗證保留成果並提交
 $A merge <id> [--dispatch-id <分派ID>] [--keep | --delete-branch]  # 使用者同意後，以 --no-ff 合併分支、整合驗證並預設清 worktree、保留分支
 $A recall <id> [--wait [秒數]]                       # 請接手方停止；--wait 等到真的停止（預設最多 600 秒）
+$A recall <id> --abort-check [--wait [秒數]]         # 主持方要求中止該討論串的驗證
 $A check                                            # 工作區驗證（語法檢查＋測試）
 $A test                                             # 隔離分派內跑相關測試（讀 test-targets.txt 或依變更自動挑選；不作為提交依據）
 $A build                                            # 專案建置（.agora/config.json 的 build 指令）
@@ -165,6 +166,8 @@ manifest 保存兩份診斷結果、時間、log 及核准理由；commit 記錄
   assign 必須先寫入狀態再啟動背景程序（背景程序一啟動就讀取它），所以用這段緩衝，而不是先啟動再寫入。
 - `recall` 依當時狀態說明多久會停：等待額度時約 1 分鐘內（每分鐘檢查一次）；正在執行某一輪時，要等這一輪結束（會顯示第幾輪、已執行多久）。
   可用 `agora recall <討論串> --wait 540` 等到真的停止。停止或完成時 exit code 0，以其他狀態結束為 1，逾時為 2。
+- 完整驗證明顯異常時，主持方可執行 `agora recall <討論串> --abort-check`。排隊中的驗證會退出，執行中的驗證會自行結束程序樹，確認退出後釋放槽位。沒有進行中的驗證時，指令會回報現況。中止要求僅適用於當下的批次。
+- `agora status <討論串>` 顯示完整驗證已執行的時間。有同一工作區、同類驗證的成功紀錄時，會顯示最近五次以內的耗時中位數。
 - 不提供強制中止（`--now`）：每一輪結束時，Agora 會還原接手方改動的 hook、自動執行的設定與 `.agora/config.json`（見[權限與安全](#權限與安全)）。
   中途終止會跳過這一步，等於讓接手方繞過指令白名單；被中斷的 CLI 對話狀態也無法預期。
   真的必須立刻停止時，從工作管理員結束接手程序，再用 `agora changes <id>` 與 `git status` 檢查工作區，並手動確認 `.claude/`、`.agents/`、`.codex/`、git hooks 沒有被改動。
@@ -421,7 +424,7 @@ Agora 在建立訊息、背景 job 或派工 worktree 前立即回報 sandbox �
 - **固定基準審查**：`agora changes` 與審查比對基準改為固定 `base SHA...branch`，避免基準漂移。
 - **確認程序結束才可清理**：未 merge 的成果、branch 與 worktree 均妥善保留，停止或中斷時不會提前清理。
 - hook 與會自動執行指令的設定（`.claude/settings*.json`、`.agents/hooks.json`、`.codex/config.toml`、`.codex/hooks.json`、`.vscode/tasks.json`、git hooks）改了等於繞過指令白名單：Claude 接手時直接禁止編輯 `.claude/`、`.agents/`、`.codex/`、`.git/` 與 `.vscode/tasks.json`；每輪結束時這些檔案被新增、修改或刪除都會還原，並記在逐字稿。
-- `.agora/config.json` 的 `build`、`check`、`check_framework`、`add_dirs` 與沙箱設定決定接手方能執行的指令與能寫的範圍：接手方執行的 `agora build`／`check`／`test` 用該輪開始時的指令（以環境變數 `AGORA_LOCKED_COMMANDS` 帶入），中途改設定檔也不會被執行；被改動的設定在該輪結束時還原，並記在逐字稿。
+- `.agora/config.json` 的 `build`、`check`、`check_framework`、`check_timeout_seconds`、`add_dirs` 與沙箱設定受保護。接手方執行的 `agora build`／`check`／`test` 從環境變數 `AGORA_LOCKED_COMMANDS` 取得凍結設定。接手期間修改的受保護設定會在該輪結束時還原，並記在逐字稿。
 - 被 Agora 呼叫的 CLI 帶 `AGORA_INVOKED=1`，無法再呼叫 Agora，避免互相無限呼叫。
 - Antigravity 的指令權限是**完整比對**，使用工作說明中的指令形式（`agora` 或 `python <路徑>/agora.py`），只允許固定、不帶參數的子指令與 `git status`、`git diff`、`git log`。權限是全域設定，升級後請重新執行 `agora install` 補上新增的指令。派工與續跑會在缺少 `quota`、`check` 或專案設定的 `build` 時拒絕分派。若只有局部測試權限缺少，會警告並從工作說明省略局部測試指令，Agora 收尾時仍會執行完整驗證。
 
@@ -467,6 +470,7 @@ Agora 在建立訊息、背景 job 或派工 worktree 前立即回報 sandbox �
 - `summarizer`：`summarize` 沒給 `--by` 時的總結方，例如 `"claude"`。
 - `build`：`agora build` 執行的建置指令，例如 `"west build"`。有設定時，接手方完成工作前也會執行。
 - `check`：`agora check` 在語法檢查後執行的驗證指令，例如 `[".venv\\Scripts\\python.exe", "-m", "pytest", "-q"]`；沒設定時自動偵測（見[接手方的驗證環境](#接手方的驗證環境)）。`check` 不包含建置。
+- `check_timeout_seconds` 接受非負整數，預設為 7200 秒，`0` 表示不限。Agora 在分派時凍結設定，從取得驗證槽位起計時。適用於完整 `agora check`、收尾、`agora merge` 整合驗證與基準重跑。局部 `agora test` 有獨立的 300 秒上限。完整驗證逾時或被中止後，成果及紀錄會保留，主持方可用 `agora finalize` 或 `agora merge` 重跑相應的驗證。
 - `check_framework`：可選，當 `check` 使用自訂測試入口（不是標準 `python -m unittest|pytest`）時，宣告輸出格式、單項重跑範本、環境變數與選測格式，讓既有失敗比對、`agora test` 與整合驗證失敗解析能正常運作（見下方[自訂測試入口（`check_framework`）](#自訂測試入口check_framework)）。
 - `add_dirs`：Codex 接手工作（workspace-write）時額外可寫的目錄，相對路徑以工作區為準，不存在的略過。
 

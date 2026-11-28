@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from agoralib import __version__, baseline, completions, config, jobs, parties, quota, shares, worktree
+from agoralib import __version__, baseline, checkqueue, completions, config, jobs, parties, quota, shares, worktree
 
 FAILED_TESTS_PREVIEW_LIMIT = 20
 ENV_SUMMARY_KEYS = (
@@ -498,6 +498,9 @@ def _check_summary(meta: dict) -> str:
     cr = meta.get("check_result") or {}
     if not cr:
         return "無紀錄"
+    interruption = checkqueue.interruption_summary(cr)
+    if interruption:
+        return interruption
     code = cr.get("exit_code")
     status = f"exit={code}"
     if code != 0 and meta.get("preexisting_approval"):
@@ -642,6 +645,7 @@ def _main_check_environment(root: Path, record_path: Optional[Path] = None) -> T
         parties.LOCKED_ENV,
         parties.NESTED_ENV,
         baseline.RECORD_ENV,
+        checkqueue.INTEGRATION_CONTEXT_ENV,
     ):
         env.pop(key, None)
     env["AGORA_WORKSPACE"] = str(root)
@@ -651,7 +655,7 @@ def _main_check_environment(root: Path, record_path: Optional[Path] = None) -> T
     return python, env
 
 
-def run_main_check(root: Path, record_dir: Optional[Path] = None) -> dict:
+def run_main_check(root: Path, record_dir: Optional[Path] = None, *, dispatch=None, batch_id=None) -> dict:
     """Run `agora check` once in the main workspace as post-merge integration verification."""
     target_dir = Path(record_dir) if record_dir is not None else (root / ".agora" / "integration-checks")
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -662,6 +666,14 @@ def run_main_check(root: Path, record_dir: Optional[Path] = None) -> dict:
     test_log = target_dir / f"{stem}.tests.log"
 
     python, env = _main_check_environment(root, record_path=record)
+    batch_id = batch_id or uuid.uuid4().hex
+    context = {"batch_id": batch_id}
+    if dispatch:
+        context.update({
+            "thread": dispatch["thread"], "dispatch_id": dispatch["dispatch_id"],
+            "check_timeout_seconds": config.check_timeout_seconds(dispatch.get("commands") or {}),
+        })
+    env[checkqueue.INTEGRATION_CONTEXT_ENV] = json.dumps(context)
     command = [python, str(parties.AGORA_ROOT / "agora.py"), "--workspace", str(root), "check"]
     outer_start = time.monotonic()
     proc = subprocess.run(
@@ -686,10 +698,13 @@ def run_main_check(root: Path, record_dir: Optional[Path] = None) -> dict:
     if check_framework is None:
         check_framework = config.load(root).get("check_framework")
     test_exit_code = evidence.get("exit_code")
-    failed_tests, failed_complete, failed_framework = _extract_failed_tests(
-        raw, check_command, test_exit_code if test_exit_code is not None else proc.returncode,
-        check_framework=check_framework,
-    )
+    if evidence.get("status") in checkqueue.INTERRUPTED:
+        failed_tests, failed_complete, failed_framework = [], False, None
+    else:
+        failed_tests, failed_complete, failed_framework = _extract_failed_tests(
+            raw, check_command, test_exit_code if test_exit_code is not None else proc.returncode,
+            check_framework=check_framework,
+        )
 
     env_summary = evidence.get("environment")
     if not isinstance(env_summary, dict):
@@ -704,6 +719,8 @@ def run_main_check(root: Path, record_dir: Optional[Path] = None) -> dict:
     }
     return {
         "exit_code": proc.returncode,
+        "batch_id": batch_id,
+        **{key: evidence.get(key) for key in ("status", "timeout_seconds")},
         "command": parties.redact(command),
         "check_command": parties.redact(check_command) if check_command is not None else None,
         "time": _now_str(),
@@ -958,10 +975,12 @@ def merge_dispatch(
         integration_sha = merge_sha or worktree.git(root, "rev-parse", "HEAD")
         dispatch_dir = Path(meta["manifest"]).parent
         try:
-            check_result = run_check(root) if run_check is not None else run_main_check(root, record_dir=dispatch_dir)
-        except (OSError, subprocess.SubprocessError) as exc:
+            check_result = (run_check(root) if run_check is not None
+                            else run_main_check(root, record_dir=dispatch_dir, dispatch=meta))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
             check_result = {"exit_code": 1, "output_tail": f"無法執行整合檢查：{exc}"}
-        check_passed = check_result.get("exit_code") == 0
+        interruption = checkqueue.interruption_summary(check_result)
+        check_passed = not interruption and check_result.get("exit_code") == 0
         meta["merge_record"]["check_result"] = check_result
         meta["merge_record"]["check_passed"] = check_passed
         _sync_dispatch_records(thread, meta)
@@ -970,8 +989,10 @@ def merge_dispatch(
             f"（分派 {key}｜branch：{branch}｜merge：{merge_sha or '已合併'}｜exit={check_result.get('exit_code')}）"
         ]
         if not check_passed:
-            note_lines.insert(0, f"合併已完成（SHA：{integration_sha}），只有整合檢查失敗。")
-            note_lines.append("不回滾合併，保留 worktree 與分支，請修正後再處理。")
+            outcome = interruption or "只有整合檢查失敗"
+            note_lines.insert(0, f"合併已完成（SHA：{integration_sha}），{outcome}。")
+            note_lines.append("已完成的合併不回滾。已保留 worktree 與分支，處理原因後只需重跑驗證。")
+            note_lines.append(f'重跑指令：agora merge "{thread.name}" --dispatch-id {key}')
         note_lines.extend(_format_check_evidence(check_result))
         tail = (check_result.get("output_tail") or "").strip()
         if tail:
@@ -996,7 +1017,7 @@ def merge_dispatch(
                 "check_passed": False,
                 "check_ran": True,
                 "preflight_warnings": preflight_warnings,
-                "cleanup": {"status": "skipped_check_failed", "reason": "整合驗證失敗，不回滾合併且不清理"},
+                "cleanup": {"status": "skipped_check_failed", "reason": interruption or "整合驗證失敗，不回滾合併且不清理"},
             }
     else:
         _sync_dispatch_records(thread, meta)
@@ -1268,11 +1289,10 @@ def cmd_merge(ws, args) -> None:
         for warning in result.get("preflight_warnings") or []:
             print(f"⚠️ {warning}")
         cr = result.get("check_result") or {}
-        print(
-            f"⚠️ 合併已完成（SHA：{result['integration_sha']}），只有整合檢查失敗"
-            f"（exit={cr.get('exit_code')}）。"
-        )
-        print("已保留 worktree 與分支。")
+        outcome = checkqueue.interruption_summary(cr) or f"只有整合檢查失敗（exit={cr.get('exit_code')}）"
+        print(f"⚠️ 合併已完成（SHA：{result['integration_sha']}），{outcome}。")
+        print("已完成的合併不回滾。已保留 worktree 與分支，處理原因後只需重跑驗證。")
+        print(f'重跑指令：agora merge "{args.thread}" --dispatch-id {result["dispatch_id"]}')
         for line in _format_check_evidence(cr):
             print(line)
         tail = (cr.get("output_tail") or "").strip()

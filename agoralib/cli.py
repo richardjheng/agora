@@ -1475,6 +1475,10 @@ def _cmd_assign_locked(ws: Workspace, args):
     if relay_alive(old) or jobs.alive(old):
         sys.exit(f"此討論串已有進行中的分派（{NAMES[old['worker']]}），請先 recall。")
     cfg = ws.config()
+    try:
+        timeout_seconds = config.check_timeout_seconds(cfg)
+    except ValueError as exc:
+        sys.exit(f"無效的驗證設定：{exc}")
     if cfg.get("check_framework") is not None:
         try:
             config.validate_check_framework(cfg.get("check_framework"), root=ws.root)
@@ -1497,6 +1501,7 @@ def _cmd_assign_locked(ws: Workspace, args):
     else:
         worker, plan, decision = pick_worker(ws, owner, ws.enabled(), state, tier, model_arg, effort_arg)
     commands = {k: cfg.get(k) for k in LOCKED_KEYS}
+    commands["check_timeout_seconds"] = timeout_seconds
     guard_agy_assignment(worker, commands)
     subagents_arg = getattr(args, "subagents", None)
     subagents = subagents_arg == "on"
@@ -1826,13 +1831,15 @@ def sleep_until(thread: Path, ts: float) -> bool:
     return True
 
 
-GUARDED_KEYS = ("build", "check", "check_framework", "add_dirs")
-LOCKED_KEYS = ("build", "check", "check_framework")   # 接手當輪以環境變數帶給 agora build / check / test
+LOCKED_KEYS = ("build", "check", "check_framework", "check_timeout_seconds")
+GUARDED_KEYS = (*LOCKED_KEYS, "add_dirs")
 
 
 def guarded_settings(data: dict) -> dict:
     """接手方不能自己改的設定：會影響它能執行的指令（build、check）與能寫的範圍（add_dirs、沙箱）"""
+    timeout = data.get("check_timeout_seconds", config.DEFAULT_CHECK_TIMEOUT_SECONDS)
     return {**{k: data.get(k) for k in GUARDED_KEYS},
+            "check_timeout_seconds": (type(timeout), timeout),
             "sandbox": {p: item["sandbox"] for p, item in (data.get("parties") or {}).items()
                         if isinstance(item, dict) and item.get("sandbox")}}
 
@@ -1880,7 +1887,8 @@ def guard_config(root: Path, original: Optional[str], thread: Path, worker: str)
         for p, value in old_sandbox.items():
             after.setdefault("parties", {}).setdefault(p, {})["sandbox"] = value
         config.save(root, after)
-    add_system_note(thread, f"⚠️ {NAMES[worker]} 這輪改動了 .agora/config.json 的 build／check／check_framework／add_dirs／沙箱設定，已還原。"
+    add_system_note(thread, f"⚠️ {NAMES[worker]} 這輪改動了 .agora/config.json 的 build／check／check_framework／"
+                            f"check_timeout_seconds／add_dirs／沙箱設定，已還原。"
                             f"這些設定只能由 {NAMES[HUMAN]} 調整；若是 {NAMES[HUMAN]} 在這段期間自己改的，請再設定一次。")
     return True
 
@@ -2105,11 +2113,10 @@ def cmd_work(ws: Workspace, args):
                 opts["subagents"] = relay["subagents"]
         opts["_stats"] = {}
         # 接手方執行的 agora build / check 用這輪開始時的指令，這輪中途改設定檔也不會被執行
-        opts["env"] = {LOCKED_ENV: json.dumps({k: cfg.get(k) for k in LOCKED_KEYS}, ensure_ascii=False)}
+        opts["env"] = {LOCKED_ENV: json.dumps({k: cfg[k] for k in LOCKED_KEYS if k in cfg}, ensure_ascii=False)}
         opts["subagents"] = relay.get("subagents") is True
         if task:
             opts["env"].update(worktree.environment(task))
-            opts["env"][LOCKED_ENV] = json.dumps({k: cfg.get(k) for k in LOCKED_KEYS}, ensure_ascii=False)
             slots = checkqueue.slots_dir(task["control_root"])
             slots.mkdir(parents=True, exist_ok=True)
             test_slots = checkqueue.slots_dir(task["control_root"], dirname=checkqueue.TEST_SLOTS_DIRNAME)
@@ -2309,8 +2316,20 @@ def progress_blocks(thread: Path) -> List[str]:
 def cmd_status(ws: Workspace, args):
     thread = ws.resolve_thread(args.thread)
     relay, alive, timed_out = wait_relay(thread, args.wait)
+    try:
+        verifications = checkqueue.matching_verifications(ws.control_root, thread)
+    except (OSError, TimeoutError):
+        verifications = []
     if not relay:
-        print(json.dumps({"status": None}) if args.json else "此討論串沒有分派紀錄。")
+        if args.json:
+            data = {"status": None}
+            if verifications:
+                data["active_verifications"] = verifications
+            print(json.dumps(data, ensure_ascii=False))
+        else:
+            print("此討論串沒有分派紀錄。")
+            for verification in verifications:
+                print(checkqueue.activity_summary(verification))
         if args.wait:
             sys.exit(1)
         return
@@ -2331,6 +2350,23 @@ def cmd_status(ws: Workspace, args):
         if environment_status == "failed":
             sender = relay.get("from") or HUMAN
             environment_hint = f"{agora_cmd()} assign {thread.name} --resume {relay['dispatch_id']} --from {sender}"
+    check_results = {
+        "check": relay.get("check_result"),
+        "merge": (relay.get("merge_record") or {}).get("check_result"),
+        "baseline": (relay.get("baseline_comparison") or {}).get("verification"),
+    }
+    if relay.get("manifest"):
+        directory = Path(relay["manifest"]).parent
+        try:
+            records = directory.glob("manual-check-*.json")
+            latest = max(records, key=lambda path: path.stat().st_mtime_ns, default=None)
+            if latest:
+                evidence = completions.read_object(latest)
+                check_results["manual"] = {
+                    key: evidence.get(key) for key in ("status", "batch_id", "timeout_seconds", "timing")
+                }
+        except (OSError, ValueError):
+            pass
     if args.json:
         print(json.dumps({"status": relay.get("status"), "worker": relay.get("worker"), "alive": alive,
                           "rounds": relay.get("rounds", 0), "timed_out": timed_out, "timeout_message": timeout_message,
@@ -2342,6 +2378,7 @@ def cmd_status(ws: Workspace, args):
                           "resume_count": relay.get("resume_count") or 0, "resumes": relay.get("resumes") or [],
                           "requested_scope": req_scope, "resume_hint": environment_hint or scope_hint,
                           "baseline_comparison": relay.get("baseline_comparison"),
+                          "active_verifications": verifications, "verification_results": check_results,
                           "failure_summary": failure_baseline.describe({**relay, "thread": str(thread)}),
                           **relay_model_fields(relay), "exit_code": code}, ensure_ascii=False, indent=2))
     else:
@@ -2352,6 +2389,13 @@ def cmd_status(ws: Workspace, args):
         print(f"接手方：{NAMES[relay['worker']]}｜狀態：{relay['status']}{waiting}｜已跑 {relay.get('rounds', 0)} 輪{resumed}｜"
               f"背景程序：{'執行中' if alive else '已結束'}｜更新：{relay.get('updated')}")
         print(relay_model_line(relay))
+        for verification in verifications:
+            print(checkqueue.activity_summary(verification))
+        labels = {"check": "完整驗證", "merge": "整合驗證", "baseline": "基準重跑", "manual": "手動驗證"}
+        for kind, result in check_results.items():
+            summary = checkqueue.interruption_summary(result)
+            if summary:
+                print(f"{labels[kind]}｜{summary}")
         if relay.get("worktree"):
             wt_note = "（已清理）" if (relay.get("cleanup_record") or {}).get("status") == "cleaned" and not Path(relay["worktree"]).exists() else ""
             print(f"分派：{relay.get('dispatch_id')}｜branch：{relay.get('branch')}｜worktree：{relay['worktree']}{wt_note}")
@@ -2398,7 +2442,27 @@ def recall_eta(relay: dict) -> str:
 
 def cmd_recall(ws: Workspace, args):
     guard_nested()
+    abort_check = getattr(args, "abort_check", False)
+    if abort_check and (os.getenv(worktree.MANIFEST_ENV) or os.getenv(worktree.DISPATCH_ENV)):
+        sys.exit("只有主持方可用 recall --abort-check。")
     thread = ws.resolve_thread(args.thread)
+    if abort_check:
+        checks = checkqueue.matching_verifications(ws.control_root, thread, request_abort=True)
+        if not checks:
+            print("目前沒有進行中的驗證。")
+            return
+        print(f"已要求中止驗證（{len(checks)} 批），由驗證程序結束執行或退出排隊。")
+        if args.wait is not None:
+            batches = {entry["batch_id"] for entry in checks}
+            deadline = time.monotonic() + args.wait
+            while any(entry["batch_id"] in batches for entry in
+                      checkqueue.matching_verifications(ws.control_root, thread)):
+                if time.monotonic() >= deadline:
+                    print(f"等待驗證結束逾時（{args.wait} 秒）。")
+                    sys.exit(2)
+                time.sleep(checkqueue.DEFAULT_POLL_INTERVAL)
+            print("已中止的驗證批次已結束。")
+        return
     relay = current_relay(thread)
     if not relay or relay.get("status") not in RELAY_ACTIVE or not relay_alive(relay):
         print("目前沒有進行中的接手" + (f"（狀態：{relay['status']}）" if relay else "") + "，不需要收回。")
@@ -2935,7 +2999,7 @@ def missing_agy_commands(agora: str) -> Tuple[str, ...]:
     return tuple(sub for sub in AGENT_COMMANDS if f"command({agora} {sub})" not in allow)
 
 
-def run_configured_command(spec, cwd: Path, *, pytest_without_cache=False) -> subprocess.CompletedProcess:
+def run_configured_command(spec, cwd: Path, *, pytest_without_cache=False, verification=None) -> subprocess.CompletedProcess:
     """執行 .agora/config.json 設定的指令：字串交給 shell；字串清單直接執行（不經 shell，
     Windows 上先找出 .exe/.cmd 的完整路徑）；清單的清單依序執行，遇到失敗就停"""
     kw = dict(cwd=cwd, env=worktree.project_environment(os.environ), capture_output=True, text=True, encoding="utf-8",
@@ -2943,21 +3007,23 @@ def run_configured_command(spec, cwd: Path, *, pytest_without_cache=False) -> su
     if pytest_without_cache:
         addopts = kw["env"].get("PYTEST_ADDOPTS", "")
         kw["env"]["PYTEST_ADDOPTS"] = f"-p no:cacheprovider {addopts}".rstrip()
+    run = verification.run if verification else subprocess.run
     if isinstance(spec, str):
-        return subprocess.run(spec, shell=True, **kw)
+        return run(spec, shell=True, **kw)
     if isinstance(spec, list) and spec and all(isinstance(x, list) for x in spec):
         outputs, proc = [], None
         for sub in spec:
-            proc = run_configured_command(sub, cwd, pytest_without_cache=pytest_without_cache)
+            proc = run_configured_command(sub, cwd, pytest_without_cache=pytest_without_cache,
+                                          verification=verification)
             outputs.append((proc.stdout + proc.stderr).strip())
-            if proc.returncode:
+            if proc.returncode or (verification and verification.status in checkqueue.INTERRUPTED):
                 break
         return subprocess.CompletedProcess(spec, proc.returncode, "\n".join(filter(None, outputs)), "")
     if isinstance(spec, list) and spec and not any(isinstance(x, (list, dict)) for x in spec):
         args = [str(x) for x in spec]
         exe = shutil.which(args[0]) or args[0]
         try:
-            return subprocess.run([exe, *args[1:]], **kw)
+            return run([exe, *args[1:]], **kw)
         except FileNotFoundError:
             return subprocess.CompletedProcess(spec, 127, "", f"找不到指令：{args[0]}")
     raise ValueError(f"無效的指令格式：{spec!r}（要是字串、字串清單，或字串清單的清單）")
@@ -2977,7 +3043,11 @@ def command_config(ws: Workspace) -> dict:
     if not isinstance(data, dict):
         sys.exit(f"無法讀取 Agora 帶入的建置與驗證指令（{LOCKED_ENV}）。")
     task = active_task(ws)
-    return worktree.rebase_command(data, task) if task else data
+    if task:
+        frozen = task.get("commands") or {}
+        data = {**data, "check_timeout_seconds": frozen.get("check_timeout_seconds", config.DEFAULT_CHECK_TIMEOUT_SECONDS)}
+        return worktree.rebase_command(data, task)
+    return data
 
 
 def active_task(ws: Workspace):
@@ -3007,10 +3077,11 @@ def checked_task_environment(ws: Workspace, *, refresh=False):
         sys.exit(f"隔離環境驗證失敗：{exc}")
 
 
-def run_task_check(meta):
+def run_task_check(meta, *, manual=False):
     env = worktree.environment(meta)
     env[LOCKED_ENV] = json.dumps(meta["commands"], ensure_ascii=False)
-    record = Path(meta["manifest"]).parent / ("check-" + uuid.uuid4().hex + ".json")
+    prefix = "manual-check" if manual else "check"
+    record = Path(meta["manifest"]).parent / f"{prefix}-{uuid.uuid4().hex}.json"
     env[failure_baseline.RECORD_ENV] = str(record)
     command = [str(worktree.python_path(Path(meta["worktree"]))), str(AGORA_ROOT_DIR / "agora.py"),
                "--workspace", meta["worktree"], "check"]
@@ -3038,6 +3109,7 @@ def run_task_check(meta):
     test_log.write_text(raw, encoding="utf-8")
     (record.parent / "check.log").write_text(output, encoding="utf-8")
     return {"exit_code": proc.returncode, "command": command, "log": str(log), "time": now_str(),
+            **{key: evidence.get(key) for key in ("status", "batch_id", "timeout_seconds", "timing")},
             "test_log": str(test_log),
             "output_tail": output[-3000:], "complete": evidence.get("complete", False),
             "syntax_errors": evidence.get("syntax_errors"), "test_exit_code": evidence.get("exit_code")}
@@ -3070,6 +3142,9 @@ def check_slot_context(ws: Workspace) -> Tuple[Path, Optional[Path], str]:
             return ws.control_root.resolve(), thread, label
         except (OSError, ValueError, KeyError):
             pass
+    integration = json.loads(os.getenv(checkqueue.INTEGRATION_CONTEXT_ENV, "{}"))
+    if integration.get("thread"):
+        return ws.control_root.resolve(), Path(integration["thread"]), integration["dispatch_id"]
     return ws.control_root.resolve(), None, ws.root.name
 
 
@@ -3090,9 +3165,11 @@ def cmd_check(ws: Workspace, args):
             meta = worktree.load(relay)
         except worktree.WorktreeError as e:
             sys.exit(str(e))
-        result = run_task_check(meta)
+        result = run_task_check(meta, manual=True)
         print(result["output_tail"])
         print(f"任務驗證（{meta['worktree']}）：exit={result['exit_code']}｜完整紀錄：{result['log']}")
+        if result.get("status") in checkqueue.INTERRUPTED:
+            print(f'重跑指令：{agora_cmd()} check --task "{args.task}"')
         sys.exit(0 if result["exit_code"] == 0 else 1)
     with checked_task_environment(ws, refresh=True):
         check_workspace(ws)
@@ -3103,9 +3180,14 @@ def check_workspace(ws: Workspace):
     check = cmd_cfg.get("check")
     check_framework = cmd_cfg.get("check_framework")
     source = ("分派當輪的設定" if os.getenv(LOCKED_ENV) is not None else ".agora/config.json") if check else None
-    task = bool(os.getenv(worktree.MANIFEST_ENV))
-    isolated = task or ws.root.resolve() != ws.control_root.resolve()
+    manifest = os.getenv(worktree.MANIFEST_ENV)
+    isolated = bool(manifest) or ws.root.resolve() != ws.control_root.resolve()
     integration = bool(os.getenv(worktree.INTEGRATION_CHECK_ENV))
+    integration_context = json.loads(os.getenv(checkqueue.INTEGRATION_CONTEXT_ENV, "{}"))
+    try:
+        timeout_seconds = config.check_timeout_seconds({**cmd_cfg, **integration_context})
+    except ValueError as exc:
+        sys.exit(str(exc))
     if not check:
         try:
             check, source = default_check(ws.root, strict_pytest=isolated or integration)
@@ -3136,22 +3218,32 @@ def check_workspace(ws: Workspace):
         print(f"未設定 check 指令，也沒有 tests/ 資料夾，略過測試（{source}）。")
         sys.exit(1 if errors or os.getenv(worktree.MANIFEST_ENV) else 0)
     control_root, task_thread, slot_label = check_slot_context(ws)
-    stop_check = (lambda: stop_requested(task_thread)) if task_thread else None
-    wait_start = time.monotonic()
+    stop_check = (lambda: stop_requested(task_thread)) if manifest and task_thread else None
+    verification = checkqueue.Verification(control_root, ws.root, "merge" if integration else "check",
+                                           timeout_seconds, thread=task_thread,
+                                           dispatch_id=slot_label if task_thread else None,
+                                           batch_id=integration_context.get("batch_id"))
+    record = os.getenv(failure_baseline.RECORD_ENV)
+    manual = bool(manifest and not record)
+    if manual:
+        record = Path(manifest).with_name(f"manual-check-{verification.identity['batch_id']}.json")
     try:
-        with checkqueue.acquire_slot(control_root, label=slot_label, stop_check=stop_check):
-            run_start = time.monotonic()
-            wait_seconds = round(max(0.0, run_start - wait_start), 3)
-            proc = (run_configured_command(check, ws.root, pytest_without_cache=True)
-                    if isolated else run_configured_command(check, ws.root))
-            run_seconds = round(max(0.0, time.monotonic() - run_start), 3)
+        with verification.acquire(label=slot_label, stop_check=stop_check):
+            proc = run_configured_command(check, ws.root, pytest_without_cache=isolated, verification=verification)
+            verification.finish(passed=not errors and proc.returncode == 0)
     except checkqueue.CheckStopped as e:
-        sys.exit(str(e))
+        if verification.status != "aborted":
+            sys.exit(str(e))
+        proc = subprocess.CompletedProcess(check, None, "", str(e))
     except PermissionError as e:
         sys.exit(f"驗證槽位目錄不可寫：{checkqueue.slots_dir(control_root)}（{e}）；未執行測試。")
     except ValueError as e:
         sys.exit(str(e))
-    if os.getenv(failure_baseline.RECORD_ENV):
+    output = proc.stdout + proc.stderr
+    note = verification.note()
+    if note:
+        output = (output.rstrip() + "\n" if output else "") + note + "\n"
+    if record:
         import locale
         from agoralib.parties import redact
         env_keys = (
@@ -3172,13 +3264,25 @@ def check_workspace(ws: Workspace):
             "locale_encoding": locale.getpreferredencoding(False) or "<未知>",
             "env": {k: (os.environ[k] if k in os.environ else "<未設定>") for k in env_keys},
         })
-        completions.atomic_write(Path(os.environ[failure_baseline.RECORD_ENV]), {
-            "complete": True, "syntax_errors": len(errors), "exit_code": proc.returncode,
-            "check_command": check, "check_framework": check_framework, "output": proc.stdout + proc.stderr,
-            "wait_seconds": wait_seconds, "run_seconds": run_seconds,
-            "timing": {"wait_seconds": wait_seconds, "run_seconds": run_seconds},
+        completions.atomic_write(Path(record), {
+            **verification.result(),
+            "complete": not note, "syntax_errors": len(errors), "exit_code": proc.returncode,
+            "check_command": check, "check_framework": check_framework, "output": output,
+            "timing": {"wait_seconds": verification.wait_seconds, "run_seconds": verification.run_seconds},
             "environment": env_summary,
         })
+    if note:
+        if not record or manual:
+            log = (Path(record).with_suffix(".log") if manual else
+                   checkqueue.slots_dir(control_root) / f"check-{verification.identity['batch_id']}.log")
+            log.write_text(output, encoding="utf-8")
+            print(f"完整紀錄：{log}")
+        print(output[-3000:].rstrip())
+        hint = f"{agora_cmd()} check"
+        if integration and task_thread:
+            hint = f'{agora_cmd()} merge "{task_thread.name}" --dispatch-id {slot_label}'
+        print(f"重跑指令：{hint}")
+        sys.exit(1)
     keep, in_failure = [], False
     for line in proc.stderr.splitlines() + proc.stdout.splitlines():
         if line.startswith(("ERROR:", "FAIL:")):
@@ -4275,6 +4379,7 @@ def main(argv=None):
 
     p = sub.add_parser("recall", help="請接手方在下一個檢查點暫停")
     p.add_argument("thread")
+    p.add_argument("--abort-check", action="store_true", help="主持方要求此討論串的完整驗證中止或退出排隊")
     p.add_argument("--wait", type=int, nargs="?", const=600, metavar="秒數",
                    help="等到接手方真的停止（預設最多 600 秒；逾時 exit code 2）")
     p.set_defaults(func=cmd_recall)

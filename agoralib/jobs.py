@@ -12,8 +12,10 @@ Windows 上關閉視窗會以「整棵程序樹」終止呼叫者，直接啟動
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime
@@ -233,8 +235,28 @@ def _terminate_handle(k, handle, target: int, deadline: float, failures: list):
         failures.append(f"等待 PID {target} 結束逾時或失敗")
 
 
-def kill_tree(pid: int, proc=None) -> str:
+def kill_tree(pid: int, proc=None, *, process_group=False, windows_job=None) -> str:
     """終止程序樹；傳回並顯示失敗診斷，taskkill 失敗時仍嘗試 Win32 / proc.kill。"""
+    if windows_job is not None:
+        graceful = windows_job.interrupt(pid)
+        if not graceful or not _wait_for_tree(proc, windows_job.active, CHECK_TERMINATION_GRACE):
+            windows_job.terminate()
+            _wait_for_tree(proc, windows_job.active)
+        return ""
+    if process_group:
+        active = lambda: _posix_group_active(pid)
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            proc.wait()
+            return ""
+        if not _wait_for_tree(proc, active, CHECK_TERMINATION_GRACE):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            _wait_for_tree(proc, active)
+        return ""
     diagnostics = []
     if sys.platform.startswith("win"):
         from agoralib.quota import NO_WINDOW
@@ -269,6 +291,182 @@ def kill_tree(pid: int, proc=None) -> str:
     if detail:
         print(detail, file=sys.stderr, flush=True)
     return detail
+
+
+CHECK_TERMINATION_GRACE = 10.0
+
+
+def _wait_for_tree(proc, active, timeout=None):
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while proc.poll() is None or active():
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def _posix_group_active(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    if not sys.platform.startswith("linux"):
+        return True
+    # Orphaned zombies in containers may linger until PID 1 reaps them.
+    for path in Path("/proc").iterdir():
+        if path.name.isdecimal():
+            try:
+                state, _, group, *_ = (path / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+            except (OSError, ValueError, IndexError):
+                continue
+            if group == str(pgid) and state not in ("Z", "X"):
+                return True
+    return False
+
+
+class _WindowsCheckJob:
+    """Put the suspended root in a job before it can spawn any descendants."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        self.ctypes = ctypes
+        self.types = wintypes
+        k = self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+        ]
+        k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k.GenerateConsoleCtrlEvent.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong),
+                        ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
+                        ("max_working_set", ctypes.c_size_t), ("active_process_limit", wintypes.DWORD),
+                        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD)]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [("basic", BasicLimits), ("io_counters", ctypes.c_ulonglong * 6),
+                        ("memory_limits", ctypes.c_size_t * 4)]
+
+        self.handle = k.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000   # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
+
+    def attach_and_resume(self, proc):
+        c, w, k = self.ctypes, self.types, self.kernel
+        if not k.AssignProcessToJobObject(self.handle, int(proc._handle)):
+            raise c.WinError(c.get_last_error())
+
+        class ThreadEntry(c.Structure):
+            _fields_ = [(name, w.DWORD) for name in ("size", "usage", "tid", "owner",
+                                                    "priority", "delta", "flags")]
+
+        k.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+        k.CreateToolhelp32Snapshot.restype = w.HANDLE
+        k.Thread32First.argtypes = k.Thread32Next.argtypes = [w.HANDLE, c.POINTER(ThreadEntry)]
+        k.OpenThread.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+        k.OpenThread.restype = w.HANDLE
+        k.ResumeThread.argtypes = [w.HANDLE]
+        k.ResumeThread.restype = w.DWORD
+        snapshot = k.CreateToolhelp32Snapshot(4, 0)   # TH32CS_SNAPTHREAD
+        if snapshot == c.c_void_p(-1).value:
+            raise c.WinError(c.get_last_error())
+        try:
+            entry = ThreadEntry(size=c.sizeof(ThreadEntry))
+            more = k.Thread32First(snapshot, c.byref(entry))
+            while more:
+                if entry.owner == proc.pid:
+                    thread = k.OpenThread(2, False, entry.tid)   # THREAD_SUSPEND_RESUME
+                    if not thread:
+                        raise c.WinError(c.get_last_error())
+                    try:
+                        if k.ResumeThread(thread) == 0xFFFFFFFF:
+                            raise c.WinError(c.get_last_error())
+                        return
+                    finally:
+                        k.CloseHandle(thread)
+                entry.size = c.sizeof(entry)
+                more = k.Thread32Next(snapshot, c.byref(entry))
+            raise OSError(f"找不到驗證程序 PID {proc.pid} 的啟動執行緒")
+        finally:
+            k.CloseHandle(snapshot)
+
+    def active(self):
+        c, w = self.ctypes, self.types
+
+        class Accounting(c.Structure):
+            _fields_ = [(name, c.c_longlong) for name in ("user", "kernel", "period_user", "period_kernel")] + [
+                (name, w.DWORD) for name in ("faults", "total", "active", "terminated")
+            ]
+
+        info = Accounting()
+        if not self.kernel.QueryInformationJobObject(self.handle, 1, c.byref(info), c.sizeof(info), None):
+            raise c.WinError(c.get_last_error())
+        return info.active != 0
+
+    def interrupt(self, pid):
+        # CTRL_BREAK_EVENT requires a shared console. Headless checks go directly to job termination.
+        return bool(self.kernel.GenerateConsoleCtrlEvent(signal.CTRL_BREAK_EVENT, pid))
+
+    def terminate(self):
+        if not self.kernel.TerminateJobObject(self.handle, 1):
+            raise self.ctypes.WinError(self.ctypes.get_last_error())
+
+    def close(self):
+        self.kernel.CloseHandle(self.handle)
+
+
+def run_verification_command(command, *, interrupted, **kwargs):
+    """Capture both streams without letting inherited pipe handles block cancellation."""
+    kwargs.pop("capture_output")
+    windows = sys.platform.startswith("win")
+    if windows:
+        flags = kwargs.pop("creationflags", 0)
+        kwargs["creationflags"] = flags | subprocess.CREATE_NEW_PROCESS_GROUP | 0x4  # CREATE_SUSPENDED
+    else:
+        kwargs["start_new_session"] = True
+    encoding = kwargs.get("encoding", "utf-8")
+    errors = kwargs.get("errors", "replace")
+    with tempfile.TemporaryFile(mode="w+", encoding=encoding, errors=errors) as stdout, \
+            tempfile.TemporaryFile(mode="w+", encoding=encoding, errors=errors) as stderr:
+        job = _WindowsCheckJob() if windows else None
+        try:
+            proc = subprocess.Popen(command, stdout=stdout, stderr=stderr, **kwargs)
+            if job:
+                try:
+                    job.attach_and_resume(proc)
+                except BaseException:
+                    proc.kill()
+                    proc.wait()
+                    raise
+            active = job.active if job else lambda: _posix_group_active(proc.pid)
+            try:
+                while not interrupted():
+                    if proc.poll() is not None and not active():
+                        break
+                    time.sleep(0.05)
+            finally:
+                if proc.poll() is None or active():
+                    kill_tree(proc.pid, proc, process_group=not windows, windows_job=job)
+            stdout.seek(0)
+            stderr.seek(0)
+            return subprocess.CompletedProcess(command, proc.returncode, stdout.read(), stderr.read())
+        finally:
+            if job:
+                job.close()
 
 
 # ───────────────────────── 兩段式啟動 ─────────────────────────

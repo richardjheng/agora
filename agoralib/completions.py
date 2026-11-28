@@ -13,7 +13,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime
 
-from agoralib import jobs
+from agoralib import checkqueue, jobs
 
 RELAY_ACTIVE = ("starting", "running", "waiting", "checking")
 TERMINAL = {"done", "failed", "stopped", "interrupted", "blocked", "needs_upgrade", "max_rounds"}
@@ -52,7 +52,7 @@ def event(thread, kind, record, topic=""):
     return {"id": key, "thread": thread.name, "topic": topic, "type": kind,
             **{k: record.get(k) for k in ("dispatch_id", "job_id", "worker", "kind", "status", "branch",
                                          "commit_sha", "commit_status", "error", "blocked_reason",
-                                         "baseline_comparison", "merge_record", "cleanup_record")}}
+                                         "check_result", "baseline_comparison", "merge_record", "cleanup_record")}}
 
 
 def archive(thread, kind, record, topic=""):
@@ -102,7 +102,7 @@ def snapshot(root):
 
 
 @contextmanager
-def report_lock(home, wait):
+def report_lock(home, wait, *, stop_check=None):
     home.mkdir(parents=True, exist_ok=True)
     with open(home / "completion-report.lock", "a+b") as handle:
         if handle.seek(0, os.SEEK_END) == 0:
@@ -110,6 +110,8 @@ def report_lock(home, wait):
             handle.flush()
         deadline = time.monotonic() + wait
         while True:
+            if stop_check is not None and stop_check():
+                raise checkqueue.CheckStopped("已停止等待基準比對鎖。")
             try:
                 handle.seek(0)
                 if os.name == "nt":
@@ -166,7 +168,17 @@ def describe(item):
     kind = "分派" if item["type"] == "relay" else "討論"
     identity = item.get("dispatch_id") or item.get("job_id") or item["id"][:12]
     status = item["status"]
-    if status != "done":
+    check_result = item.get("check_result")
+    merge_result = (item.get("merge_record") or {}).get("check_result")
+    baseline_result = (item.get("baseline_comparison") or {}).get("verification")
+    check_summary = checkqueue.interruption_summary(check_result)
+    merge_summary = checkqueue.interruption_summary(merge_result)
+    thread_arg = f'\"{item["thread"]}\" --dispatch-id {identity}'
+    if check_summary or checkqueue.interruption_summary(baseline_result):
+        next_step = f"重新執行 agora finalize {thread_arg}"
+    elif merge_summary:
+        next_step = f"重新執行 agora merge {thread_arg}"
+    elif status != "done":
         next_step = "查看 progress.md 與錯誤，處理原因後重新分派" if kind == "分派" else "查看逐字稿與 job.err，處理原因後再討論"
         if status == "needs_upgrade":
             next_step = "以較高等級重新分派"
@@ -194,6 +206,9 @@ def describe(item):
     details = (f"branch={item.get('branch') or '無'}，commit={item.get('commit_sha') or '無'}"
                f"（{item.get('commit_status') or '未提交'}）")
     error = item.get("blocked_reason") or item.get("error")
+    outcomes = "｜".join(summary for summary in (check_summary, merge_summary)
+                        if summary and summary not in (error or ""))
     return one_line(f"{kind} {item['thread']} / {identity}｜{item.get('topic') or ''}｜{status}｜{details}"
-                    + (f"｜{error}" if error else "") + f"｜下一步：{next_step}"
+                    + (f"｜{error}" if error else "") + (f"｜{outcomes}" if outcomes else "")
+                    + f"｜下一步：{next_step}"
                     + ("｜" + baseline.describe(item) if item.get("baseline_comparison") else ""))

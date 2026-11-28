@@ -4,6 +4,7 @@
 {
   "build": "west build",
   "check": ["python", "-m", "unittest", "discover", "-s", "tests"],
+  "check_timeout_seconds": 7200,
   "add_dirs": ["../shared-cache"],
   "parties": {
     "claude":      {"enabled": true,  "model": "opus", "effort": "high", "share": 2, "subagents": false},
@@ -48,6 +49,7 @@ SANDBOX_MODES = ("workspace-write", "danger-full-access", "read-only")
 SANDBOX_PARTIES = ("codex",)
 CHECK_FRAMEWORK_OUTPUTS = ("unittest", "pytest")
 CHECK_FRAMEWORK_TARGET_FORMATS = ("path", "module")
+DEFAULT_CHECK_TIMEOUT_SECONDS = 7200
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
@@ -264,6 +266,14 @@ def check_concurrency(root: Path, data: Optional[dict] = None) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         return 1
     return raw
+
+
+def check_timeout_seconds(data: dict) -> int:
+    """完整驗證執行上限；0 表示不限，未設定的預設值為兩小時。"""
+    value = data.get("check_timeout_seconds", DEFAULT_CHECK_TIMEOUT_SECONDS)
+    if type(value) is not int or value < 0:
+        raise ValueError("check_timeout_seconds 必須是非負整數（0 表示不限）")
+    return value
 
 
 def validate_check_framework(spec, root: Optional[Path] = None) -> Optional[dict]:

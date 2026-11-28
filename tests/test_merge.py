@@ -391,7 +391,10 @@ class TestAgoraMerge(MergeTestBase):
 
         with patch.object(merge, "run_main_check", return_value={"exit_code": 0}) as check:
             result = merge.merge_dispatch(ws, self.thread)
-        check.assert_called_once_with(self.root, record_dir=Path(meta["manifest"]).parent)
+        self.assertEqual(check.call_args.args, (self.root,))
+        self.assertEqual(check.call_args.kwargs["record_dir"], Path(meta["manifest"]).parent)
+        self.assertEqual(check.call_args.kwargs["dispatch"]["dispatch_id"], meta["dispatch_id"])
+        self.assertEqual(check.call_count, 1)
         self.assertTrue(result["ok"])
         self.assertTrue(result["already_merged"])
         self.assertEqual(worktree.git(self.root, "rev-parse", "HEAD"), head_before)
@@ -409,10 +412,59 @@ class TestAgoraMerge(MergeTestBase):
         head = worktree.git(self.root, "rev-parse", "HEAD")
         with patch.object(merge, "run_main_check", return_value={"exit_code": 0}) as check:
             result = merge.merge_dispatch(ws, self.thread, keep=True)
-        check.assert_called_once_with(self.root, record_dir=Path(meta["manifest"]).parent)
+        self.assertEqual(check.call_args.kwargs["dispatch"]["dispatch_id"], meta["dispatch_id"])
+        self.assertEqual(check.call_count, 1)
         self.assertTrue(result["already_merged"])
         self.assertTrue(result["check_passed"])
         self.assertEqual(result["merge_sha"], head)
+
+    def test_integration_timeout_keeps_merge_and_reruns_against_same_head(self):
+        ws = cli.Workspace(self.root)
+        meta = self.make_committed_dispatch()
+        meta["commands"] = {"check_timeout_seconds": 1}
+        worktree.save(meta)
+        config.save(self.root, {"check": [sys._base_executable, "-c", "import time; time.sleep(60)"]})
+        first = merge.merge_dispatch(ws, self.thread, keep=True)
+        saved = self.read_meta(meta)["merge_record"]
+        self.assertFalse(first["ok"])
+        self.assertTrue(saved["merged"])
+        self.assertFalse(saved["check_passed"])
+        self.assertEqual(saved["check_result"]["status"], "timeout", saved["check_result"])
+        self.assertIn("驗證逾時（上限 1 秒）", Path(saved["check_result"]["test_log"]).read_text(encoding="utf-8"))
+        self.assertTrue(Path(meta["worktree"]).is_dir())
+        head = worktree.git(self.root, "rev-parse", "HEAD")
+        config.save(self.root, {"check": [sys._base_executable, "-c", "pass"]})
+        second = merge.merge_dispatch(ws, self.thread, keep=True)
+        self.assertTrue(second["already_merged"])
+        self.assertTrue(second["check_passed"], second["check_result"])
+        self.assertNotEqual(second["check_result"]["batch_id"], saved["check_result"]["batch_id"])
+        evidence = json.loads(Path(saved["check_result"]["record"]).read_text(encoding="utf-8"))
+        self.assertEqual(saved["check_result"]["batch_id"], evidence["batch_id"])
+        self.assertEqual(worktree.git(self.root, "rev-parse", "HEAD"), head)
+
+    def test_host_can_abort_running_integration_after_dispatch_has_finished(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        ws = cli.Workspace(self.root)
+        meta = self.make_committed_dispatch()
+        meta["commands"] = {"check_timeout_seconds": 6}
+        worktree.save(meta)
+        ready = self.root / ".agora" / "integration-started"
+        script = "from pathlib import Path; import sys, time; Path(sys.argv[1]).touch(); time.sleep(60)"
+        config.save(self.root, {"check": [sys._base_executable, "-c", script, str(ready)]})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(merge.merge_dispatch, ws, self.thread, keep=True)
+            deadline = time.monotonic() + 45
+            while not ready.is_file() and not future.done() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                cli.cmd_recall(ws, argparse.Namespace(thread=self.thread.name, abort_check=True, wait=None))
+            result = future.result(timeout=15)
+        self.assertTrue(ready.is_file(), result)
+        self.assertIn("已要求中止驗證", stdout.getvalue())
+        self.assertEqual(result["check_result"]["status"], "aborted")
+        self.assertTrue(self.read_meta(meta)["merge_record"]["merged"])
+        self.assertFalse(cli.stop_requested(self.thread))
 
     def test_missing_pytest_refuses_merge_for_configured_and_incoming_checks(self):
         ws = cli.Workspace(self.root)

@@ -127,6 +127,11 @@ class TestCheckFrameworkValidation(unittest.TestCase):
                     patch.object(cli.sandbox, "is_codex_sandbox", return_value=False):
                 with self.assertRaises(SystemExit) as caught:
                     cli.cmd_assign(ws, args)
+                for invalid in (-1, 1.5):
+                    with self.subTest(check_timeout_seconds=invalid):
+                        config.save(root, {"check_timeout_seconds": invalid})
+                        with self.assertRaisesRegex(SystemExit, "check_timeout_seconds"):
+                            cli.cmd_assign(ws, args)
             self.assertIn("check_framework", str(caught.exception.code))
             self.assertIn("不存在", str(caught.exception.code))
             self.assertFalse((root / ".agora" / "worktrees" / "badcf1").exists())
