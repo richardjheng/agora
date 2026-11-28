@@ -2350,9 +2350,11 @@ def cmd_status(ws: Workspace, args):
         if environment_status == "failed":
             sender = relay.get("from") or HUMAN
             environment_hint = f"{agora_cmd()} assign {thread.name} --resume {relay['dispatch_id']} --from {sender}"
+    integration_checks = merge.integration_checks_in_progress(thread, relay)
+    merge_in_progress = integration_checks.get(relay.get("dispatch_id"))
     check_results = {
         "check": relay.get("check_result"),
-        "merge": (relay.get("merge_record") or {}).get("check_result"),
+        "merge": None if merge_in_progress else (relay.get("merge_record") or {}).get("check_result"),
         "baseline": (relay.get("baseline_comparison") or {}).get("verification"),
     }
     if relay.get("manifest"):
@@ -2379,6 +2381,7 @@ def cmd_status(ws: Workspace, args):
                           "requested_scope": req_scope, "resume_hint": environment_hint or scope_hint,
                           "baseline_comparison": relay.get("baseline_comparison"),
                           "active_verifications": verifications, "verification_results": check_results,
+                          "integration_checks_in_progress": integration_checks,
                           "failure_summary": failure_baseline.describe({**relay, "thread": str(thread)}),
                           **relay_model_fields(relay), "exit_code": code}, ensure_ascii=False, indent=2))
     else:
@@ -2389,8 +2392,14 @@ def cmd_status(ws: Workspace, args):
         print(f"接手方：{NAMES[relay['worker']]}｜狀態：{relay['status']}{waiting}｜已跑 {relay.get('rounds', 0)} 輪{resumed}｜"
               f"背景程序：{'執行中' if alive else '已結束'}｜更新：{relay.get('updated')}")
         print(relay_model_line(relay))
+        merge_batches = {progress["batch_id"] for progress in integration_checks.values()}
+        queue_by_batch = {entry["batch_id"]: entry for entry in verifications if entry.get("kind") == "merge"}
         for verification in verifications:
-            print(checkqueue.activity_summary(verification))
+            if verification.get("batch_id") not in merge_batches:
+                print(checkqueue.activity_summary(verification))
+        for dispatch_id, progress in integration_checks.items():
+            details = checkqueue.integration_progress_details(progress, queue_by_batch.get(progress["batch_id"]))
+            print(f"整合驗證進行中（分派 {dispatch_id}、{details}）")
         labels = {"check": "完整驗證", "merge": "整合驗證", "baseline": "基準重跑", "manual": "手動驗證"}
         for kind, result in check_results.items():
             summary = checkqueue.interruption_summary(result)
@@ -4374,6 +4383,7 @@ def main(argv=None):
     p.add_argument("--dispatch-id", help="合併指定的隔離分派；預設最近一次")
     p.add_argument("--keep", action="store_true", help="合併並驗證通過後保留 worktree 與分支，不自動清理")
     p.add_argument("--delete-branch", action="store_true", help="合併並驗證通過後一併以 git branch -d 刪除分派分支（預設保留分支、只清 worktree）")
+    p.add_argument("--force-recheck", action="store_true", help="主持方接手整合驗證並以新批次重跑")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_merge)
 

@@ -169,13 +169,17 @@ def describe(item):
     identity = item.get("dispatch_id") or item.get("job_id") or item["id"][:12]
     status = item["status"]
     check_result = item.get("check_result")
-    merge_result = (item.get("merge_record") or {}).get("check_result")
+    merge_rec = item.get("merge_record") or {}
+    merge_progress = merge_rec.get("check_in_progress")
     baseline_result = (item.get("baseline_comparison") or {}).get("verification")
     check_summary = checkqueue.interruption_summary(check_result)
-    merge_summary = checkqueue.interruption_summary(merge_result)
+    merge_summary = (f"整合驗證進行中（{checkqueue.integration_progress_details(merge_progress)}）"
+                     if merge_progress else checkqueue.interruption_summary(merge_rec.get("check_result")))
     thread_arg = f'\"{item["thread"]}\" --dispatch-id {identity}'
     if check_summary or checkqueue.interruption_summary(baseline_result):
         next_step = f"重新執行 agora finalize {thread_arg}"
+    elif merge_progress:
+        next_step = f'查看 agora status "{item["thread"]}"'
     elif merge_summary:
         next_step = f"重新執行 agora merge {thread_arg}"
     elif status != "done":
@@ -187,7 +191,6 @@ def describe(item):
     elif kind == "討論":
         next_step = "閱讀逐字稿，回報結論與下一步"
     elif item.get("commit_status") == "committed" and item.get("commit_sha"):
-        merge_rec = item.get("merge_record") or {}
         cleanup_rec = item.get("cleanup_record") or {}
         if merge_rec.get("merged"):
             if cleanup_rec.get("status") == "cleaned":
