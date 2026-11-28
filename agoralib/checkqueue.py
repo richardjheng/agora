@@ -17,6 +17,7 @@ import subprocess
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -49,14 +50,28 @@ def _duration(seconds):
     return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
 
 
-def activity_summary(entry):
-    kind = {"check": "完整驗證", "merge": "整合驗證", "baseline": "基準重跑"}[entry["kind"]]
+def activity_summary(entry, *, include_kind=True):
+    kind = {"check": "完整驗證", "merge": "整合驗證", "baseline": "基準重跑"}[entry["kind"]] if include_kind else ""
     if "elapsed_seconds" not in entry:
         return f"{kind}等待槽位"
     summary = f"{kind}已執行 {_duration(entry['elapsed_seconds'])}"
     if entry.get("median_seconds") is not None:
         summary += f"（平常約 {_duration(entry['median_seconds'])}）"
     return summary
+
+
+def integration_progress_details(progress, verification=None):
+    details = [f"批次 {progress['batch_id']}", f"PID {progress.get('pid') or '未知'}"]
+    try:
+        elapsed = max(0, time.time() - datetime.fromisoformat(progress["started_at"]).timestamp())
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        elapsed = None
+    if elapsed is not None:
+        details.append(f"已經過 {_duration(elapsed)}")
+    if verification is not None:
+        activity = activity_summary(verification, include_kind=False)
+        details.append(activity if "elapsed_seconds" in verification else f"排隊中，{activity}")
+    return "、".join(details)
 
 
 def slots_dir(control_root: Path, dirname: str = SLOTS_DIRNAME) -> Path:

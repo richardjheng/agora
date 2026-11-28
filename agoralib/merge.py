@@ -14,6 +14,7 @@ import locale
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,10 @@ IN_PROGRESS_FILES = (
 
 class MergeError(RuntimeError):
     pass
+
+
+class MergeCheckBusy(MergeError):
+    """An existing or replacement integration batch owns the merge record."""
 
 
 def _now_str() -> str:
@@ -212,24 +217,25 @@ def _verify_worktree_ownership(root: Path, target: Path, meta: dict, branch_exis
         raise worktree.WorktreeError("worktree HEAD 與已驗證提交不符")
 
 
-def _sync_dispatch_records(thread: Path, meta: dict) -> None:
+def _sync_dispatch_records(thread: Path, meta: dict, *, locked_state: Optional[dict] = None) -> None:
     """Persist manifest and mirror updated merge/cleanup records to relay.json and state.json."""
     from agoralib import cli
+    if locked_state is None and (thread / "state.json").is_file():
+        with cli.thread_lock(thread, wait=cli.WORKER_LOCK_WAIT):
+            _sync_dispatch_records(thread, meta, locked_state=cli.load_state(thread))
+        return
     worktree.save(meta)
     dispatch_id = meta["dispatch_id"]
-    if (thread / "state.json").is_file():
-        with cli.thread_lock(thread, wait=cli.WORKER_LOCK_WAIT):
-            state = cli.load_state(thread)
-            latest = state.get("relay") or {}
-            if latest.get("dispatch_id") == dispatch_id:
-                for key in ("merge_record", "cleanup_record"):
-                    if key in meta:
-                        latest[key] = meta[key]
-                latest["updated"] = _now_str()
-                state["relay"] = latest
-                cli.save_state(thread, state)
-                cli.archive_relay(thread, latest)
-                return
+    latest = (locked_state or {}).get("relay") or {}
+    if latest.get("dispatch_id") == dispatch_id:
+        for key in ("merge_record", "cleanup_record"):
+            if key in meta:
+                latest[key] = meta[key]
+        latest["updated"] = _now_str()
+        cli.save_state(thread, locked_state)
+        cli.archive_relay(thread, latest)
+        completions.archive(thread, "relay", latest, locked_state.get("topic", ""))
+        return
     relay_file = thread / "dispatches" / dispatch_id / "relay.json"
     if relay_file.is_file():
         try:
@@ -239,6 +245,7 @@ def _sync_dispatch_records(thread: Path, meta: dict) -> None:
                     archived[key] = meta[key]
             archived["updated"] = _now_str()
             completions.atomic_write(relay_file, archived)
+            completions.archive(thread, "relay", archived, (locked_state or {}).get("topic", ""))
         except (OSError, ValueError):
             pass
 
@@ -305,6 +312,8 @@ def cleanup_dispatch(
     branch = meta.get("branch") or ""
     source_branch = meta.get("source_branch") or ""
     now = _now_str()
+    if (meta.get("merge_record") or {}).get("check_in_progress"):
+        return {"status": "blocked", "reason": "整合驗證進行中"}
 
     def _blocked(reason: str, tracked: Optional[List[str]] = None, blocking: Optional[List[str]] = None) -> dict:
         br_exists = ref_exists(root, f"refs/heads/{branch}") if branch else False
@@ -800,6 +809,52 @@ def _read_tree_blob(root: Path, tree_sha: str, rel_path: str) -> Optional[str]:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def _check_batch_replacement(root: Path, thread: Path, progress: dict, host: str, force: bool) -> str:
+    """Explain a replacement or raise if the existing batch still has ownership."""
+    same_host = (progress.get("host") or "").casefold() == host.casefold()
+    pid = progress.get("pid")
+    pid_started = progress.get("pid_started")
+    alive = jobs.pid_alive(pid, pid_started) if same_host and pid and pid_started is not None else None
+    identity = (f"批次 {progress['batch_id']}、主機 {progress.get('host') or '未知'}、"
+                f"PID {pid or '未知'}、開始時間 {progress.get('started_at') or '未知'}")
+    if force:
+        if same_host and alive is not False:
+            print(f'舊批次可能仍在本機驗證，可先用 agora recall "{thread.name}" --abort-check 中止它。',
+                  file=sys.stderr)
+        return f"主持方以 --force-recheck 接手整合驗證（{identity}）。"
+    if alive is False:
+        return f"已清除殘留的整合驗證登記（{identity}）。原程序已結束或 PID 已被重用，將重新驗證。"
+    if alive is None:
+        raise MergeCheckBusy(
+            f"無法確認整合驗證程序身分（{identity}）。"
+            f'請用 agora status "{thread.name}" 查看。主持方可加 --force-recheck 接手。'
+        )
+    verification = None
+    try:
+        verification = next((entry for entry in checkqueue.matching_verifications(root, thread)
+                             if entry.get("kind") == "merge" and entry.get("batch_id") == progress["batch_id"]), None)
+    except (OSError, TimeoutError):
+        pass
+    details = checkqueue.integration_progress_details(progress, verification)
+    raise MergeCheckBusy(f'整合驗證已在進行（{details}）。請用 agora status "{thread.name}" 查看。')
+
+
+def _owned_check_record(meta: dict, batch_id: str) -> Optional[dict]:
+    record = meta.get("merge_record") or {}
+    if (record.get("check_in_progress") or {}).get("batch_id") == batch_id:
+        return record
+    return None
+
+
+def _clear_check_batch(thread: Path, manifest: Path, batch_id: str, state: dict) -> None:
+    """Clear a reservation left by an exception while the merge locks are held."""
+    current = completions.read_object(manifest)
+    record = _owned_check_record(current, batch_id)
+    if record is not None:
+        del record["check_in_progress"]
+        _sync_dispatch_records(thread, current, locked_state=state)
+
+
 def merge_dispatch(
     ws,
     thread: Path,
@@ -807,6 +862,7 @@ def merge_dispatch(
     *,
     keep: bool = False,
     delete_branch: bool = False,
+    force_recheck: bool = False,
     run_check: Optional[Callable[[Path], dict]] = None,
 ) -> dict:
     """Validate preconditions, merge with `--no-ff`, run integration check, and clean up worktree."""
@@ -814,145 +870,155 @@ def merge_dispatch(
 
     if keep and delete_branch:
         raise MergeError("--keep 與 --delete-branch 不能同時使用")
+    if force_recheck and (os.getenv(worktree.MANIFEST_ENV) or os.getenv(worktree.DISPATCH_ENV)):
+        raise MergeError("只有主持方可用 merge --force-recheck。")
     if os.getenv(worktree.WORK_ENV) or ws.root.resolve() != ws.control_root.resolve():
         raise MergeError("agora merge 必須在主工作區執行，不能在分派 worktree 內執行")
     root = ws.control_root.resolve()
 
-    with shares.dispatch_lock(root), cli.thread_lock(thread, wait=cli.WORKER_LOCK_WAIT):
-        state = cli.load_state(thread)
-        key, meta, relay, latest = _load_target_dispatch(ws, thread, state, dispatch_id)
+    batch_pending = False
+    try:
+        with shares.dispatch_lock(root), cli.thread_lock(thread, wait=cli.WORKER_LOCK_WAIT):
+            state = cli.load_state(thread)
+            key, meta, relay, latest = _load_target_dispatch(ws, thread, state, dispatch_id)
 
-        # 1. Verify relay finished and no live process
-        active_reason = _ensure_no_live_process(state, relay, key)
-        if active_reason:
-            raise MergeError(f"{active_reason}，請等程序結束或先 recall 後再合併")
-        if relay and relay.get("status") in cli.RELAY_ACTIVE:
-            raise MergeError(f"分派尚未結束（狀態：{relay.get('status')}），拒絕合併")
-        if latest.get("dispatch_id") == key and latest.get("status") in cli.RELAY_ACTIVE:
-            raise MergeError(f"分派尚未結束（狀態：{latest.get('status')}），拒絕合併")
+            # 1. Verify relay finished and no live process
+            active_reason = _ensure_no_live_process(state, relay, key)
+            if active_reason:
+                raise MergeError(f"{active_reason}，請等程序結束或先 recall 後再合併")
+            if relay and relay.get("status") in cli.RELAY_ACTIVE:
+                raise MergeError(f"分派尚未結束（狀態：{relay.get('status')}），拒絕合併")
+            if latest.get("dispatch_id") == key and latest.get("status") in cli.RELAY_ACTIVE:
+                raise MergeError(f"分派尚未結束（狀態：{latest.get('status')}），拒絕合併")
 
-        # 2. Verify commit_status=committed, branch ownership, and branch SHA == commit_sha
-        if meta.get("commit_status") != "committed" or not meta.get("commit_sha"):
-            raise MergeError(
-                f"此分派尚未完成驗證與提交（commit_status={meta.get('commit_status') or '未提交'}），不可合併"
-            )
-        try:
-            worktree.validate_branch_ownership(meta)
-        except worktree.WorktreeError as exc:
-            raise MergeError(str(exc)) from exc
-
-        branch = meta["branch"]
-        commit_sha = meta["commit_sha"]
-        source_branch = meta.get("source_branch") or ""
-
-        # 3. Verify main workspace branch == source_branch
-        try:
-            current_branch = worktree.git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
-        except worktree.WorktreeError as exc:
-            raise MergeError(f"主工作區目前為 detached HEAD，請先切回 {source_branch} 再合併") from exc
-        if not current_branch or current_branch != source_branch:
-            raise MergeError(f"主工作區目前分支為 {current_branch or '(detached)'}，與分派來源分支 {source_branch} 不符")
-
-        # 4. Verify no in-progress merge / rebase / cherry-pick
-        ops = in_progress_git_ops(root)
-        if ops:
-            raise MergeError(f"主工作區有進行中的 Git 操作（{'／'.join(ops)}），請先完成或中止後再合併")
-
-        # 5. Verify main workspace has no uncommitted tracked changes
-        dirty = _tracked_dirty_paths(root)
-        if dirty:
-            raise MergeError("主工作區有未提交的已追蹤變更，請先提交或處理後再合併：" + ", ".join(dirty))
-
-        # 6. Verify branch ref SHA matches committed commit_sha (unless already merged & deleted)
-        branch_ref = f"refs/heads/{branch}"
-        branch_exists = ref_exists(root, branch_ref)
-        if branch_exists:
-            branch_sha = worktree.git(root, "rev-parse", branch_ref)
-            if branch_sha != commit_sha:
+            # 2. Verify commit_status=committed, branch ownership, and branch SHA == commit_sha
+            if meta.get("commit_status") != "committed" or not meta.get("commit_sha"):
                 raise MergeError(
-                    f"分支 {branch} 目前 SHA（{branch_sha[:12]}）與已驗證提交的 commit_sha（{commit_sha[:12]}）不符，拒絕合併"
+                    f"此分派尚未完成驗證與提交（commit_status={meta.get('commit_status') or '未提交'}），不可合併"
                 )
-        else:
-            if not is_ancestor(root, commit_sha, "HEAD"):
-                raise MergeError(f"找不到分派分支 {branch}，無法合併")
-
-        already_merged = is_ancestor(root, commit_sha, "HEAD")
-        prior_merge = meta.get("merge_record") or {}
-        merge_sha: Optional[str] = prior_merge.get("merge_sha")
-        topic = state.get("topic") or thread.name
-        worker = meta.get("worker") or (relay or {}).get("worker") or meta.get("initial_worker")
-
-        # 7. Perform `git merge --no-ff` only if not already merged
-        preflight_warnings: List[str] = []
-        if not already_merged:
-            main_ws = cli.Workspace(root)
-            incoming = {}
-            if not main_ws.config().get("check"):
-                changed = worktree.git(root, "diff", "--name-only", "--no-renames", "-z",
-                                       meta["base_sha"], commit_sha, "--", *cli.PYTEST_CONFIG_FILES)
-                for path in filter(None, changed.split("\0")):
-                    before = _git_run(root, "show", f"{meta['base_sha']}:{path}")
-                    after = _git_run(root, "show", f"{commit_sha}:{path}")
-                    # A dispatch that changes an unrelated pyproject section
-                    # must not mask a pytest section already added on main.
-                    marker = cli.PYTEST_CONFIG_FILES[path]
-                    if marker is None or ((marker in before.stdout) != (marker in after.stdout)):
-                        incoming[path] = after.stdout if after.returncode == 0 else None
-            tree_sha, tree_error, _tree_conflict = _merged_tree_preview(root, commit_sha)
-            tree_reader = (lambda rel_path, _t=tree_sha: _read_tree_blob(root, _t, rel_path)) if tree_sha else None
-            python, env = _main_check_environment(root)
             try:
-                preflight_warnings = cli.preflight_integration_check(
-                    main_ws,
-                    python,
-                    env,
-                    incoming,
-                    Path(meta["worktree"]),
-                    merged_tree_reader=tree_reader,
-                    merged_tree_error=tree_error,
-                ) or []
-            except ValueError as exc:
+                worktree.validate_branch_ownership(meta)
+            except worktree.WorktreeError as exc:
                 raise MergeError(str(exc)) from exc
-            msg = build_merge_message(topic, worker, thread.name, meta)
-            with tempfile.TemporaryDirectory(prefix="agora-merge-") as tmp:
-                msg_file = Path(tmp) / "merge-message.txt"
-                msg_file.write_text(msg, encoding="utf-8")
-                proc = _git_run(root, "merge", "--no-ff", "-F", str(msg_file), branch)
-            if proc.returncode != 0:
-                conflicts = _unmerged_files(root)
-                gdir = _git_dir(root)
-                aborted = False
-                if (gdir / "MERGE_HEAD").exists():
-                    abort_proc = _git_run(root, "merge", "--abort")
-                    aborted = abort_proc.returncode == 0
-                detail = (proc.stderr or proc.stdout).strip()[:500]
-                if conflicts:
+
+            branch = meta["branch"]
+            commit_sha = meta["commit_sha"]
+            source_branch = meta.get("source_branch") or ""
+
+            # Report existing verification even if the main workspace has changed.
+            prior_merge = meta.get("merge_record") or {}
+            progress = prior_merge.get("check_in_progress")
+            host = socket.gethostname()
+            replacement_note = _check_batch_replacement(root, thread, progress, host, force_recheck) if progress else ""
+
+            # 3. Verify main workspace branch == source_branch
+            try:
+                current_branch = worktree.git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
+            except worktree.WorktreeError as exc:
+                raise MergeError(f"主工作區目前為 detached HEAD，請先切回 {source_branch} 再合併") from exc
+            if not current_branch or current_branch != source_branch:
+                raise MergeError(f"主工作區目前分支為 {current_branch or '(detached)'}，與分派來源分支 {source_branch} 不符")
+
+            # 4. Verify no in-progress merge / rebase / cherry-pick
+            ops = in_progress_git_ops(root)
+            if ops:
+                raise MergeError(f"主工作區有進行中的 Git 操作（{'／'.join(ops)}），請先完成或中止後再合併")
+
+            # 5. Verify main workspace has no uncommitted tracked changes
+            dirty = _tracked_dirty_paths(root)
+            if dirty:
+                raise MergeError("主工作區有未提交的已追蹤變更，請先提交或處理後再合併：" + ", ".join(dirty))
+
+            # 6. Verify branch ref SHA matches committed commit_sha (unless already merged & deleted)
+            branch_ref = f"refs/heads/{branch}"
+            branch_exists = ref_exists(root, branch_ref)
+            if branch_exists:
+                branch_sha = worktree.git(root, "rev-parse", branch_ref)
+                if branch_sha != commit_sha:
                     raise MergeError(
-                        f"合併發生衝突，已執行 git merge --abort（不清理 worktree／分支）：{', '.join(conflicts)}"
-                        + (f"\n{detail}" if detail else "")
+                        f"分支 {branch} 目前 SHA（{branch_sha[:12]}）與已驗證提交的 commit_sha（{commit_sha[:12]}）不符，拒絕合併"
                     )
-                raise MergeError(
-                    f"git merge --no-ff 失敗"
-                    + ("（已中止合併）" if aborted else "")
-                    + f"（不清理 worktree／分支）：{detail}"
-                )
-            merge_sha = worktree.git(root, "rev-parse", "HEAD")
-            meta["merge_record"] = {
-                "merged": True,
-                "already_merged": False,
-                "at": _now_str(),
-                "source_branch": source_branch,
-                "branch": branch,
-                "commit_sha": commit_sha,
-                "merge_sha": merge_sha,
-                "worker": worker,
-                "check_result": None,
-                "check_passed": None,
-                "preflight_warnings": preflight_warnings,
-            }
-            worktree.save(meta)
-        else:
-            if not prior_merge.get("merged"):
+            else:
+                if not is_ancestor(root, commit_sha, "HEAD"):
+                    raise MergeError(f"找不到分派分支 {branch}，無法合併")
+
+            already_merged = is_ancestor(root, commit_sha, "HEAD")
+            need_check = (force_recheck or not already_merged or bool(progress)
+                          or prior_merge.get("check_passed") is not True)
+            batch_id = uuid.uuid4().hex if need_check else None
+            merge_sha: Optional[str] = prior_merge.get("merge_sha")
+            topic = state.get("topic") or thread.name
+            worker = meta.get("worker") or (relay or {}).get("worker") or meta.get("initial_worker")
+
+            # 7. Perform `git merge --no-ff` only if not already merged.
+            preflight_warnings: List[str] = []
+            if not already_merged:
+                main_ws = cli.Workspace(root)
+                incoming = {}
+                if not main_ws.config().get("check"):
+                    changed = worktree.git(root, "diff", "--name-only", "--no-renames", "-z",
+                                           meta["base_sha"], commit_sha, "--", *cli.PYTEST_CONFIG_FILES)
+                    for path in filter(None, changed.split("\0")):
+                        before = _git_run(root, "show", f"{meta['base_sha']}:{path}")
+                        after = _git_run(root, "show", f"{commit_sha}:{path}")
+                        # A dispatch that changes an unrelated pyproject section
+                        # must not mask a pytest section already added on main.
+                        marker = cli.PYTEST_CONFIG_FILES[path]
+                        if marker is None or ((marker in before.stdout) != (marker in after.stdout)):
+                            incoming[path] = after.stdout if after.returncode == 0 else None
+                tree_sha, tree_error, _tree_conflict = _merged_tree_preview(root, commit_sha)
+                tree_reader = (lambda rel_path, _t=tree_sha: _read_tree_blob(root, _t, rel_path)) if tree_sha else None
+                python, env = _main_check_environment(root)
+                try:
+                    preflight_warnings = cli.preflight_integration_check(
+                        main_ws,
+                        python,
+                        env,
+                        incoming,
+                        Path(meta["worktree"]),
+                        merged_tree_reader=tree_reader,
+                        merged_tree_error=tree_error,
+                    ) or []
+                except ValueError as exc:
+                    raise MergeError(str(exc)) from exc
+                msg = build_merge_message(topic, worker, thread.name, meta)
+                with tempfile.TemporaryDirectory(prefix="agora-merge-") as tmp:
+                    msg_file = Path(tmp) / "merge-message.txt"
+                    msg_file.write_text(msg, encoding="utf-8")
+                    proc = _git_run(root, "merge", "--no-ff", "-F", str(msg_file), branch)
+                if proc.returncode != 0:
+                    conflicts = _unmerged_files(root)
+                    gdir = _git_dir(root)
+                    aborted = False
+                    if (gdir / "MERGE_HEAD").exists():
+                        abort_proc = _git_run(root, "merge", "--abort")
+                        aborted = abort_proc.returncode == 0
+                    detail = (proc.stderr or proc.stdout).strip()[:500]
+                    if conflicts:
+                        raise MergeError(
+                            f"合併發生衝突，已執行 git merge --abort（不清理 worktree／分支）：{', '.join(conflicts)}"
+                            + (f"\n{detail}" if detail else "")
+                        )
+                    raise MergeError(
+                        f"git merge --no-ff 失敗"
+                        + ("（已中止合併）" if aborted else "")
+                        + f"（不清理 worktree／分支）：{detail}"
+                    )
+                merge_sha = worktree.git(root, "rev-parse", "HEAD")
+                meta["merge_record"] = {
+                    "merged": True,
+                    "already_merged": False,
+                    "at": _now_str(),
+                    "source_branch": source_branch,
+                    "branch": branch,
+                    "commit_sha": commit_sha,
+                    "merge_sha": merge_sha,
+                    "worker": worker,
+                    "check_result": None,
+                    "check_passed": None,
+                    "preflight_warnings": preflight_warnings,
+                }
+            elif not prior_merge.get("merged"):
                 meta["merge_record"] = {
                     "merged": True,
                     "already_merged": True,
@@ -965,25 +1031,76 @@ def merge_dispatch(
                     "check_result": prior_merge.get("check_result"),
                     "check_passed": prior_merge.get("check_passed"),
                 }
-                worktree.save(meta)
+                if batch_id is None:
+                    _sync_dispatch_records(thread, meta, locked_state=state)
+            manifest = Path(meta["manifest"])
+            if batch_id is not None:
+                integration_sha = merge_sha if not already_merged else worktree.git(root, "rev-parse", "HEAD")
+                pid = os.getpid()
+                meta["merge_record"].update({
+                    "check_result": None,
+                    "check_passed": None,
+                    "check_in_progress": {
+                        "batch_id": batch_id,
+                        "integration_sha": integration_sha,
+                        "host": host,
+                        "pid": pid,
+                        "pid_started": jobs.pid_started(pid),
+                        "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    },
+                })
+                batch_pending = True
+                _sync_dispatch_records(thread, meta, locked_state=state)
 
-    # 8. Post-merge integration check in main workspace (outside locks so checkqueue/recall work normally)
-    need_check = (not already_merged) or (prior_merge.get("check_passed") is not True)
-    check_result = prior_merge.get("check_result")
-    check_passed = prior_merge.get("check_passed") is True
+        # 8. Run the integration check outside both locks so queue and recall can operate.
+        if batch_pending:
+            if replacement_note:
+                print(replacement_note, file=sys.stderr)
+                cli.add_system_note(thread, replacement_note)
+                cli.append_progress(thread, "agora merge 整合驗證", replacement_note)
+            try:
+                check_result = (run_check(root) if run_check is not None
+                                else run_main_check(root, record_dir=manifest.parent, dispatch=meta, batch_id=batch_id))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                check_result = {"exit_code": 1, "output_tail": f"無法執行整合檢查：{exc}"}
+            check_result = {**check_result, "batch_id": batch_id}
+            interruption = checkqueue.interruption_summary(check_result)
+            check_passed = not interruption and check_result.get("exit_code") == 0
+
+        with shares.dispatch_lock(root):
+            with cli.thread_lock(thread, wait=cli.WORKER_LOCK_WAIT):
+                state = cli.load_state(thread)
+                _, meta, relay, _ = _load_target_dispatch(ws, thread, state, key)
+                if batch_pending:
+                    record = _owned_check_record(meta, batch_id)
+                    if record is None:
+                        batch_pending = False
+                        raise MergeCheckBusy(f"整合驗證批次 {batch_id} 已被接手，結果已忽略。")
+                    record["check_result"] = check_result
+                    record["check_passed"] = check_passed
+                    del record["check_in_progress"]
+                    if not check_passed:
+                        record["branch_kept"] = ref_exists(root, branch_ref)
+                    _sync_dispatch_records(thread, meta, locked_state=state)
+                    batch_pending = False
+                else:
+                    record = meta.get("merge_record") or {}
+                    progress = record.get("check_in_progress")
+                    if progress:
+                        _check_batch_replacement(root, thread, progress, host, force=False)
+                        raise MergeError("整合驗證登記已變更，請再次執行 agora merge。")
+                    check_result = record.get("check_result")
+                    check_passed = record.get("check_passed") is True
+                    if not check_passed:
+                        raise MergeError("整合驗證結果已變更，請再次執行 agora merge。")
+            if check_passed:
+                cleanup_rec = _cleanup_after_merge(root, thread, meta, relay, keep=keep, delete_branch=delete_branch)
+    finally:
+        if batch_pending:
+            with shares.dispatch_lock(root), cli.thread_lock(thread, wait=cli.WORKER_LOCK_WAIT):
+                _clear_check_batch(thread, manifest, batch_id, cli.load_state(thread))
+
     if need_check:
-        integration_sha = merge_sha or worktree.git(root, "rev-parse", "HEAD")
-        dispatch_dir = Path(meta["manifest"]).parent
-        try:
-            check_result = (run_check(root) if run_check is not None
-                            else run_main_check(root, record_dir=dispatch_dir, dispatch=meta))
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            check_result = {"exit_code": 1, "output_tail": f"無法執行整合檢查：{exc}"}
-        interruption = checkqueue.interruption_summary(check_result)
-        check_passed = not interruption and check_result.get("exit_code") == 0
-        meta["merge_record"]["check_result"] = check_result
-        meta["merge_record"]["check_passed"] = check_passed
-        _sync_dispatch_records(thread, meta)
         note_lines = [
             f"{'✅' if check_passed else '⚠️'} agora merge 整合驗證"
             f"（分派 {key}｜branch：{branch}｜merge：{merge_sha or '已合併'}｜exit={check_result.get('exit_code')}）"
@@ -1002,8 +1119,6 @@ def merge_dispatch(
         cli.append_progress(thread, "agora merge 整合驗證", note_text)
 
         if not check_passed:
-            meta["merge_record"]["branch_kept"] = ref_exists(root, f"refs/heads/{branch}")
-            _sync_dispatch_records(thread, meta)
             return {
                 "ok": False,
                 "dispatch_id": key,
@@ -1019,29 +1134,6 @@ def merge_dispatch(
                 "preflight_warnings": preflight_warnings,
                 "cleanup": {"status": "skipped_check_failed", "reason": interruption or "整合驗證失敗，不回滾合併且不清理"},
             }
-    else:
-        _sync_dispatch_records(thread, meta)
-
-    # 9. Cleanup (default removes worktree and keeps branch unless --keep or --delete-branch)
-    if keep:
-        branch_exists_now = ref_exists(root, f"refs/heads/{branch}")
-        meta["merge_record"]["branch_kept"] = branch_exists_now
-        cleanup_rec = {
-            "status": "kept",
-            "at": _now_str(),
-            "worktree_removed": not Path(meta["worktree"]).exists(),
-            "branch_deleted": not branch_exists_now,
-            "branch_kept": branch_exists_now,
-            "branch": branch,
-            "commit_sha": commit_sha,
-            "merge_sha": merge_sha,
-            "reason": "--keep",
-        }
-        meta["cleanup_record"] = cleanup_rec
-        _sync_dispatch_records(thread, meta)
-    else:
-        cleanup_rec = cleanup_dispatch(root, thread, meta, relay=relay, delete_branch=delete_branch)
-
     summary_note = (
         f"🔀 agora merge 完成：分派 {key}（branch：{branch} → {source_branch}，"
         + ("已合併，未建立空節點" if already_merged else f"merge SHA：{(merge_sha or '')[:12]}")
@@ -1066,6 +1158,29 @@ def merge_dispatch(
         "preflight_warnings": preflight_warnings,
         "cleanup": cleanup_rec,
     }
+
+
+def _cleanup_after_merge(root, thread, meta, relay, *, keep, delete_branch):
+    if not keep:
+        return cleanup_dispatch(root, thread, meta, relay=relay, delete_branch=delete_branch)
+    branch = meta["branch"]
+    branch_exists = ref_exists(root, f"refs/heads/{branch}")
+    merge_record = meta["merge_record"]
+    merge_record["branch_kept"] = branch_exists
+    cleanup_record = {
+        "status": "kept",
+        "at": _now_str(),
+        "worktree_removed": not Path(meta["worktree"]).exists(),
+        "branch_deleted": not branch_exists,
+        "branch_kept": branch_exists,
+        "branch": branch,
+        "commit_sha": meta["commit_sha"],
+        "merge_sha": merge_record.get("merge_sha"),
+        "reason": "--keep",
+    }
+    meta["cleanup_record"] = cleanup_record
+    _sync_dispatch_records(thread, meta)
+    return cleanup_record
 
 
 def _thread_dispatches(thread: Path, state: dict) -> List[Tuple[str, dict, Optional[dict]]]:
@@ -1110,6 +1225,15 @@ def _dispatch_is_merged_and_cleaned(meta: dict) -> bool:
     return True
 
 
+def integration_checks_in_progress(thread: Path, relay: dict) -> Dict[str, dict]:
+    """Read integration reservations for both the latest dispatch and archived dispatches."""
+    return {
+        did: progress
+        for did, meta, _ in _thread_dispatches(thread, {"relay": relay})
+        if (progress := (meta.get("merge_record") or {}).get("check_in_progress"))
+    }
+
+
 def thread_dispatch_keep_reason(thread: Path, state: dict) -> Optional[str]:
     """Return keep reason for `prune.why_keep`, or None if no uncleaned/active isolated dispatch blocks."""
     finalizer = state.get("finalizer") or {}
@@ -1124,6 +1248,8 @@ def thread_dispatch_keep_reason(thread: Path, state: dict) -> Optional[str]:
     for did, meta, relay in dispatches:
         if _ensure_no_live_process(state, relay, did):
             return "分派程序尚未退出"
+        if (meta.get("merge_record") or {}).get("check_in_progress"):
+            return "整合驗證進行中"
         if not _dispatch_is_merged_and_cleaned(meta):
             return "保留隔離分派成果與控制紀錄；merge／清理須另行指派"
     return None
@@ -1163,6 +1289,9 @@ def scan_merged_dispatches(ws, threads: List[Path], *, delete_branch: bool = Fal
                 "branch_exists": br_exists,
                 "commit_sha": meta.get("commit_sha"),
             }
+            if (meta.get("merge_record") or {}).get("check_in_progress"):
+                kept.append({**info, "reason": "整合驗證進行中"})
+                continue
             active_reason = _ensure_no_live_process(state, relay, did)
             if active_reason:
                 kept.append({**info, "reason": active_reason})
@@ -1239,16 +1368,17 @@ def prune_merged_dispatches(ws, threads: List[Path], *, yes: bool = False, delet
     for info in candidates:
         thread = ws.threads / info["thread"]
         manifest_path = thread / "dispatches" / info["dispatch_id"] / "manifest.json"
-        try:
-            meta = completions.read_object(manifest_path)
-        except (OSError, ValueError) as exc:
-            result["errors"].append(f"{info['thread']} / {info['dispatch_id']}：無法讀取 manifest：{exc}")
-            continue
-        state = completions.read_object(thread / "state.json") if (thread / "state.json").is_file() else {}
-        relay_path = manifest_path.parent / "relay.json"
-        relay = (state.get("relay") if (state.get("relay") or {}).get("dispatch_id") == info["dispatch_id"]
-                 else (completions.read_object(relay_path) if relay_path.is_file() else None))
-        outcome = cleanup_dispatch(root, thread, meta, relay=relay, state=state, delete_branch=delete_branch)
+        with shares.dispatch_lock(root):
+            try:
+                meta = completions.read_object(manifest_path)
+            except (OSError, ValueError) as exc:
+                result["errors"].append(f"{info['thread']} / {info['dispatch_id']}：無法讀取 manifest：{exc}")
+                continue
+            state = completions.read_object(thread / "state.json") if (thread / "state.json").is_file() else {}
+            relay_path = manifest_path.parent / "relay.json"
+            relay = (state.get("relay") if (state.get("relay") or {}).get("dispatch_id") == info["dispatch_id"]
+                     else (completions.read_object(relay_path) if relay_path.is_file() else None))
+            outcome = cleanup_dispatch(root, thread, meta, relay=relay, state=state, delete_branch=delete_branch)
         entry = {**info, "cleanup": outcome}
         if outcome["status"] == "cleaned":
             result["cleaned"].append(entry)
@@ -1262,7 +1392,7 @@ def prune_merged_dispatches(ws, threads: List[Path], *, yes: bool = False, delet
 
 
 def cmd_merge(ws, args) -> None:
-    """CLI handler for `agora merge <thread> [--dispatch-id <id>] [--keep | --delete-branch]`."""
+    """Merge a verified dispatch and report integration verification and cleanup."""
     from agoralib import cli
 
     cli.guard_nested()
@@ -1275,7 +1405,14 @@ def cmd_merge(ws, args) -> None:
             dispatch_id=getattr(args, "dispatch_id", None),
             keep=bool(getattr(args, "keep", False)),
             delete_branch=delete_branch,
+            force_recheck=bool(getattr(args, "force_recheck", False)),
         )
+    except MergeCheckBusy as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc), "exit_code": 2}, ensure_ascii=False, indent=2))
+        else:
+            print(exc, file=sys.stderr)
+        sys.exit(2)
     except (MergeError, worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         sys.exit(f"merge 拒絕或失敗：{exc}")
 

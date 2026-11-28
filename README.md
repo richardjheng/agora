@@ -96,7 +96,7 @@ $A assign <id> --from human --from-summary --allow "src/**" [--yes]  # 用總結
 $A status <id> [--wait 540] [--json]                # 分派狀態與最新進度（見下方 exit code）
 $A changes <id> [--json]                            # 分派期間的變更（相對於分派當下的工作區快照）
 $A finalize <id> [--dispatch-id <分派ID>]             # 程序結束後，完整驗證保留成果並提交
-$A merge <id> [--dispatch-id <分派ID>] [--keep | --delete-branch]  # 使用者同意後，以 --no-ff 合併分支、整合驗證並預設清 worktree、保留分支
+$A merge <id> [--dispatch-id <分派ID>] [--keep | --delete-branch] [--force-recheck]  # 使用者同意後合併並整合驗證
 $A recall <id> [--wait [秒數]]                       # 請接手方停止；--wait 等到真的停止（預設最多 600 秒）
 $A recall <id> --abort-check [--wait [秒數]]         # 主持方要求中止該討論串的驗證
 $A check                                            # 工作區驗證（語法檢查＋測試）
@@ -420,7 +420,9 @@ Agora 在建立訊息、背景 job 或派工 worktree 前立即回報 sandbox �
   - 接手方的書面界線：只改工作單範圍、不自行 commit/push/merge、不碰 `.env`、不做影響外部系統的動作。
   - 隔離分派的接手方在成果可交付時先寫好 `commit-message.md`（任務目的、測試範圍），再宣告完成。Agora 核對分派、branch、檔案範圍後執行完整的 `agora check`，附上真實結果後代為 commit。接手方非必要不手動跑完整驗證。非隔離分派由接手方在宣告完成前執行 `agora check`，若設定了建置指令也要執行 `agora build`。
   - 分派與收尾不自動 push / merge；僅在使用者明確要求時，由主持方於主工作區執行 `agora merge <討論串> [--dispatch-id <ID>] [--keep | --delete-branch]`：檢查程序已停止、`commit_status=committed` 且分支 SHA 吻合、主工作區位於 `source_branch`、無未提交的已追蹤變更與進行中 Git 操作；以 `git merge --no-ff` 合併（衝突即 `merge --abort` 並回報，不清理）並在主工作區執行一次 `agora check` 整合驗證（失敗不回滾合併且不清理）；驗證通過後預設只移除 worktree、保留分支（`--keep` 兩者都保留、`--delete-branch` 才於移除 worktree 後以 `git branch -d` 刪分支），僅自動刪除可重建產物，遇未知檔阻擋、遇 Windows 鎖定（EPERM）記為待重試可重試，控制紀錄含 SHA 完整保留。
-  - 合併前會依主工作區的驗證指令檢查環境：除了驗證指令與 pytest，也會透過 `git merge-tree --write-tree` 預覽合併後的 `requirements.txt`、`requirements-dev.txt`、`requirements-test.txt` 與 `pyproject.toml`（`[project].dependencies` 及 `dev`／`test`／`tests` extras），以整合檢查實際使用的 Python 離線執行 `pip --isolated install --dry-run --no-index --no-deps --report -` 預檢專案依賴。若缺少依賴或 pytest，先依提示準備環境再合併；純標準庫 unittest 專案可直接使用 Agora 的 Python。若無法預檢（例如沒有 pip、pip 版本低於 22.2、報告解析失敗、git 不支援 `merge-tree --write-tree` 或自訂 `check` 未直接指定 Python 直譯器），會印出「未預檢依賴：原因」並照常合併。若合併已完成但尚無整合驗證通過紀錄，再執行 `agora merge` 會重新驗證。
+  - 合併前會依主工作區的驗證指令檢查環境：除了驗證指令與 pytest，也會透過 `git merge-tree --write-tree` 預覽合併後的 `requirements.txt`、`requirements-dev.txt`、`requirements-test.txt` 與 `pyproject.toml`（`[project].dependencies` 及 `dev`／`test`／`tests` extras），以整合檢查實際使用的 Python 離線執行 `pip --isolated install --dry-run --no-index --no-deps --report -` 預檢專案依賴。若缺少依賴或 pytest，先依提示準備環境再合併；純標準庫 unittest 專案可直接使用 Agora 的 Python。若無法預檢（例如沒有 pip、pip 版本低於 22.2、報告解析失敗、git 不支援 `merge-tree --write-tree` 或自訂 `check` 未直接指定 Python 直譯器），會印出「未預檢依賴：原因」並照常合併。
+  - 重複執行 merge 時，若該分派的整合驗證仍在排隊或執行，指令會回報批次與 PID，以 exit code `2` 結束。用 `agora status <討論串>` 查看進度。驗證已失敗、已中止，或確認本機登記的程序已退出後，再執行 merge 會重跑驗證。驗證已通過時，預設沿用結果。
+  - 其他主機留下的批次，或程序身分無法確認時，merge 也會以 exit code `2` 結束。主持方可用 `agora merge <討論串> --force-recheck` 登記新批次並重跑。若舊批次可能仍在本機執行，可先用 `agora recall <討論串> --abort-check` 中止它。被接手的舊程序若在之後返回，會忽略自己的結果並以 exit code `2` 結束。
 - **固定基準審查**：`agora changes` 與審查比對基準改為固定 `base SHA...branch`，避免基準漂移。
 - **確認程序結束才可清理**：未 merge 的成果、branch 與 worktree 均妥善保留，停止或中斷時不會提前清理。
 - hook 與會自動執行指令的設定（`.claude/settings*.json`、`.agents/hooks.json`、`.codex/config.toml`、`.codex/hooks.json`、`.vscode/tasks.json`、git hooks）改了等於繞過指令白名單：Claude 接手時直接禁止編輯 `.claude/`、`.agents/`、`.codex/`、`.git/` 與 `.vscode/tasks.json`；每輪結束時這些檔案被新增、修改或刪除都會還原，並記在逐字稿。

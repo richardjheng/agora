@@ -794,9 +794,10 @@ class TestCleanupAndPruneMerged(MergeTestBase):
         self.assertEqual((parsed.thread, parsed.dispatch_id, parsed.keep, parsed.delete_branch), ("t1", "d1", True, False))
 
         with patch.object(cli, "cmd_merge") as mock_merge:
-            cli.main(["--workspace", str(self.root), "merge", "t1", "--delete-branch"])
+            cli.main(["--workspace", str(self.root), "merge", "t1", "--delete-branch", "--force-recheck"])
         parsed = mock_merge.call_args.args[1]
         self.assertEqual((parsed.thread, parsed.keep, parsed.delete_branch), ("t1", False, True))
+        self.assertTrue(parsed.force_recheck)
 
         with patch.object(cli, "cmd_prune") as mock_prune:
             cli.main(["--workspace", str(self.root), "prune", "--merged", "--delete-branch", "--yes"])
@@ -837,6 +838,15 @@ class TestCleanupAndPruneMerged(MergeTestBase):
             "cleanup_record": {"status": "cleaned", "worktree_removed": True, "branch_deleted": True, "branch_kept": False},
         })
         self.assertIn("已合併並清理 worktree 與分支", desc_del_branch)
+
+        desc_verifying = completions.describe({
+            **base_item,
+            "merge_record": {"merged": True, "check_in_progress": {"batch_id": "batch-1", "pid": 222},
+                             "check_result": {"status": "aborted"}},
+        })
+        self.assertIn("整合驗證進行中（批次 batch-1", desc_verifying)
+        self.assertIn('agora status "t1"', desc_verifying)
+        self.assertNotIn("驗證被主持方中止", desc_verifying)
 
 
 class TestMergeDependencyPreflight(MergeTestBase):
