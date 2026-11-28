@@ -133,6 +133,7 @@ $A keep <id> [--off]                                # 標記保留，prune 不�
 
 沒加 `--wait` 時，正常查詢只報告狀態並返回 0。`--json` 將逾時訊息放在 `timeout_message`，並保留 `timed_out` 與 `exit_code` 狀態欄位。若沒有分派紀錄，JSON 回傳 `{"status": null}`。
 VSCode 面板分派狀態與終端皆會顯示獨立 branch、worktree 位置與 commit 結果。
+當隔離分派的工作說明有要求接手方使用 `agora test` 時，`agora status`（含 `--json` 的 `targeted_test` 欄位）、結案摘要（`watch`／hook）與分派完成系統訊息會依分派控制目錄的實際執行紀錄顯示最後一次局部測試結果；若開發中完全沒有執行紀錄，會醒目標示「`⚠️ 開發中未執行 agora test`」（提醒主持方在收尾或審查時留意，不依接手方自述）；若工作說明因權限不足或自訂測試入口未宣告 `target_format` 而省略 `agora test`，則不標示。
 
 停止、暫停或驗證失敗後，若成果仍保留在隔離 worktree，主持方可在主工作區執行
 `agora finalize <討論串> [--dispatch-id <分派ID>]`（預設最近一次）。接手程序必須已結束，

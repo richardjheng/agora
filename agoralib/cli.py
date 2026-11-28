@@ -1617,6 +1617,9 @@ def finish_finalize(thread: Path, relay: dict, meta: dict, error=None):
     if summary and not error:
         detail += "\n" + summary
     append_progress(thread, "finalize", f"分派：{meta['dispatch_id']}；{detail}")
+    tt = targeted.dispatch_test_summary(result)
+    if tt and tt.get("summary"):
+        add_system_note(thread, tt["summary"])
 
 
 def cmd_finalize(ws: Workspace, args):
@@ -2037,7 +2040,18 @@ def cmd_work(ws: Workspace, args):
         if test_warning and not test_warning_recorded:
             append_progress(thread, "Antigravity 局部測試權限提醒", test_warning)
             test_warning_recorded = True
-        relay = update_relay(thread, status="running", waiting_until=None, round_started=time.time())
+        if task:
+            cf = cfg.get("check_framework")
+            custom_without_target_format = cf is not None and not (isinstance(cf, dict) and cf.get("target_format"))
+            offered_targeted_test = not (test_warning or custom_without_target_format)
+            if task.get("targeted_test_offered") != offered_targeted_test:
+                task["targeted_test_offered"] = offered_targeted_test
+                worktree.save(task)
+            relay = update_relay(thread, status="running", waiting_until=None, round_started=time.time(),
+                                 targeted_test_offered=offered_targeted_test)
+        else:
+            offered_targeted_test = False
+            relay = update_relay(thread, status="running", waiting_until=None, round_started=time.time())
         fmt = dict(me=NAMES[worker], owner=NAMES[owner], human=NAMES[HUMAN], workspace=work_root, file_rule=FILE_RULES.get(worker, FILE_RULE),
                    tier_line=(f"{config.TIER_LABELS.get(relay.get('tier'), '未指定')}（{relay.get('model') or 'CLI 預設模型'}）"
                               if relay.get("frozen") else "未指定"),
@@ -2045,15 +2059,13 @@ def cmd_work(ws: Workspace, args):
                    agora=agora)
         fmt["build_cmd"] = f"`{agora} build`（建置專案）、" if has_build else ""
         if task:
-            cf = cfg.get("check_framework")
-            custom_without_target_format = cf is not None and not (isinstance(cf, dict) and cf.get("target_format"))
             fmt.update(
                 test_cmd="",
                 checkpoint_note=f"成果可交付時就先用檔案工具把提交說明寫到 {task['commit_message']}。",
                 finish_instruction="先寫好 `commit-message.md`（任務目的與測試範圍）",
                 check_note=f"Agora 收尾時會執行完整的 `{agora} check`，非必要不手動跑。\n",
             )
-            if not (test_warning or custom_without_target_format):
+            if offered_targeted_test:
                 targets_file = targeted.targets_file_path(task)
                 fmt["test_cmd"] = f"`{agora} test`（跑相關測試）、"
                 fmt["check_note"] = (
@@ -2227,6 +2239,7 @@ def cmd_work(ws: Workspace, args):
             append_progress(thread, "需要升級", msg)
             return
         if has_marker(reply, "【工作完成】"):
+            tt = targeted.dispatch_test_summary(relay) if task else None
             if task:
                 if stop_requested(thread):
                     update_relay(thread, status="stopped")
@@ -2248,8 +2261,12 @@ def cmd_work(ws: Workspace, args):
                     update_relay(thread, status="stopped" if stop_requested(thread) else "failed", error=str(exc),
                                  **{k: task.get(k) for k in worktree.FIELDS})
                     append_progress(thread, "驗證或提交未完成，成果保留", str(exc))
+                    if tt and tt.get("summary"):
+                        add_system_note(thread, tt["summary"])
                     return
             relay = update_relay(thread, status="done")
+            if tt and tt.get("summary"):
+                add_system_note(thread, tt["summary"])
             warning = unverified_warning(relay)
             if warning:
                 detail = "。".join(x for x in (denial_summary(relay), warning) if x)
@@ -2369,6 +2386,11 @@ def cmd_status(ws: Workspace, args):
                 }
         except (OSError, ValueError):
             pass
+    targeted_dir = (
+        Path(relay["manifest"]).parent if relay.get("manifest")
+        else (thread / "dispatches" / relay["dispatch_id"] if relay.get("dispatch_id") else None)
+    )
+    targeted_test = targeted.dispatch_test_summary(relay, dispatch_dir=targeted_dir)
     if args.json:
         print(json.dumps({"status": relay.get("status"), "worker": relay.get("worker"), "alive": alive,
                           "rounds": relay.get("rounds", 0), "timed_out": timed_out, "timeout_message": timeout_message,
@@ -2382,6 +2404,7 @@ def cmd_status(ws: Workspace, args):
                           "baseline_comparison": relay.get("baseline_comparison"),
                           "active_verifications": verifications, "verification_results": check_results,
                           "integration_checks_in_progress": integration_checks,
+                          "targeted_test": targeted_test,
                           "failure_summary": failure_baseline.describe({**relay, "thread": str(thread)}),
                           **relay_model_fields(relay), "exit_code": code}, ensure_ascii=False, indent=2))
     else:
@@ -2419,6 +2442,9 @@ def cmd_status(ws: Workspace, args):
             summary = failure_baseline.describe({**relay, "thread": str(thread)})
             if summary:
                 print(summary)
+        if targeted_test and targeted_test.get("summary"):
+            if targeted_test.get("executed") or not alive or relay.get("status") == "checking":
+                print(targeted_test["summary"])
         if relay.get("status") == "blocked":
             print(f"⛔ 需要人工處理：{NAMES[relay['worker']]} {relay.get('blocked_reason') or ''}".rstrip())
         if relay.get("error") and not alive:

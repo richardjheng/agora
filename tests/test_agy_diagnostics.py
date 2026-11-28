@@ -251,6 +251,36 @@ class TestAgyDiagnostics(unittest.TestCase):
             "target_inferred": False,
         }])
 
+    def test_real_run_command_denial_fixture_infers_command_and_ignores_done_read_file(self):
+        fixture_path = Path(__file__).resolve().parent / "fixtures" / "agy_denial_real_run_command.jsonl"
+        events = [json.loads(line) for line in fixture_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(events), 7)
+
+        steps = []
+        for event in events:
+            parties.collect_agy_step(steps, event)
+        result = next(e["result"] for e in reversed(events) if e.get("event") == "result")
+
+        denials = parties.agy_denials(result["denied_actions"], steps)
+        self.assertEqual(denials, [{
+            "action": "command",
+            "target": "推定目標：python --version",
+            "target_inferred": True,
+        }])
+
+        # read_file 步驟（step_index=3）最後為 DONE，摺疊後不可被誤認成拒絕目標
+        read_denials = parties.agy_denials([{"action": "read_file"}], steps)
+        self.assertEqual(read_denials, [{
+            "action": "read_file",
+            "target": None,
+            "target_inferred": False,
+        }])
+
+        # 完整走過 call_antigravity 流程也應得出相同結果
+        err = self.fail_stream(events)
+        self.assertEqual(err.kind, "denied")
+        self.assertEqual(err.denials, denials)
+
     def test_command_alias_matches_run_command_without_display_name(self):
         error, _ = self.fail(
             {"status": "ERROR", "denied_actions": [{"action": "command"}]},
