@@ -29,6 +29,13 @@ from agoralib import baseline, checkqueue, config, jobs, quota, worktree
 TARGETS_FILENAME = "test-targets.txt"
 LAST_RESULT_FILENAME = "test-last.json"
 UNTESTED_WARNING = "⚠️ 開發中未執行 agora test"
+UNAVAILABLE_GUIDANCE = (
+    "不要借用其他環境（包括 Python 或虛擬環境）、"
+    "自行安裝套件，或用其他方式繞過指令白名單來跑測試。"
+    "成果可交付時直接交回，完整驗證由 Agora 收尾。"
+    "請在 `commit-message.md` 註明「未經局部測試」與原因。"
+)
+MISSING_TARGET_FORMAT = "自訂測試入口未宣告 target_format，無法選測；請在 .agora/config.json 的 check_framework 設定"
 TEST_ROOT = "tests"
 MAX_TARGETS = 20
 TEST_CONCURRENCY = 2
@@ -244,9 +251,7 @@ def resolve_runner(
         except ValueError as exc:
             raise TargetedError(f"無效的 check_framework 設定：{exc}") from exc
         if not cf["target_format"]:
-            raise TargetedError(
-                "自訂測試入口未宣告 target_format，無法選測；請在 .agora/config.json 的 check_framework 設定"
-            )
+            raise TargetedError(MISSING_TARGET_FORMAT)
         venv_py = worktree.python_path(root)
         python = str(venv_py) if venv_py.is_file() else (cli.command_python(check_spec) or sys.executable)
         if not Path(python).is_file() and not shutil.which(python):
@@ -646,15 +651,16 @@ def run_targeted_tests(
     worktree_root = Path(task["worktree"]).resolve()
     dispatch_dir = Path(task["manifest"]).parent
     targets_file = targets_file_path(task)
+    unavailable_note = "這個專案目前無法局部測試。" + UNAVAILABLE_GUIDANCE
 
     early_cf = cli.command_config(ws).get("check_framework")
     if early_cf is not None:
         try:
             cf_checked = config.validate_check_framework(early_cf, root=worktree_root)
         except ValueError as exc:
-            sys.exit(f"無效的 check_framework 設定：{exc}")
+            sys.exit(f"無效的 check_framework 設定：{exc}\n{unavailable_note}")
         if not cf_checked["target_format"]:
-            sys.exit("自訂測試入口未宣告 target_format，無法選測；請在 .agora/config.json 的 check_framework 設定")
+            sys.exit(f"{MISSING_TARGET_FORMAT}\n{unavailable_note}")
 
     raw_targets = parse_targets_file(targets_file)
     if raw_targets:
@@ -675,7 +681,10 @@ def run_targeted_tests(
                 cmd_cfg = cli.command_config(ws)
                 check_spec = cmd_cfg.get("check")
                 check_framework = cmd_cfg.get("check_framework")
-                runner = resolve_runner(worktree_root, check_spec, check_framework=check_framework)
+                try:
+                    runner = resolve_runner(worktree_root, check_spec, check_framework=check_framework)
+                except TargetedError as exc:
+                    sys.exit(f"{exc}\n{unavailable_note}")
                 validated = validate_targets(
                     raw_targets, worktree_root, runner["framework"],
                     target_format=runner.get("target_format"),

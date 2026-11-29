@@ -504,6 +504,7 @@ class TestTargetedCustomFramework(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 targeted.run_targeted_tests(cli.Workspace(wt), timeout=30)
         self.assertIn("自訂測試入口未宣告 target_format", str(caught.exception.code))
+        self.assertTrue(str(caught.exception.code).endswith(targeted.UNAVAILABLE_GUIDANCE))
 
     def test_cmd_work_omits_agora_test_when_check_framework_lacks_target_format(self):
         worktree.git(self.root, "init", "-b", "main")
@@ -553,18 +554,23 @@ class TestTargetedCustomFramework(unittest.TestCase):
                     patch.object(cli, "git_status", return_value=""), \
                     patch.object(cli.quota, "refresh"), \
                     patch.object(worktree, "setup_environment"), \
+                    patch.object(worktree, "python_path", return_value=Path(sys.executable)), \
                     patch.object(cli.shares, "dispatch_state", return_value={"dispatches": {did: {}}}), \
                     patch.object(cli.shares, "recover_dispatch", return_value={"dispatches": {did: {}}}), \
                     patch("sys.stdout", io.StringIO()):
                 cli.cmd_work(ws, argparse.Namespace(thread="t1", dispatch_id=did, run_id=None))
 
             normalized = seen["prompt"].replace(cli.agora_cmd(), "agora")
+            self.assertIs(cli.load_state(thread)["relay"]["targeted_test_offered"], expect_test)
             if expect_test:
                 self.assertIn("agora test", normalized)
                 self.assertIn(str(targeted.targets_file_path(meta)), seen["prompt"])
+                self.assertNotIn(targeted.UNAVAILABLE_GUIDANCE, normalized)
             else:
                 self.assertNotIn("agora test", normalized)
                 self.assertNotIn("test-targets.txt", normalized)
+                self.assertIn("自訂測試入口未宣告 target_format", normalized)
+                self.assertIn(targeted.UNAVAILABLE_GUIDANCE, normalized)
 
 
 class TestMergeExtractWithCheckFramework(unittest.TestCase):

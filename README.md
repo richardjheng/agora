@@ -133,7 +133,7 @@ $A keep <id> [--off]                                # 標記保留，prune 不�
 
 沒加 `--wait` 時，正常查詢只報告狀態並返回 0。`--json` 將逾時訊息放在 `timeout_message`，並保留 `timed_out` 與 `exit_code` 狀態欄位。若沒有分派紀錄，JSON 回傳 `{"status": null}`。
 VSCode 面板分派狀態與終端皆會顯示獨立 branch、worktree 位置與 commit 結果。
-當隔離分派的工作說明有要求接手方使用 `agora test` 時，`agora status`（含 `--json` 的 `targeted_test` 欄位）、結案摘要（`watch`／hook）與分派完成系統訊息會依分派控制目錄的實際執行紀錄顯示最後一次局部測試結果；若開發中完全沒有執行紀錄，會醒目標示「`⚠️ 開發中未執行 agora test`」（提醒主持方在收尾或審查時留意，不依接手方自述）；若工作說明因權限不足或自訂測試入口未宣告 `target_format` 而省略 `agora test`，則不標示。
+當隔離分派的工作說明有要求接手方使用 `agora test` 時，`agora status`（含 `--json` 的 `targeted_test` 欄位）、結案摘要（`watch`／hook）與分派完成系統訊息會依分派控制目錄的實際執行紀錄顯示最後一次局部測試結果；若開發中完全沒有執行紀錄，會醒目標示「`⚠️ 開發中未執行 agora test`」（提醒主持方在收尾或審查時留意，不依接手方自述）。
 
 停止、暫停或驗證失敗後，若成果仍保留在隔離 worktree，主持方可在主工作區執行
 `agora finalize <討論串> [--dispatch-id <分派ID>]`（預設最近一次）。接手程序必須已結束，
@@ -486,6 +486,7 @@ Agora 在建立訊息、背景 job 或派工 worktree 前立即回報 sandbox �
 所以測試在哪個 Python、用什麼工具跑，完全由 `.agora/config.json` 的 `check`／`build` 決定；接手當輪用的是該輪開始時的設定，接手方改了也不會生效。
 
 隔離分派開發中可用不帶參數的 `agora test` 快速跑相關測試：
+- 推導不出測試框架、分派環境缺少 pytest，或自訂入口未宣告 `target_format` 時，工作說明會說明原因並省略 `agora test`。請直接交回成果，由 Agora 收尾執行完整驗證，並在 `commit-message.md` 註明「未經局部測試」與原因。續跑前，主持方可在 `.agora/config.json` 補上含 `target_format` 的 `check_framework`。
 - 優先讀取分派控制目錄下的 `test-targets.txt`（`<討論串>/dispatches/<分派ID>/test-targets.txt`，與 `commit-message.md` 同層，一行一個目標，忽略空行與 `#` 註解）；沒有或為空時，依 `git diff <base_sha>` 與未追蹤 `.py` 自動挑選變更的測試檔與對應 `tests/test_<name>.py`。
 - 挑不到目標時以非 0 結束並提示目標檔路徑，**絕不退回跑完整測試**；所有目標須位於 `tests/` 下且通過整批安全驗證（上限 20 個，拒絕選項、空白、萬用字元、`..`、絕對路徑與越界連結）。
 - 使用獨立的 `.agora/test-slots/`（全域並行上限 2），不與完整驗證的 `check-slots` 搶位置；同一分派同時只能執行一次，單次硬逾時 300 秒。
