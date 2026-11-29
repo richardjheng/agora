@@ -39,9 +39,9 @@ class TestModelLabel(unittest.TestCase):
             ("opus", "opus", "模型 opus"),
             (None, "gpt-6-astra", "模型 gpt-6-astra（CLI 預設）"),
             ("opus", "claude-opus-5-5", "請求 opus → 回報 claude-opus-5-5"),
-            ("gemini-4-argon-high", None, "請求 gemini-4-argon-high（未回報）"),
-            (None, None, "CLI 預設（未回報）"),
-            ("", "", "CLI 預設（未回報）"),
+            ("gemini-4-argon-high", None, "請求 gemini-4-argon-high（實際模型未回報）"),
+            (None, None, "CLI 預設（實際模型未回報）"),
+            ("", "", "CLI 預設（實際模型未回報）"),
         ]
         for requested, reported, expected in cases:
             with self.subTest(requested=requested, reported=reported):
@@ -149,9 +149,9 @@ class TestWorkRoundReporting(unittest.TestCase):
             self.assertIsNone(relay["last_effort_requested"])
             # 第一輪有回報，保存在 model_reported
             self.assertEqual(relay.get("model_reported"), "gemini-4-argon-high")
-            # 逐字稿第二輪標題含「（未回報）」
-            self.assertIn("（未回報）", transcript)
-            self.assertIn("請求 gemini-4-argon-high（未回報）", transcript)
+            # 逐字稿第二輪標題含「（實際模型未回報）」
+            self.assertIn("（實際模型未回報）", transcript)
+            self.assertIn("請求 gemini-4-argon-high（實際模型未回報）", transcript)
             # messages[].model_requested 有值
             self.assertEqual(len(state["messages"]), 2)
             self.assertEqual(state["messages"][0]["model_requested"], "gemini-4-argon-high")
@@ -256,7 +256,7 @@ class TestWorkRoundReporting(unittest.TestCase):
             ws, thread = self.make_thread(tmp, model="current", model_reported="first", rounds=1)
             text = self.status(ws)
             self.assertIn("目前請求：current（推理強度 high）", text)
-            self.assertIn("最近完成一輪：CLI 預設（未回報）", text)
+            self.assertIn("最近完成一輪：CLI 預設（實際模型未回報）", text)
             for data in (self.status(ws, as_json=True), self.activity(ws)):
                 for key in ("last_model_requested", "last_effort_requested", "last_model_reported"):
                     self.assertIn(key, data)

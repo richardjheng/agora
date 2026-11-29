@@ -133,6 +133,7 @@ $A keep <id> [--off]                                # 標記保留，prune 不�
 
 沒加 `--wait` 時，正常查詢只報告狀態並返回 0。`--json` 將逾時訊息放在 `timeout_message`，並保留 `timed_out` 與 `exit_code` 狀態欄位。若沒有分派紀錄，JSON 回傳 `{"status": null}`。
 VSCode 面板分派狀態與終端皆會顯示獨立 branch、worktree 位置與 commit 結果。
+當接手方已回報完成、僅收尾完整驗證以非零碼失敗時（`status="failed"`、`commit_status` 為 `check_failed` 或 `check_failed_preexisting` 且 `check_result.exit_code != 0`），狀態值維持 `failed`，但 `agora status`、`watch`／hook 通知與逐字稿系統訊息皆會顯示「`收尾驗證失敗：<摘要 text>；成果保留未提交（紀錄：<路徑>）`」（若 `check_failed` 起因於驗證期間檔案變動等非零碼以外原因，則維持顯示具體原因）。收尾與 `finalize` 重跑於驗證以非零碼結束時，會從完整原始輸出保守抽取獨立欄位 `check_failure_summary`（寫入 manifest、`state.json` 的 relay、完成事件與 `status --json`，不放進 `check_result`，不影響 `record-sha256` 與 `comparison_hash`），包含 `framework`、`ran`、`counts`（`failures`／`errors`／`skipped`）、最多 10 筆 `ids`（超過時 `ids_truncated=true`）、`syntax_errors`、`log`（優先不可變的 `check_result.log`，無則退回 `check.log`）與 `text`；此欄位**僅供顯示**，不參與基準比對，也不能作為 `--accept-preexisting` 核准依據。
 當隔離分派的工作說明有要求接手方使用 `agora test` 時，`agora status`（含 `--json` 的 `targeted_test` 欄位）、結案摘要（`watch`／hook）與分派完成系統訊息會依分派控制目錄的實際執行紀錄顯示最後一次局部測試結果；若開發中完全沒有執行紀錄，會醒目標示「`⚠️ 開發中未執行 agora test`」（提醒主持方在收尾或審查時留意，不依接手方自述）。
 
 停止、暫停或驗證失敗後，若成果仍保留在隔離 worktree，主持方可在主工作區執行
@@ -144,7 +145,7 @@ VSCode 面板分派狀態與終端皆會顯示獨立 branch、worktree 位置與
 
 驗證失敗時才做基準比較：支援一般 `python -m unittest discover -s tests`、`python -m pytest -q`
 （或 `pytest -q`）指令，以及透過 `.agora/config.json` 的 `check_framework` 宣告的自訂測試入口；在分派起點的 detached worktree 與分派工作區各只重跑失敗項目一次，使用分派 `.venv` 並經驗證排隊。
-首次失敗完整保留，分類為「新失敗」「既有失敗」「不穩定」「無法比對」；收集／匯入失敗、截斷輸出、複合 shell 或不支援的測試選項均不可核准。無法比對或發生錯誤時不印空的「新失敗：無」分類，改明確標示「無法比對失敗項目（不代表沒有新失敗）：<原因>」（未知框架時並提示宣告 `check_framework`）。
+首次失敗完整保留，分類為「新失敗」「既有失敗」「不穩定」「無法比對」；收集／匯入失敗、截斷輸出、複合 shell 或不支援的測試選項均不可核准。無法比對或發生錯誤時不印空的「新失敗：無」分類：有 `check_failure_summary` 時會先列出摘要計數與失敗 ID 並註明「以下僅供參考，未經基準比對」（不只顯示 `<unparsed>`），再標示「無法比對失敗項目（不代表沒有新失敗）：<原因>」；若分派凍結設定缺少 `check_framework`（或缺少 `target_format`）且主工作區已設定合法的 `check_framework`，會提示可用 `agora assign <t> --resume <分派ID>` 帶入，否則於未知框架時提示宣告 `check_framework`。
 **只有全部為既有失敗**時，主持方審查後可執行
 `agora finalize <討論串> [--dispatch-id <分派ID>] --accept-preexisting --reason "已核對起點；修復安排" [--from claude]`。
 這仍重跑完整驗證；不穩定或未知失敗不能當成通過。核准綁定 tree、凍結指令與失敗 ID，程式碼再改動須重新驗證與核准。
@@ -155,7 +156,7 @@ manifest 保存兩份診斷結果、時間、log 及核准理由；commit 記錄
 
 若停止、暫停或驗證失敗後需要繼續修改（而非直接收尾），主持方可在主工作區執行
 `agora assign <討論串> --resume <分派ID> --from <你> [--allow 新增路徑 --reason 理由] [--to <AI>] [--file／--message 補充說明]`：
-- 沿用原 branch、worktree、base SHA、凍結的 check 指令與模型等級設定，不重跑 `worktree.prepare()`，也不重複計入自動派工件數；
+- 沿用原 branch、worktree、base SHA、凍結的 check 指令與模型等級設定，不重跑 `worktree.prepare()`，也不重複計入自動派工件數；若原分派凍結設定完全沒有 `check_framework`（而主工作區已設定），或凍結設定沒有 `target_format`（而主工作區設定有），續跑前驗證通過後會帶入主工作區的 `check_framework`（凍結設定已完整時沿用原值）；
 - 前置檢查與 `finalize` 共用：原接手與收尾程序必須已結束、worktree 存在、manifest 一致；**已提交（committed）的分派不可 resume**，須改開新分派；
 - 若分派環境建立或驗證失敗，`status` 會建議用 `assign --resume`。續跑會鎖住分派環境、確認 `.venv` 是該 worktree 內的實體目錄，再刪除殘留環境、重建及驗證。若鎖衝突或目錄被程序占用，會回報失敗。續跑前請先結束手動啟動、仍在使用該 `.venv` 的程序。
 - 擴大範圍（`--allow`）**必須加 `--reason`**（同樣經機密規則預檢），併入 `allowed_paths` 並記入 manifest `scope_extensions`，同時使舊 `check_result`／`checked_tree` 失效、`commit_status` 回到 `pending`；
@@ -304,15 +305,15 @@ AI 回覆時使用的模型依三種情況決定與記錄：
 | `"opus"` | `"opus"` | `模型 opus` | 請求與回報完全一致 |
 | `None` | `"gpt-6-astra"` | `模型 gpt-6-astra（CLI 預設）` | 未指定請求模型，CLI 回報了預設模型 |
 | `"opus"` | `"claude-opus-5-5"` | `請求 opus → 回報 claude-opus-5-5` | 請求別名或系列，CLI 回報了具體版本 |
-| `"gemini-4-argon-high"` | `None` | `請求 gemini-4-argon-high（未回報）` | 有指定請求模型，但 CLI 未回報實際模型 |
-| `None` | `None` | `CLI 預設（未回報）` | 未指定請求模型，且 CLI 未回報 |
-| `""` | `""` | `CLI 預設（未回報）` | 空字串視同 None |
+| `"gemini-4-argon-high"` | `None` | `請求 gemini-4-argon-high（實際模型未回報）` | 有指定請求模型，但 CLI 未回報實際模型 |
+| `None` | `None` | `CLI 預設（實際模型未回報）` | 未指定請求模型，且 CLI 未回報 |
+| `""` | `""` | `CLI 預設（實際模型未回報）` | 空字串視同 None |
 
 > 推理強度與等級不放進此字串，另外標示。等級顯示名稱：`light`＝輕量、`standard`＝標準、`heavy`＝重度；未指定或未套用任何等級時顯示「未指定」。
 
 #### 在哪裡看
 
-- **逐字稿標題（`transcript.md`）**：每則訊息的次標題會附帶模型標示（例如 `_(模型 opus, 推理強度 high)_` 或 `_(請求 gemini-4-argon-high（未回報）)_`）。
+- **逐字稿標題（`transcript.md`）**：每則訊息的次標題會附帶模型標示（例如 `_(模型 opus, 推理強度 high)_` 或 `_(請求 gemini-4-argon-high（實際模型未回報）)_`）。
 - **`agora status`**：終端顯示接手方等級、最近一輪的模型標示與推理強度；`--json` 與 `agora activity --json` 包含 `tier`、`tier_requested`、`model`、`effort`、`model_source`、`last_model_reported`。
 - **VSCode 面板與狀態列**：面板中的卡片與分派項目提供 tooltip 提示目前等級、請求與回報模型；VSCode 狀態列也會在滑鼠懸停時顯示詳細模型資訊。
 
@@ -559,6 +560,7 @@ pip 使用 UTF-8，遇到暫時性錯誤最多重試三次。重試間隔預設�
 agora.py               進入點
 pyproject.toml         pip 套件設定（agora 指令）
 agoralib/cli.py        討論、分派、狀態、驗證
+agoralib/checksummary.py 收尾驗證失敗摘要抽取與顯示（僅供顯示，不參與基準比對）
 agoralib/targeted.py   隔離分派的局部相關測試（agora test）
 agoralib/worktree.py   隔離分派分支命名、worktree 與代為提交
 agoralib/merge.py      受控 --no-ff 合併、整合驗證與合併後清理

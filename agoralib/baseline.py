@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agoralib import checkqueue, completions, config, quota, worktree
+from agoralib import checkqueue, checksummary, completions, config, quota, worktree
 from agoralib.worktree import RECORD_ENV
 
 LABELS = {"new": "新失敗", "preexisting": "既有失敗", "flaky": "不穩定", "unknown": "無法比對"}
@@ -420,6 +420,46 @@ def _unknown_reason(comparison, unknown_ids):
     return "；".join(reasons) if reasons else "部分測試重跑結果無法判定"
 
 
+def _resolve_control_root(record):
+    if record.get("control_root"):
+        return Path(record["control_root"])
+    if record.get("manifest"):
+        for parent in Path(record["manifest"]).parents:
+            if parent.name == ".agora":
+                return parent.parent
+    thread = record.get("thread")
+    if isinstance(thread, (str, Path)):
+        tpath = Path(thread)
+        if tpath.parent.name == "threads" and tpath.parent.parent.name == ".agora":
+            return tpath.parent.parent.parent
+    return None
+
+
+def _resume_framework_hint(record, comparison):
+    dispatch_id = record.get("dispatch_id")
+    if not dispatch_id:
+        return None
+    control_root = _resolve_control_root(record)
+    if not control_root:
+        return None
+    try:
+        configured = config.load(control_root).get("check_framework")
+    except (OSError, ValueError):
+        return None
+    commands = record.get("commands")
+    if not isinstance(commands, dict):
+        commands = comparison.get("commands") if isinstance(comparison.get("commands"), dict) else {}
+    frozen = commands.get("check_framework")
+    worktree_path = Path(record["worktree"]) if record.get("worktree") else None
+    validate_root = worktree_path if worktree_path and worktree_path.is_dir() else (
+        control_root if control_root.is_dir() else None
+    )
+    if not config.can_adopt_check_framework(frozen, configured, root=validate_root):
+        return None
+    thread_name = Path(record.get("thread") or "<thread>").name
+    return f"本分派使用建立時的設定；可用 `agora assign {thread_name} --resume {dispatch_id}` 帶入主工作區的 check_framework"
+
+
 def describe(record):
     comparison = record.get("baseline_comparison")
     if not comparison:
@@ -429,13 +469,23 @@ def describe(record):
     has_unknown = bool(comparison.get("error")) or bool(unknown_ids)
     if has_unknown:
         groups = []
+        summary = record.get("check_failure_summary")
         for kind, label in LABELS.items():
             items = [k for k, v in classifications.items() if v == kind]
-            if items:
-                groups.append(f"{label}：" + ", ".join(items))
+            if not items:
+                continue
+            if kind == "unknown" and items == ["<unparsed>"]:
+                ref_lines = checksummary.format_reference_lines(summary)
+                if ref_lines:
+                    groups.extend(ref_lines)
+                    continue
+            groups.append(f"{label}：" + ", ".join(items))
         reason = _unknown_reason(comparison, unknown_ids)
         groups.append(f"無法比對失敗項目（不代表沒有新失敗）：{reason}")
-        if "未知測試框架" in reason or "未知或複合驗證指令" in reason:
+        resume_hint = _resume_framework_hint(record, comparison)
+        if resume_hint:
+            groups.append(resume_hint)
+        elif "未知測試框架" in reason or "未知或複合驗證指令" in reason:
             groups.append("自訂驗證指令請在 .agora/config.json 宣告 check_framework")
         return "\n".join(groups)
     groups = [f"{label}：" + (", ".join(k for k, v in classifications.items() if v == kind) or "無")
