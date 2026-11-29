@@ -364,6 +364,33 @@ def validate_check_framework(spec, root: Optional[Path] = None) -> Optional[dict
     }
 
 
+def should_adopt_check_framework(frozen_framework, configured_framework) -> bool:
+    """判斷續跑時是否應帶入主工作區的 check_framework。
+
+    以下任一條件成立時回傳 True（凍結設定已完整時沿用原值）：
+    1. 分派凍結設定完全沒有 check_framework，而主工作區已設定；
+    2. 凍結設定沒有 target_format，而主工作區設定有。
+    """
+    if not isinstance(configured_framework, dict):
+        return False
+    if not isinstance(frozen_framework, dict):
+        return True
+    if not frozen_framework.get("target_format") and configured_framework.get("target_format"):
+        return True
+    return False
+
+
+def can_adopt_check_framework(frozen_framework, configured_framework, root: Optional[Path] = None) -> bool:
+    """檢查主工作區的 check_framework 是否符合帶入條件且通過驗證。"""
+    if not should_adopt_check_framework(frozen_framework, configured_framework):
+        return False
+    try:
+        validate_check_framework(configured_framework, root=root)
+    except ValueError:
+        return False
+    return True
+
+
 def _same_path(a: Path, b: Path) -> bool:
     import os
     try:

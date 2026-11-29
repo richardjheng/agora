@@ -36,7 +36,7 @@ try:
 except ImportError:  # Python 3.9 and 3.10
     tomllib = None
 
-from agoralib import __version__, checkqueue, completions, config, jobs, merge, models, prune, quota, routing, sandbox, shares, snapshot, targeted, worktree
+from agoralib import __version__, checkqueue, checksummary, completions, config, jobs, merge, models, prune, quota, routing, sandbox, shares, snapshot, targeted, worktree
 from agoralib import baseline as failure_baseline
 from agoralib.parties import (AGORA_ROOT as AGORA_ROOT_DIR, AI_PARTIES, CALLERS, HUMAN, NAMES,
                               LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical,
@@ -246,13 +246,13 @@ def stats_meta(entry: Optional[dict]) -> str:
 def model_label(requested: Optional[str], reported: Optional[str]) -> str:
     """顯示用的模型標示（逐字稿、status、面板共用同一規則；面板的 JS 版在 vscode/modellabel.js）：
     回報與請求相同 → 模型 X；請求是 CLI 預設 → 模型 X（CLI 預設）；不同 → 請求 A → 回報 B；
-    沒有回報 → 請求 A（未回報）／CLI 預設（未回報）。不猜測，模型清單快取的預設值只算請求依據"""
+    沒有回報 → 請求 A（實際模型未回報）／CLI 預設（實際模型未回報）。不猜測，模型清單快取的預設值只算請求依據"""
     requested, reported = requested or None, reported or None
     if reported:
         if not requested:
             return f"模型 {reported}（CLI 預設）"
         return f"模型 {reported}" if requested == reported else f"請求 {requested} → 回報 {reported}"
-    return f"請求 {requested}（未回報）" if requested else "CLI 預設（未回報）"
+    return f"請求 {requested}（實際模型未回報）" if requested else "CLI 預設（實際模型未回報）"
 
 
 def call_meta(opts: dict, stats: Optional[dict], extra: str = "") -> str:
@@ -1270,13 +1270,13 @@ def _cmd_resume_locked(ws: Workspace, args):
             work_root = worktree.validate(meta)
             control = read_control_for_recovery(thread)
             guard_agy_assignment(worker, meta.get("commands") or {})
+            meta.setdefault("commands", {})
             frozen_framework = meta["commands"].get("check_framework")
-            if not (isinstance(frozen_framework, dict) and frozen_framework.get("target_format")):
-                configured_framework = ws.config().get("check_framework")
-                if isinstance(configured_framework, dict) and configured_framework.get("target_format"):
-                    # 主持方可在續跑前補上局部測試入口，原有驗證指令仍沿用分派設定。
-                    config.validate_check_framework(configured_framework, root=work_root)
-                    meta["commands"]["check_framework"] = configured_framework
+            configured_framework = ws.config().get("check_framework")
+            if config.should_adopt_check_framework(frozen_framework, configured_framework):
+                # 主持方可在續跑前補上 check_framework 或 target_format，原有驗證指令仍沿用分派設定。
+                config.validate_check_framework(configured_framework, root=work_root)
+                meta["commands"]["check_framework"] = json.loads(json.dumps(configured_framework))
             if allow_arg:
                 added_paths = worktree.extend_scope(meta, allow_arg, reason, owner, at=now_str())
             else:
@@ -1286,6 +1286,7 @@ def _cmd_resume_locked(ws: Workspace, args):
                     meta.pop("error", None)
             meta.pop("preexisting_approval", None)
             meta.pop("baseline_comparison", None)
+            meta.pop("check_failure_summary", None)
             meta["worker"] = worker
             cleared_stop = record_stop_clearance(meta, control, "resume")
             worktree.save(meta)  # Save scope_extensions & stop_clearances before clearing stop_requested.
@@ -1624,6 +1625,13 @@ def finish_finalize(thread: Path, relay: dict, meta: dict, error=None):
     if summary and not error:
         detail += "\n" + summary
     append_progress(thread, "finalize", f"分派：{meta['dispatch_id']}；{detail}")
+    if error:
+        if checksummary.is_check_failure(result):
+            add_system_note(thread, f"⚠️ {checksummary.format_check_failure_message(result)}")
+        elif isinstance(result.get("check_failure_summary"), dict):
+            s = result["check_failure_summary"]
+            log_part = f"（紀錄：{s['log']}）" if s.get("log") else ""
+            add_system_note(thread, f"⚠️ {s.get('text') or '完整驗證失敗'}{log_part}")
     tt = targeted.dispatch_test_summary(result)
     if tt and tt.get("summary"):
         add_system_note(thread, tt["summary"])
@@ -2283,9 +2291,15 @@ def cmd_work(ws: Workspace, args):
                     if task.get("commit_status") not in ("check_failed", "check_failed_preexisting"):
                         task["commit_status"] = "failed"
                     worktree.save(task)
-                    update_relay(thread, status="stopped" if stop_requested(thread) else "failed", error=str(exc),
-                                 **{k: task.get(k) for k in worktree.FIELDS})
+                    relay = update_relay(thread, status="stopped" if stop_requested(thread) else "failed", error=str(exc),
+                                         **{k: task.get(k) for k in worktree.FIELDS})
                     append_progress(thread, "驗證或提交未完成，成果保留", str(exc))
+                    if checksummary.is_check_failure(relay):
+                        add_system_note(thread, f"⚠️ {checksummary.format_check_failure_message(relay)}")
+                    elif isinstance(relay.get("check_failure_summary"), dict):
+                        s = relay["check_failure_summary"]
+                        log_part = f"（紀錄：{s['log']}）" if s.get("log") else ""
+                        add_system_note(thread, f"⚠️ {s.get('text') or '完整驗證失敗'}{log_part}")
                     if tt and tt.get("summary"):
                         add_system_note(thread, tt["summary"])
                     return
@@ -2464,9 +2478,13 @@ def cmd_status(ws: Workspace, args):
                 c_label = merge.describe_cleanup(cleanup_rec)
                 c_part = f"｜清理：{c_label}" if c_label else ""
                 print(f"{m_part}{c_part}")
+            if checksummary.is_check_failure(relay):
+                print(checksummary.format_check_failure_message(relay))
             summary = failure_baseline.describe({**relay, "thread": str(thread)})
             if summary:
                 print(summary)
+        elif checksummary.is_check_failure(relay):
+            print(checksummary.format_check_failure_message(relay))
         if targeted_test and targeted_test.get("summary"):
             if targeted_test.get("executed") or not alive or relay.get("status") == "checking":
                 print(targeted_test["summary"])

@@ -53,8 +53,8 @@ def event(thread, kind, record, topic=""):
     item = {"id": key, "thread": thread.name, "topic": topic, "type": kind,
             **{k: record.get(k) for k in ("dispatch_id", "job_id", "worker", "kind", "status", "branch",
                                          "commit_sha", "commit_status", "error", "blocked_reason",
-                                         "check_result", "baseline_comparison", "merge_record", "cleanup_record",
-                                         "targeted_test_offered")}}
+                                         "check_result", "check_failure_summary", "baseline_comparison",
+                                         "merge_record", "cleanup_record", "targeted_test_offered")}}
     if kind == "relay":
         from agoralib import targeted
         dispatch_dir = None
@@ -177,10 +177,12 @@ def one_line(value):
 
 
 def describe(item):
-    from agoralib import baseline
+    from agoralib import baseline, checksummary
     kind = "分派" if item["type"] == "relay" else "討論"
     identity = item.get("dispatch_id") or item.get("job_id") or item["id"][:12]
     status = item["status"]
+    check_failure = checksummary.is_check_failure(item)
+    status_display = checksummary.format_check_failure_message(item) if check_failure else status
     check_result = item.get("check_result")
     merge_rec = item.get("merge_record") or {}
     merge_progress = merge_rec.get("check_in_progress")
@@ -222,10 +224,12 @@ def describe(item):
     details = (f"branch={item.get('branch') or '無'}，commit={item.get('commit_sha') or '無'}"
                f"（{item.get('commit_status') or '未提交'}）")
     error = item.get("blocked_reason") or item.get("error")
+    if check_failure and error and str(error).startswith("agora check 失敗或未執行"):
+        error = None
     outcomes = "｜".join(summary for summary in (check_summary, merge_summary)
                         if summary and summary not in (error or ""))
     targeted_summary = (item.get("targeted_test") or {}).get("summary")
-    return one_line(f"{kind} {item['thread']} / {identity}｜{item.get('topic') or ''}｜{status}｜{details}"
+    return one_line(f"{kind} {item['thread']} / {identity}｜{item.get('topic') or ''}｜{status_display}｜{details}"
                     + (f"｜{error}" if error else "") + (f"｜{outcomes}" if outcomes else "")
                     + (f"｜{targeted_summary}" if targeted_summary else "")
                     + f"｜下一步：{next_step}"

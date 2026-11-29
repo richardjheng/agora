@@ -23,7 +23,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from agoralib import checkqueue, config, jobs, parties, quota, snapshot
+from agoralib import checkqueue, checksummary, config, jobs, parties, quota, snapshot
 
 try:
     import tomllib
@@ -37,8 +37,8 @@ MANIFEST_ENV = "AGORA_DISPATCH_MANIFEST"
 RECORD_ENV = "AGORA_CHECK_RECORD"
 INTEGRATION_CHECK_ENV = "AGORA_INTEGRATION_CHECK"
 FIELDS = ("dispatch_id", "source_branch", "base_sha", "branch", "branch_naming_version", "initial_worker",
-          "worktree", "control_root", "manifest", "commit_message", "check_result", "commit_sha",
-          "commit_status", "environment_status", "baseline_comparison", "preexisting_approval",
+          "worktree", "control_root", "manifest", "commit_message", "check_result", "check_failure_summary",
+          "commit_sha", "commit_status", "environment_status", "baseline_comparison", "preexisting_approval",
           "merge_record", "cleanup_record")
 AI_BRANCH_PREFIX = {"claude": "claude", "codex": "codex", "antigravity": "agy", "agy": "agy"}
 BRANCH_PREFIXES = ("claude", "codex", "agy")
@@ -147,6 +147,7 @@ def extend_scope(meta, values, reason, by, at=""):
     })
     meta["check_result"] = None
     meta["checked_tree"] = None
+    meta.pop("check_failure_summary", None)
     meta.pop("preexisting_approval", None)
     meta.pop("baseline_comparison", None)
     meta["commit_status"] = "pending"
@@ -710,6 +711,7 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
     previous_comparison = meta.get("baseline_comparison")
     meta.pop("preexisting_approval", None)
     meta.pop("baseline_comparison", None)
+    meta.pop("check_failure_summary", None)
     meta.update(commit_status="checking", checked_tree=tree)
     save(meta)
     result = run_check(meta)
@@ -721,6 +723,10 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         save(meta)
         raise WorktreeError(f"{interruption}，成果已保留。重跑指令：{retry}")
     meta["commit_status"] = "check_failed" if result.get("exit_code") != 0 else "checked"
+    if result.get("exit_code") != 0:
+        summary = checksummary.from_check_result(meta, result)
+        if summary is not None:
+            meta["check_failure_summary"] = summary
     save(meta)
     if result.get("exit_code") != 0:
         meta["baseline_comparison"] = baseline.compare(meta, result, can_commit)
