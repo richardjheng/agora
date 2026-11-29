@@ -12,6 +12,7 @@ const updates = require("./update");
 const { coreMatches } = require("./versions");
 const quotaDisplay = require("./media/quota-display");
 const { relayModelLabel, tierLabel } = require("./modellabel");
+const { checkFailureDetails, finishedActivities, dispatchDirectory, finishedRelay, checkLogPath } = require("./checkfailure");
 
 const PARTIES = ["claude", "antigravity", "codex"];
 const EXTENSION_VERSION = require("./package.json").version;
@@ -223,13 +224,15 @@ class ThreadsProvider {
     const messages = state.messages || [];
     const last = messages[messages.length - 1];
     const relay = state.relay;
+    const checkFailure = checkFailureDetails(relay);
     const job = this.activity.discussion(thread.id);
     const parts = [];
     if (job) parts.push(job.current ? `${NAMES[job.current]} 回覆中 ${minutesSince(job.since)}` : "討論啟動中");
     parts.push(`${messages.length} 則`);
     if (relay) {
       const denied = (relay.denied || []).length;
-      let relayDesc = `${NAMES[relay.worker]} ${RELAY_LABELS[relay.status] || relay.status}${denied ? `（⚠ ${denied} 次工具被拒）` : ""}`;
+      const status = checkFailure?.label || RELAY_LABELS[relay.status] || relay.status;
+      let relayDesc = `${NAMES[relay.worker]} ${status}${denied ? `（⚠ ${denied} 次工具被拒）` : ""}`;
       if (relay.branch) relayDesc += ` · ${relay.branch}`;
       const cInfo = relayCommitInfo(relay);
       if (cInfo && cInfo.sha) relayDesc += ` · commit ${cInfo.sha}`;
@@ -253,6 +256,7 @@ class ThreadsProvider {
       if (wt) tip.appendText(`\nWorktree：${wt}`);
       const cInfo = relayCommitInfo(relay);
       if (cInfo) tip.appendText(`\nCommit：${cInfo.text}`);
+      if (checkFailure?.summary) tip.appendText(`\n${checkFailure.summary}`);
     }
     item.tooltip = tip;
     item.id = thread.id;
@@ -289,9 +293,7 @@ class Activity {
     const before = this.items;
     this.items = items;
     if (before) {
-      const key = (x) => `${x.type}:${x.thread}`;
-      const now = new Set(items.map(key));
-      for (const gone of before.filter((x) => !now.has(key(x)))) notifyFinished(gone);
+      for (const gone of finishedActivities(before, items)) notifyFinished(gone);
     }
     this.emitter.fire();
   }
@@ -324,11 +326,20 @@ function deniedSummary(relay) {
   return `本次接手有 ${denied.length} 次工具被拒：` + Object.entries(counts).map(([a, n]) => `${a} ×${n}`).join("、");
 }
 
+function readDispatchFile(directory, name) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(directory, name), "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
 function notifyFinished(item) {
   const thread = loadThreads().find((t) => t.id === item.thread);
   if (!thread) return;
   let text;
   let warn = false;
+  let checkLog;
   if (item.type === "discussion") {
     let job = {};
     try {
@@ -339,13 +350,23 @@ function notifyFinished(item) {
     text = warn ? `「${thread.state.topic}」的討論${job.status === "interrupted" ? "被中斷" : "失敗"}，詳見逐字稿。`
       : `「${thread.state.topic}」的討論已完成。`;
   } else {
-    const relay = thread.state.relay || {};
+    const latest = thread.state.relay;
+    const dispatchId = item.dispatch_id;
+    const directory = dispatchId && dispatchId !== latest?.dispatch_id
+      ? dispatchDirectory(thread.dir, dispatchId) : undefined;
+    const relay = finishedRelay(dispatchId, latest,
+      directory && readDispatchFile(directory, "relay.json"),
+      directory && readDispatchFile(directory, "manifest.json"));
+    if (!relay) return;
+    const checkFailure = checkFailureDetails(relay);
+    const status = checkFailure?.notification || RELAY_LABELS[relay.status] || relay.status;
+    checkLog = checkLogPath(thread.dir, dispatchId, relay);
     const denied = deniedSummary(relay);
     warn = relay.status !== "done" || !!denied;
     const branchInfo = relay.branch ? ` · 分支 ${relay.branch}` : "";
     const cInfo = relayCommitInfo(relay);
     const commitInfo = cInfo && cInfo.sha ? ` · commit ${cInfo.sha}` : "";
-    text = `${NAMES[item.worker]} 接手「${thread.state.topic}」的工作：${RELAY_LABELS[relay.status] || relay.status}`
+    text = `${NAMES[item.worker]} 接手「${thread.state.topic}」的工作：${status}`
       + (relay.blocked_reason ? `（${relay.blocked_reason}）` : "")
       + ` · 等級 ${tierLabel(relay.tier)} · ${relayModelLabel(relay)}${branchInfo}${commitInfo}。`;
     if (denied) {
@@ -353,12 +374,23 @@ function notifyFinished(item) {
     }
   }
   const buttons = item.type === "relay" ? ["開啟逐字稿", "檢視變更"] : ["開啟逐字稿"];
+  if (checkLog) buttons.push("開啟驗證紀錄");
   const shown = warn ? vscode.window.showWarningMessage(`Agora：${text}`, ...buttons)
     : vscode.window.showInformationMessage(`Agora：${text}`, ...buttons);
   shown.then((choice) => {
     if (choice === "檢視變更") vscode.commands.executeCommand("agora.changes", thread);
-    else if (choice) openTranscript(thread);
+    else if (choice === "開啟驗證紀錄") openCheckLog(checkLog);
+    else if (choice === "開啟逐字稿") openTranscript(thread);
   });
+}
+
+async function openCheckLog(logPath) {
+  try {
+    const document = await vscode.workspace.openTextDocument(vscode.Uri.file(logPath));
+    await vscode.window.showTextDocument(document);
+  } catch {
+    vscode.window.showErrorMessage(`Agora：無法開啟驗證紀錄。請確認檔案存在且可讀取：${logPath}`);
+  }
 }
 
 async function pickThread(arg) {

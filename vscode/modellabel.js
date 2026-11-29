@@ -6,8 +6,8 @@ function modelLabel(requested, reported) {
     return requested === reported ? `模型 ${reported}` : `請求 ${requested} → 回報 ${reported}`;
   }
   if (reported) return `模型 ${reported}（CLI 預設）`;
-  if (requested) return `請求 ${requested}（未回報）`;
-  return "CLI 預設（未回報）";
+  if (requested) return `請求 ${requested}（實際模型未回報）`;
+  return "CLI 預設（實際模型未回報）";
 }
 
 function tierLabel(tier) {
