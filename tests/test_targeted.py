@@ -344,6 +344,29 @@ class TestIsolatedWorkflowAndSlots(unittest.TestCase):
             msg = str(ctx.exception.code)
             self.assertIn(str(targeted.targets_file_path(meta)), msg)
 
+    def test_runner_inference_failure_adds_guidance_but_invalid_target_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_repo(tmp)
+            _, meta = _make_isolated_dispatch(root)
+            wt = Path(meta["worktree"])
+            targeted.targets_file_path(meta).write_text("tests/missing.py\n", encoding="utf-8")
+            for check in (["python", "-c", "pass"], meta["commands"]["check"]):
+                with self.subTest(check=check), \
+                        patch.dict(os.environ, worktree.environment(meta)), \
+                        patch.dict(os.environ, {parties.LOCKED_ENV: json.dumps({"check": check})}), \
+                        patch.object(cli, "checked_task_environment", lambda ws, refresh=False: _noop_ctx()), \
+                        patch.object(worktree, "python_path", return_value=Path(sys.executable)):
+                    with self.assertRaises(SystemExit) as caught:
+                        targeted.run_targeted_tests(cli.Workspace(wt))
+                    message = str(caught.exception.code)
+                    if "-c" in check:
+                        self.assertIn("無法推導測試框架", message)
+                        self.assertTrue(message.endswith(targeted.UNAVAILABLE_GUIDANCE))
+                    else:
+                        with self.assertRaises(targeted.TargetValidationError) as expected:
+                            targeted.validate_targets(["tests/missing.py"], wt, "unittest")
+                        self.assertEqual(message, str(expected.exception))
+
     def test_end_to_end_isolated_test_writes_log_and_never_touches_check_result(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = _make_repo(tmp)
@@ -452,7 +475,8 @@ class TestPermissionsAndPrompts(unittest.TestCase):
             seen["cmd"] = cmd
             return [{"type": "result", "result": "ok", "session_id": "s"}], ""
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run), \
+                patch.object(parties.sandbox, "require_network"):
             parties.call_claude("做事", None, {}, True, Path(tmp), 60, Path(tmp))
         self.assertIn(f"Bash({parties.agora_cmd()} test*)", seen["cmd"])
 
@@ -470,6 +494,7 @@ class TestPermissionsAndPrompts(unittest.TestCase):
                         {"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}], ""
 
             with patch.object(parties, "_run", fake_run_codex), \
+                    patch.object(parties.sandbox, "require_network"), \
                     patch.object(parties.quota, "update_codex_snapshot_from_session"):
                 parties.call_codex(
                     "hi", None, {"add_dirs": [str(thread), str(test_slots)]},
@@ -534,10 +559,13 @@ class TestPermissionsAndPrompts(unittest.TestCase):
                 return "完成一步\n【已暫停】", "s1", "1s"
 
             with patch.dict(cli.CALLERS, {"codex": fake_codex}), \
+                    patch.object(cli.sandbox, "network_restricted", return_value=False), \
+                    patch.object(cli.sandbox, "is_codex_sandbox", return_value=False), \
                     patch.object(cli, "party_usage", return_value={"remaining_pct": 80, "resets_at": time.time() + 3600, "updated_at": time.time()}), \
                     patch.object(cli, "git_status", return_value=""), \
                     patch.object(cli.quota, "refresh"), \
                     patch.object(worktree, "setup_environment"), \
+                    patch.object(worktree, "python_path", return_value=Path(sys.executable)), \
                     patch.object(cli.shares, "dispatch_state", return_value={"dispatches": {"disp-prompt-1": {}}}), \
                     patch.object(cli.shares, "recover_dispatch", return_value={"dispatches": {"disp-prompt-1": {}}}), \
                     patch("sys.stdout", io.StringIO()):
@@ -564,6 +592,8 @@ class TestPermissionsAndPrompts(unittest.TestCase):
                 return "完成一步\n【已暫停】", "s1", "1s"
 
             with patch.dict(cli.CALLERS, {"codex": fake_codex_non_iso}), \
+                    patch.object(cli.sandbox, "network_restricted", return_value=False), \
+                    patch.object(cli.sandbox, "is_codex_sandbox", return_value=False), \
                     patch.object(cli, "party_usage", return_value=None), \
                     patch.object(cli, "git_status", return_value=""), \
                     patch.object(cli.quota, "refresh"), \
@@ -581,9 +611,12 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
         return json.loads(out.getvalue()) if as_json else out.getvalue()
 
     def _run_work_once(self, root, thread, meta, *, worker="codex", reply="完成\n【工作完成】",
-                       missing_agy_cmds=(), resume_count=0):
+                       missing_agy_cmds=(), resume_count=0, prompts=None):
         ws = cli.Workspace(root)
         did = meta["dispatch_id"]
+        python = worktree.python_path(Path(meta["worktree"]))
+        python.parent.mkdir(parents=True, exist_ok=True)
+        python.touch()
         state = {
             "topic": "untested-flag",
             "parties": {"claude": {"session_id": None, "seen": 0, "model": None},
@@ -603,6 +636,8 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
         (thread / "control.json").write_text('{"stop_requested": false}', encoding="utf-8")
 
         def fake_worker(prompt, session_id, opts, work, workspace, timeout, scratch, live=None):
+            if prompts is not None:
+                prompts.append(prompt.replace(cli.agora_cmd(), "agora"))
             return reply, "s1", "1s"
 
         def fake_finalize(task_meta, run_check, can_commit=lambda: True):
@@ -687,7 +722,11 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
             root = _make_repo(tmp)
             # 1) 權限不足（Antigravity 缺少 agora test 權限）
             thread1, meta1 = _make_isolated_dispatch(root, "disp-no-perm")
-            ws, relay1 = self._run_work_once(root, thread1, meta1, worker="antigravity", missing_agy_cmds=("test",))
+            prompts = []
+            ws, relay1 = self._run_work_once(root, thread1, meta1, worker="antigravity", missing_agy_cmds=("test",),
+                                             prompts=prompts)
+            self.assertEqual(prompts[0].count("本輪缺少局部測試指令的權限"), 1)
+            self.assertNotIn("沒有局部測試方式", prompts[0])
             self.assertFalse(relay1.get("targeted_test_offered"))
             self.assertNotIn(targeted.UNTESTED_WARNING, self._run_status(ws, thread1.name))
             self.assertIsNone(self._run_status(ws, thread1.name, as_json=True)["targeted_test"])
@@ -710,6 +749,33 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
             items2, _ = completions.snapshot(root)
             item2 = next(it for it in items2 if it.get("dispatch_id") == "disp-no-fmt")
             self.assertNotIn(targeted.UNTESTED_WARNING, completions.describe(item2))
+
+    def test_unavailable_runner_is_explained_and_not_offered(self):
+        for worker, check, reason in (
+            ("codex", ["python", "-c", "pass"], "無法推導測試框架"),
+            ("antigravity", ["python", "-m", "pytest", "-q"], "未安裝 pytest"),
+        ):
+            with self.subTest(worker=worker), tempfile.TemporaryDirectory() as tmp:
+                root = _make_repo(tmp)
+                thread, meta = _make_isolated_dispatch(root, "disp-unavailable")
+                meta["commands"]["check"] = check
+                worktree.save(meta)
+                prompts = []
+                with patch.object(cli, "has_module", return_value=False) as probe:
+                    ws, relay = self._run_work_once(root, thread, meta, worker=worker, prompts=prompts)
+                self.assertIs(relay["targeted_test_offered"], False)
+                self.assertIn("沒有局部測試方式", prompts[0])
+                self.assertIn(reason, prompts[0])
+                self.assertIn(targeted.UNAVAILABLE_GUIDANCE, prompts[0])
+                self.assertNotIn("agora test", prompts[0])
+                if worker == "antigravity":
+                    wt = Path(meta["worktree"]).resolve()
+                    self.assertEqual(probe.call_args.args, (str(worktree.python_path(wt)), "pytest"))
+                    self.assertEqual(probe.call_args.kwargs["root"], wt)
+                    self.assertEqual(probe.call_args.kwargs["env"]["VIRTUAL_ENV"], str(wt / ".venv"))
+                else:
+                    probe.assert_not_called()
+                self.assertNotIn(targeted.UNTESTED_WARNING, self._run_status(ws, thread.name))
 
     def test_resume_preserves_prior_test_record_without_warning(self):
         with tempfile.TemporaryDirectory() as tmp:

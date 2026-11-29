@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import cli, completions, config, parties, shares, snapshot, worktree
+from agoralib import cli, completions, config, parties, shares, snapshot, targeted, worktree
 try:
     from . import test_worktree as fixtures
 except ImportError:
@@ -224,6 +224,40 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(new_items[0]["commit_sha"], saved_meta["commit_sha"])
         # Both initial stopped and resumed done completion files exist on disk.
         self.assertGreaterEqual(len(list((self.root / ".agora" / "completions").glob("*.json"))), 2)
+
+    def test_resume_enables_targeted_tests_after_host_declares_check_framework(self):
+        ws, paused, meta = self.pause_initial(edit_app=None)
+        self.assertIs(paused["targeted_test_offered"], False)
+
+        def pause_again(*args, **kwargs):
+            return "先暫停\n【已暫停】", "sess-orig-1", "ok"
+
+        self.resume_call(ws)
+        relay = cli.load_state(self.thread)["relay"]
+        call = self.run_worker(ws, "d1", pause_again, run_id=relay["run_id"])
+        prompt = call.call_args.args[1]
+        self.assertIn("繼續", prompt)
+        self.assertIn("沒有局部測試方式", prompt)
+        self.assertIn(targeted.UNAVAILABLE_GUIDANCE, prompt)
+        self.assertNotIn(f"{cli.agora_cmd()} test", prompt)
+        self.assertIs(cli.load_state(self.thread)["relay"]["targeted_test_offered"], False)
+
+        # 主持方補設定，接手方下一輪的白名單指令與實際使用的凍結設定一致。
+        cfg = ws.config()
+        framework = {"output": "unittest", "rerun": ["app.py", "{ids}"], "target_format": "module"}
+        config.save(self.root, {**cfg, "check_framework": framework})
+        self.resume_call(ws)
+        relay = cli.load_state(self.thread)["relay"]
+        call = self.run_worker(ws, "d1", pause_again, run_id=relay["run_id"])
+        prompt, opts = call.call_args.args[1], call.call_args.args[3]
+        self.assertIn(f"{cli.agora_cmd()} test", prompt)
+        self.assertNotIn(targeted.UNAVAILABLE_GUIDANCE, prompt)
+        self.assertIs(cli.load_state(self.thread)["relay"]["targeted_test_offered"], True)
+        self.assertEqual(json.loads(opts["env"][parties.LOCKED_ENV]),
+                         {**meta["commands"], "check_framework": framework})
+        progress = (self.thread / "progress.md").read_text(encoding="utf-8")
+        self.assertEqual(progress.count("Agora：局部測試不可用："), 1)
+        self.assertIn("宣告 check_framework（含 target_format）", progress)
 
     def test_resume_rebuilds_failed_environment_before_calling_worker(self):
         ws, relay, meta = self.assign_initial()

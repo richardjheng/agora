@@ -1267,9 +1267,16 @@ def _cmd_resume_locked(ws: Workspace, args):
             if meta.get("commit_status") == "committed" or meta.get("commit_sha"):
                 raise worktree.WorktreeError(
                     f"此分派已提交（commit {meta.get('commit_sha') or '已存在'}），無法續跑；請改開新分派。")
-            worktree.validate(meta)
+            work_root = worktree.validate(meta)
             control = read_control_for_recovery(thread)
             guard_agy_assignment(worker, meta.get("commands") or {})
+            frozen_framework = meta["commands"].get("check_framework")
+            if not (isinstance(frozen_framework, dict) and frozen_framework.get("target_format")):
+                configured_framework = ws.config().get("check_framework")
+                if isinstance(configured_framework, dict) and configured_framework.get("target_format"):
+                    # 主持方可在續跑前補上局部測試入口，原有驗證指令仍沿用分派設定。
+                    config.validate_check_framework(configured_framework, root=work_root)
+                    meta["commands"]["check_framework"] = configured_framework
             if allow_arg:
                 added_paths = worktree.extend_scope(meta, allow_arg, reason, owner, at=now_str())
             else:
@@ -2041,10 +2048,23 @@ def cmd_work(ws: Workspace, args):
             append_progress(thread, "Antigravity 局部測試權限提醒", test_warning)
             test_warning_recorded = True
         if task:
-            cf = cfg.get("check_framework")
-            custom_without_target_format = cf is not None and not (isinstance(cf, dict) and cf.get("target_format"))
-            offered_targeted_test = not (test_warning or custom_without_target_format)
-            if task.get("targeted_test_offered") != offered_targeted_test:
+            task_env = worktree.environment(task)
+            unavailable_reason = None
+            if not test_warning:
+                try:
+                    targeted.resolve_runner(
+                        work_root, worktree.rebase_command(cfg.get("check"), task),
+                        env=task_env, check_framework=cfg.get("check_framework"),
+                    )
+                except targeted.TargetedError as exc:
+                    unavailable_reason = str(exc)
+            offered_targeted_test = not test_warning and unavailable_reason is None
+            record_unavailable = unavailable_reason is not None and not task.get("targeted_test_unavailable_recorded")
+            if record_unavailable:
+                append_progress(thread, f"局部測試不可用：{unavailable_reason}",
+                                "建議在 .agora/config.json 宣告 check_framework（含 target_format）。")
+                task["targeted_test_unavailable_recorded"] = True
+            if record_unavailable or task.get("targeted_test_offered") != offered_targeted_test:
                 task["targeted_test_offered"] = offered_targeted_test
                 worktree.save(task)
             relay = update_relay(thread, status="running", waiting_until=None, round_started=time.time(),
@@ -2072,13 +2092,18 @@ def cmd_work(ws: Workspace, args):
                     f"開發中用 `{agora} test` 跑相關測試，目標寫在 {targets_file}，沒寫時依變更自動挑；完整驗證交給 Agora 收尾。\n"
                     + fmt["check_note"]
                 )
+            elif test_warning:
+                fmt["check_note"] += "本輪缺少局部測試指令的權限，請略過該指令。\n"
+            else:
+                fmt["check_note"] += (
+                    f"這個專案目前沒有局部測試方式。原因：{unavailable_reason}\n"
+                    f"{targeted.UNAVAILABLE_GUIDANCE}\n"
+                )
         else:
             finish_cmds = f"`{agora} build` 與 `{agora} check`" if has_build else f"`{agora} check`"
             fmt.update(test_cmd="", checkpoint_note="", finish_instruction=f"執行 {finish_cmds}", check_note="")
         if relay.get("session_id"):
             prompt = CONTINUE_PROMPT.format(**fmt) + denial_note
-            if test_warning:
-                prompt += "\n本輪缺少局部測試指令的權限，請略過該指令。\n"
             if relay["rounds"] == 0:
                 prompt += f"\n\n{NAMES[owner]} 的工作單：\n{relay.get('handoff') or ''}"
         else:
@@ -2128,7 +2153,7 @@ def cmd_work(ws: Workspace, args):
         opts["env"] = {LOCKED_ENV: json.dumps({k: cfg[k] for k in LOCKED_KEYS if k in cfg}, ensure_ascii=False)}
         opts["subagents"] = relay.get("subagents") is True
         if task:
-            opts["env"].update(worktree.environment(task))
+            opts["env"].update(task_env)
             slots = checkqueue.slots_dir(task["control_root"])
             slots.mkdir(parents=True, exist_ok=True)
             test_slots = checkqueue.slots_dir(task["control_root"], dirname=checkqueue.TEST_SLOTS_DIRNAME)
