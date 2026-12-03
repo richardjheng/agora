@@ -50,22 +50,27 @@ QUOTA_RETRIES = int(os.getenv("AGORA_QUOTA_RETRIES", "4"))     # 上述情況最
 CONSENSUS = "【已達成共識】"
 UPGRADE = "【需要升級】"
 
+DISCUSS_VERIFICATION_NOTE = (
+    "需要執行程式比對、跑測試、查 Git 歷史或 GitHub issue 時，請列出具體項目交由主持方在有權限的環境代查。"
+    "遇到工具權限阻擋時，請勿改用其他工具或指令規避。\n"
+    "只能把實際完成的項目列為已驗證。若有未執行的驗證，每項請另起一行，使用以下格式：\n"
+    "機械驗證未執行：<項目>（原因）"
+)
+
 PREAMBLE = """\
 【Agora 討論環境說明】
 你是 {me}，正透過 Agora 與 {others} 進行技術討論，{human} 會閱讀完整逐字稿，也可能插話。
 工作區：{workspace}
 
 討論規則：
-1. 這是純討論。除非訊息中明確寫出「{human} 已授權修改」，否則不要建立、修改、刪除任何檔案，也不要執行會改變狀態的指令。
-   查證論點請用讀檔與搜尋工具，盡量不要執行終端指令（部分 CLI 在這個模式下會拒絕指令並中斷整輪回覆）。
+1. 這是唯讀討論。請用讀檔與搜尋工具查證，不要建立、修改、刪除檔案或執行會改變狀態的指令。
 2. 不要自行執行 agora.py 的討論或分派指令；你的回覆會由工具自動轉給其他人。
 3. 用繁體中文、一般技術文風回覆。
 4. 直接表達立場：同意就說同意並補充，不同意就說明理由；引用程式碼時標出 檔案:行號。對方的論點要先查證再接受。
 5. 回覆盡量控制在 600 字內，結尾用一兩句話總結立場或待解問題；認為已達成共識時，另起一行以「【已達成共識】」開頭，接著寫共識內容。
    要所有參與的 AI 都接連寫出「【已達成共識】」才算達成；你仍有異議時就不要寫，並說明還差什麼。
 
-討論主題：{topic}
-"""
+""" + DISCUSS_VERIFICATION_NOTE + "\n\n討論主題：{topic}\n"
 
 WORK_PREAMBLE = """\
 【Agora 工作分派】
@@ -410,9 +415,11 @@ def call_opts(ws: Workspace, state: dict, party: str) -> dict:
 
 # ───────────────────────── 討論 ─────────────────────────
 
-# 討論是唯讀模式：Antigravity 用 run_command 會被拒絕、整輪中斷（再由 DENIED_RETRY 重試），一開始就講清楚
-DISCUSS_TOOL_NOTES = {"antigravity": "（給 Antigravity）這是唯讀討論：不能用 run_command 執行終端指令，用了這一整輪會被中斷；"
-                                     "查證請用 read_file 等讀檔與搜尋工具。"}
+DISCUSS_TOOL_NOTES = {
+    "claude": "Claude Code 請用 Read、Glob、Grep 讀檔與搜尋。Agora 在討論模式不放行 Bash，請勿使用。",
+    "codex": "Codex 在 read-only 沙箱中，可用沙箱允許的唯讀指令列目錄、讀檔與搜尋。",
+    "antigravity": "Antigravity 請用 read_file 等讀檔與搜尋工具。討論中請勿使用 run_command，工具被拒可能中斷整輪回覆。",
+}
 
 BLIND_NOTE = ("【獨立作答】這一輪其他 AI 也在回答同一則訊息，你看不到它們的答案、它們也看不到你的。"
               "請完整寫出你自己的判斷，不要預設別人會補充；下一輪會互相評論。")
@@ -450,8 +457,8 @@ def live_path(thread: Path, kind: str) -> Path:
     return thread / "live" / f"{kind}.md"
 
 
-DENIED_RETRY = ("上一輪你使用了不被允許的工具或終端指令，整輪回覆被中斷。這是純討論：請改用內建的讀檔、搜尋工具查證，"
-                "不要執行任何終端指令、不要修改檔案，然後直接回覆上面的訊息。")
+DENIED_RETRY = ("上一輪因工具權限被拒而中斷。請依討論模式的唯讀方式讀檔與搜尋，然後回覆上面的訊息。\n\n"
+                + DISCUSS_VERIFICATION_NOTE)
 
 
 def call_party(party: str, *args, **kwargs):

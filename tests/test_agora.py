@@ -72,6 +72,28 @@ class TestTargets(unittest.TestCase):
 
 
 class TestPrompt(unittest.TestCase):
+    def test_first_prompts_explain_read_only_tools_and_unrun_checks(self):
+        ws = cli.Workspace(Path(tempfile.gettempdir()))
+        state = state_with(["claude", "antigravity", "codex"], [("claude", "開場討論", False)])
+
+        for party, tool_notes in {
+            "claude": ("Read、Glob、Grep", "不放行 Bash"),
+            "codex": ("read-only 沙箱", "唯讀指令"),
+            "antigravity": ("read_file", "請勿使用 run_command"),
+        }.items():
+            with self.subTest(party=party):
+                prompt = cli.build_prompt(ws, state, party)
+                for note in tool_notes:
+                    self.assertIn(note, prompt)
+                self.assertIn("執行程式比對、跑測試、查 Git 歷史或 GitHub issue", prompt)
+                self.assertIn("交由主持方在有權限的環境代查", prompt)
+                self.assertIn("另起一行", prompt)
+                self.assertIn("\n機械驗證未執行：<項目>（原因）", prompt)
+
+    def test_denied_retry_still_requires_unrun_checks_to_be_disclosed(self):
+        self.assertIn("交由主持方在有權限的環境代查", cli.DENIED_RETRY)
+        self.assertIn("\n機械驗證未執行：<項目>（原因）", cli.DENIED_RETRY)
+
     def test_first_prompt_has_preamble_and_skips_own_cli_replies(self):
         ws = cli.Workspace(Path(tempfile.gettempdir()))
         s = state_with(["claude", "codex"], [("claude", "開場", False), ("codex", "codex 的回覆", True)])
@@ -2871,6 +2893,8 @@ class TestBuildAndSandbox(unittest.TestCase):
                                         finish_instruction="執行 `agora check`", file_rule=cli.FILE_RULE, tier_line="未指定")
         self.assertNotIn("agora build", text)
         self.assertNotIn("agora test", text)
+        self.assertNotIn("機械驗證未執行", text)
+        self.assertNotIn("唯讀討論", text)
 
 
 class TestCoreInfo(unittest.TestCase):
