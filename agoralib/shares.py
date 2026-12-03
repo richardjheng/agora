@@ -170,7 +170,10 @@ def record_call(root: Path, party: str, thread: str, kind: str, stats: Optional[
     entry = {"kind": "call", "call_id": uuid.uuid4().hex, "party": party, "thread": thread, "call_kind": kind,
              "ok": ok, "model": stats.get("model"), **{f: stats.get(f) for f in TOKEN_FIELDS},
              "cached_in_input": stats.get("cached_in_input"), "includes_subagents": stats.get("includes_subagents"),
-             "usage_source": stats.get("usage_source"),
+             "usage_source": stats.get("usage_source"), "token_scope": stats.get("token_scope"),
+             "wall_seconds": stats.get("wall_seconds"),
+             "provider_duration_seconds": stats.get("provider_duration_seconds"),
+             "session_id": stats.get("session_id"),
              "complete": bool(stats.get("complete")), "subagents": stats.get("subagents")}
     try:
         append(root, entry)
@@ -222,7 +225,8 @@ def call_tokens(entry: dict) -> Optional[int]:
 
 def recent_usage(root: Path, parties: Iterable[str], days: float = SHARE_DAYS) -> Dict[str, dict]:
     """最近 days 天各 AI 的用量摘要（面板與 agora parties 顯示）"""
-    out = {p: {"tokens_7d": 0, "calls_7d": 0, "calls_missing_tokens": 0, "rounds_7d": 0, "dispatch_auto": 0,
+    out = {p: {"tokens_7d": 0, "calls_7d": 0, "calls_missing_tokens": 0, "calls_cumulative_tokens": 0,
+               "calls_unknown_scope": 0, "rounds_7d": 0, "dispatch_auto": 0,
                "dispatch_explicit": 0, "subagents_started_7d": 0, "subagents_unobserved": 0} for p in parties}
     since = time.time() - days * 86400
     entries = list(_entries(root, since))
@@ -244,8 +248,22 @@ def recent_usage(root: Path, parties: Iterable[str], days: float = SHARE_DAYS) -
             u["dispatch_auto" if entry.get("selection") == "auto" else "dispatch_explicit"] += 1
         elif kind == "call":
             u["calls_7d"] += 1
+            # tokens_7d 只加總單輪口徑（token_scope == "per_call"，或無此欄位的舊版紀錄）：
+            # - cumulative（例如 Antigravity 接續對話回報的整段對話累積值）直接排除，避免同一對話
+            #   被重複累加或把視窗外的歷史累積灌進近 7 天總計；改標記在 calls_cumulative_tokens
+            #   與 calls_missing_tokens。
+            # - unknown 比照排除，不納入 tokens_7d；有原始數值時另計入 calls_unknown_scope，
+            #   並計入 calls_missing_tokens，避免不明口徑灌大總數。
+            scope = entry.get("token_scope")
             tokens = call_tokens(entry)
-            if tokens is None:
+            if scope == "cumulative":
+                u["calls_cumulative_tokens"] += 1
+                u["calls_missing_tokens"] += 1
+            elif scope == "unknown":
+                if tokens is not None:
+                    u["calls_unknown_scope"] += 1
+                u["calls_missing_tokens"] += 1
+            elif tokens is None:
                 u["calls_missing_tokens"] += 1
             else:
                 u["tokens_7d"] += tokens

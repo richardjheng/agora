@@ -1,15 +1,18 @@
 """CLI 串流統計的離線契約測試；不啟動 AI、不查真實 session 或寫額度快取。"""
 
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agoralib import parties
+from agoralib import parties, shares
 
 
 class TestCallStats(unittest.TestCase):
-    def invoke(self, party, events, stats=None, error=None, inspect=None, replay_only=False, live=None, **opts):
+    def invoke(self, party, events, stats=None, error=None, inspect=None, replay_only=False, live=None,
+               session_id=None, elapsed_seconds=None, **opts):
         if stats is not None:
             opts["_stats"] = stats
 
@@ -21,7 +24,10 @@ class TestCallStats(unittest.TestCase):
                         inspect(event)
             if error:
                 raise error
-            return events, ""
+            wrapped = parties._RunEvents(events)
+            if elapsed_seconds is not None:
+                wrapped.elapsed_seconds = elapsed_seconds
+            return wrapped, ""
 
         with patch.object(parties, "_run", run), \
                 patch.object(parties.sandbox, "network_restricted", return_value=False), \
@@ -31,7 +37,7 @@ class TestCallStats(unittest.TestCase):
                 patch.object(parties, "find_agy", return_value="agy"), \
                 patch.object(parties.quota, "update_codex_snapshot_from_session"), \
                 patch.object(parties.quota, "write_claude_snapshot"):
-            return parties.CALLERS[party]("test", None, opts, False, Path("."), 60, Path("."), live)
+            return parties.CALLERS[party]("test", session_id, opts, False, Path("."), 60, Path("."), live)
 
     @staticmethod
     def success(party, usage=None):
@@ -60,20 +66,22 @@ class TestCallStats(unittest.TestCase):
             ("claude", {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 20,
                         "cache_creation_input_tokens": 5}, 38, 25, False, "claude:result.usage", "0s, $0.000"),
             ("codex", {"input_tokens": 30, "output_tokens": 3, "cached_input_tokens": 20},
-             33, 20, True, "codex:turn.completed", "30+3 tokens"),
+             33, 20, True, "codex:turn.completed", "0s, 30+3 tokens"),
             ("antigravity", {"input_tokens": 30, "output_tokens": 3, "cached_tokens": 20, "total_tokens": 33},
              33, 20, None, "antigravity:result.usage", "0s, 33 tokens"),
         ]
         for party, usage, total, cached, included, source, meta in cases:
             with self.subTest(party=party):
                 stats = {}
-                result = self.invoke(party, self.success(party, usage), stats)
+                result = self.invoke(party, self.success(party, usage), stats, elapsed_seconds=0.0)
                 self.assertEqual(result, ("OK", "s", meta))
                 self.assertEqual(stats["total_tokens"], total)
                 self.assertEqual(stats["cached_tokens"], cached)
                 self.assertIs(stats["cached_in_input"], included)
                 self.assertIsNone(stats["includes_subagents"])
                 self.assertEqual(stats["usage_source"], source)
+                self.assertEqual(stats["token_scope"], "per_call")
+                self.assertEqual(stats["wall_seconds"], 0.0)
                 self.assertTrue(stats["complete"])
 
     def test_stats_are_updated_before_run_returns_or_raises(self):
@@ -313,6 +321,128 @@ class TestCallStats(unittest.TestCase):
                 collector.event(self.partial(party))
                 self.assertEqual(stats["total_tokens"], 40)
                 self.assertTrue(stats["complete"])
+
+    def test_antigravity_resumed_session_uses_wall_time_and_cumulative_scope(self):
+        # 第一輪（新對話）：單輪口徑，使用實測秒數而非 provider duration_seconds
+        stats1 = {}
+        ev1 = [{"event": "result", "result": {
+            "status": "SUCCESS", "response": "第一輪", "conversation_id": "conv-1",
+            "duration_seconds": 15.0, "usage": {"total_tokens": 10000},
+        }}]
+        reply1, sid1, meta1 = self.invoke("antigravity", ev1, stats1, session_id=None, elapsed_seconds=4.2)
+        self.assertEqual((reply1, sid1, meta1), ("第一輪", "conv-1", "4s, 10000 tokens"))
+        self.assertEqual(stats1["token_scope"], "per_call")
+        self.assertEqual(stats1["wall_seconds"], 4.2)
+        self.assertEqual(stats1["provider_duration_seconds"], 15.0)
+        self.assertEqual(stats1["session_id"], "conv-1")
+
+        # 第二輪（接續同一對話）：meta 顯示本輪實測秒數與「對話累積」，不採用累積秒數也不相減
+        stats2 = {}
+        ev2 = [{"event": "result", "result": {
+            "status": "SUCCESS", "response": "第二輪", "conversation_id": "conv-1",
+            "duration_seconds": 12470.0, "usage": {"total_tokens": 98531},
+        }}]
+        reply2, sid2, meta2 = self.invoke("antigravity", ev2, stats2, session_id=sid1, elapsed_seconds=48.1)
+        self.assertEqual((reply2, sid2, meta2), ("第二輪", "conv-1", "48s, 對話累積 98531 tokens"))
+        self.assertEqual(stats2["token_scope"], "cumulative")
+        self.assertEqual(stats2["wall_seconds"], 48.1)
+        self.assertEqual(stats2["provider_duration_seconds"], 12470.0)
+        self.assertEqual(stats2["total_tokens"], 98531)
+
+    def test_claude_and_codex_use_measured_wall_time_and_preserve_provider_duration(self):
+        claude_stats = {}
+        claude_events = [{"type": "result", "result": "OK", "session_id": "cs-1",
+                          "duration_ms": 900000, "total_cost_usd": 0.123,
+                          "usage": {"input_tokens": 100, "output_tokens": 20}}]
+        _, _, claude_meta = self.invoke("claude", claude_events, claude_stats,
+                                        session_id="cs-1", elapsed_seconds=7.4)
+        self.assertEqual(claude_meta, "7s, $0.123")
+        self.assertEqual(claude_stats["wall_seconds"], 7.4)
+        self.assertEqual(claude_stats["provider_duration_seconds"], 900.0)
+        self.assertEqual(claude_stats["token_scope"], "per_call")
+
+        codex_stats = {}
+        codex_events = [
+            {"type": "thread.started", "thread_id": "th-1"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}},
+            {"type": "turn.completed", "usage": {"input_tokens": 120, "output_tokens": 30}},
+        ]
+        _, _, codex_meta = self.invoke("codex", codex_events, codex_stats,
+                                       session_id="th-1", elapsed_seconds=12.6)
+        self.assertEqual(codex_meta, "13s, 120+30 tokens")
+        self.assertEqual(codex_stats["wall_seconds"], 12.6)
+        self.assertIsNone(codex_stats["provider_duration_seconds"])
+        self.assertEqual(codex_stats["token_scope"], "per_call")
+
+        # Codex 沒有回報 usage 時仍顯示本輪秒數與未知 token
+        codex_empty = {}
+        _, _, empty_meta = self.invoke("codex", self.success("codex"), codex_empty, elapsed_seconds=4.0)
+        self.assertEqual(empty_meta, "4s, 本輪 token 未知")
+        self.assertEqual(codex_empty["token_scope"], "unknown")
+
+    def test_unknown_token_scope_and_formatting(self):
+        # 未告知是否續接時，Antigravity 口徑標 unknown
+        stats = {}
+        collector = parties._CallStats({"_stats": stats}, "antigravity")
+        collector.event(self.success("antigravity", {"total_tokens": 500})[0])
+        self.assertEqual(stats["token_scope"], "unknown")
+        self.assertEqual(parties._format_agy_tokens(stats, {"total_tokens": 500}),
+                         "本輪 token 未知（原始 500 tokens，口徑未知）")
+
+        # 完全無 usage 時顯示本輪 token 未知
+        no_usage = {}
+        _, _, meta = self.invoke("antigravity", self.success("antigravity"), no_usage, elapsed_seconds=2.0)
+        self.assertEqual(meta, "2s, 本輪 token 未知")
+        self.assertEqual(no_usage["token_scope"], "unknown")
+
+    def test_run_records_measured_elapsed_seconds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events, _ = parties._run([sys.executable, "-c", 'import json; print(json.dumps({"ok": True}))'],
+                                     Path(tmp), "", 30)
+            self.assertIsInstance(events.elapsed_seconds, float)
+            self.assertGreaterEqual(events.elapsed_seconds, 0.0)
+
+    def test_recent_usage_excludes_cumulative_and_unknown_from_tokens_7d(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Antigravity：第 1 輪單輪 10000；第 2、3 輪累積 25000、40000；另有一筆口徑未知 9999
+            shares.record_call(root, "antigravity", "t1", "discussion", {
+                "total_tokens": 10000, "token_scope": "per_call", "session_id": "conv-1",
+                "wall_seconds": 4.2, "provider_duration_seconds": 15.0, "complete": True,
+            }, True)
+            shares.record_call(root, "antigravity", "t1", "discussion", {
+                "total_tokens": 25000, "token_scope": "cumulative", "session_id": "conv-1",
+                "wall_seconds": 30.0, "provider_duration_seconds": 5000.0, "complete": True,
+            }, True)
+            shares.record_call(root, "antigravity", "t1", "discussion", {
+                "total_tokens": 40000, "token_scope": "cumulative", "session_id": "conv-1",
+                "wall_seconds": 48.0, "provider_duration_seconds": 12470.0, "complete": True,
+            }, True)
+            shares.record_call(root, "antigravity", "t1", "discussion", {
+                "total_tokens": 9999, "token_scope": "unknown", "complete": True,
+            }, True)
+            # Claude：兩筆單輪正常加總
+            shares.record_call(root, "claude", "t1", "discussion", {
+                "total_tokens": 300, "token_scope": "per_call", "complete": True,
+            }, True)
+            shares.record_call(root, "claude", "t1", "discussion", {
+                "total_tokens": 500, "token_scope": "per_call", "complete": True,
+            }, True)
+
+            usage = shares.recent_usage(root, parties.AI_PARTIES)
+            agy = usage["antigravity"]
+            self.assertEqual(agy["tokens_7d"], 10000)
+            self.assertEqual(agy["calls_7d"], 4)
+            self.assertEqual(agy["calls_cumulative_tokens"], 2)
+            self.assertEqual(agy["calls_unknown_scope"], 1)
+            self.assertEqual(agy["calls_missing_tokens"], 3)
+
+            claude = usage["claude"]
+            self.assertEqual(claude["tokens_7d"], 800)
+            self.assertEqual(claude["calls_7d"], 2)
+            self.assertEqual(claude["calls_cumulative_tokens"], 0)
+            self.assertEqual(claude["calls_unknown_scope"], 0)
+            self.assertEqual(claude["calls_missing_tokens"], 0)
 
 
 if __name__ == "__main__":
