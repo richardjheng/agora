@@ -313,7 +313,9 @@ AI 回覆時使用的模型依三種情況決定與記錄：
 
 #### 在哪裡看
 
-- **逐字稿標題（`transcript.md`）**：每則訊息的次標題會附帶模型標示（例如 `_(模型 opus, 推理強度 high)_` 或 `_(請求 gemini-4-argon-high（實際模型未回報）)_`）。
+- **逐字稿標題（`transcript.md`）**：每則訊息的次標題會附帶模型標示、本輪實測耗時與 token／費用資訊（例如 `_(模型 opus, 推理強度 high, 12s, $0.050)_` 或 `_(請求 gemini-4-argon-high（實際模型未回報）, 48s, 對話累積 98531 tokens)_`）。
+  - **耗時口徑**：三方（Claude Code、Codex、Antigravity）一律採用 Agora 以 `time.monotonic()` 實測的本輪 CLI 子程序 wall time；provider 回傳的原始耗時僅保留於呼叫統計（`provider_duration_seconds`）供診斷，不再作為本輪耗時。
+  - **Token 口徑**：依 CLI 證據區分為單輪（`per_call`）、累積（`cumulative`）或未知（`unknown`），不以跨輪相減推算本輪。單輪照原本格式顯示；Antigravity 接續既有對話時標為「對話累積 N tokens」（新對話第一輪視為單輪）；無法判定時標為「本輪 token 未知」。
 - **`agora status`**：終端顯示接手方等級、最近一輪的模型標示與推理強度；`--json` 與 `agora activity --json` 包含 `tier`、`tier_requested`、`model`、`effort`、`model_source`、`last_model_reported`。
 - **VSCode 面板與狀態列**：面板中的卡片與分派項目提供 tooltip 提示目前等級、請求與回報模型；VSCode 狀態列也會在滑鼠懸停時顯示詳細模型資訊。
 
@@ -336,12 +338,12 @@ AI 回覆時使用的模型依三種情況決定與記錄：
 
 VSCode 面板各 AI 卡片底端與 `agora parties --json`（頂層 `usage` 欄位）提供最近 7 天的用量統計：
 
-- **已觀測 Tokens**：最近 7 天各次呼叫的輸入與輸出 tokens 總計；若部分呼叫因 CLI 限制未回報 tokens，會附註「另有 N 次呼叫缺資料」。
+- **已觀測 Tokens**：最近 7 天確認為單輪口徑（`token_scope="per_call"`）之呼叫的 tokens 總計；`cumulative`（例如 Antigravity 接續對話回報的整段對話累積值）與 `unknown` 口徑不納入 `tokens_7d` 以免重複加總或灌大總數，並於 `agora parties --json` 透過 `calls_cumulative_tokens`、`calls_unknown_scope` 與 `calls_missing_tokens` 標示（終端摘要會附註「另有 N 次呼叫缺資料」）。
 - **接手輪數與分派**：最近 7 天跑完的接手輪數（rounds），並列出自動分派（auto）與指定分派（explicit）的次數。面板以 `dispatch_auto` 計算近 7 天實際派工件數比例。
 - **子代理**：最近 7 天啟動子代理的次數，以及未觀測到狀態的次數。
 - **觀測範圍與限制**：
   - **件數比例 vs Token 比例**：自動派工比例調控的是「自動派工件數」，但各工作單難度、改檔範圍、重試輪數及對話上下文長度差異甚大，實際 token 消耗可能與件數比例不一致，因此觀測到的 tokens 僅作為參考。
-  - **資料完整性**：若 CLI 未提供 token 回報機制或遇中斷，用量僅能統計已觀測到的部分，並清楚標註缺漏呼叫數。
+  - **資料完整性**：若 CLI 未提供單輪 token 回報、僅回報對話累積值（`cumulative`）、口徑未知（`unknown`）或遇中斷，`tokens_7d` 僅統計可確認的單輪部分，並清楚標註排除與缺漏的呼叫數。
 
 | AI | 模型清單來源 | 推理強度 |
 |---|---|---|

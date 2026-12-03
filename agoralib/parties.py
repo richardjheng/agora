@@ -500,8 +500,17 @@ class _RunTimeout(subprocess.TimeoutExpired):
 
 
 class _RunEvents(list):
-    """Keep the runner's two-value API while preserving the actual process exit code."""
+    """Keep the runner's two-value API while preserving exit code and measured wall time."""
     exit_code = None
+    elapsed_seconds = None
+
+
+def _elapsed_seconds(events, started: float) -> float:
+    """優先採用 _run 實測的子程序 wall time；測試 mock _run 未附帶時退回呼叫端量測。"""
+    elapsed = getattr(events, "elapsed_seconds", None)
+    if not isinstance(elapsed, bool) and isinstance(elapsed, (int, float)) and elapsed >= 0:
+        return float(elapsed)
+    return max(0.0, time.monotonic() - started)
 
 
 class _AgyTimeout(subprocess.TimeoutExpired):
@@ -527,6 +536,7 @@ def _run(cmd: list, workspace: Path, stdin_text: Optional[str], timeout: int,
     env.pop(LOCKED_ENV, None)    # 只有接手工作時由呼叫端明確帶入
     env.update(extra_env or {})
     env[NESTED_ENV] = "1"
+    started = time.monotonic()
     proc = subprocess.Popen(cmd, cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env,
                             **quota.NO_WINDOW)
@@ -605,6 +615,7 @@ def _run(cmd: list, workspace: Path, stdin_text: Optional[str], timeout: int,
             diagnostics.append("終止失敗：根程序仍未結束")
         if any(w.is_alive() for w in workers):
             diagnostics.append("終止失敗：輸入／輸出仍被程序占用，已停止等待")
+    elapsed = max(0.0, time.monotonic() - started)
     stdout = "".join(lines)
     stderr = "".join(errors) + ("\n" + "\n".join(diagnostics) if diagnostics else "")
     if expired:
@@ -619,6 +630,7 @@ def _run(cmd: list, workspace: Path, stdin_text: Optional[str], timeout: int,
             raise error
     events = _RunEvents(events)
     events.exit_code = proc.returncode
+    events.elapsed_seconds = elapsed
     return events, stderr
 
 
@@ -630,21 +642,48 @@ class _CallStats:
     includes_subagents 只接受明確回報，不能從是否看到子代理事件推測。
     """
 
-    def __init__(self, opts: dict, party: str):
-        self.data = opts.get("_stats")
+    def __init__(self, opts: dict, party: str, resumed: Optional[bool] = None):
+        target = opts.get("_stats")
+        self.data = target if isinstance(target, dict) else {}
         self.party = party
+        self.resumed = resumed
         self.agents = {}
         self.messages = {}
         self.message_id = None
-        if isinstance(self.data, dict):
-            self.data.update(dict.fromkeys(("model", "input_tokens", "output_tokens", "cached_tokens",
-                                            "total_tokens", "cached_in_input", "includes_subagents",
-                                            "usage_source", "subagents")))
-            self.data["complete"] = False
+        self.data.update(dict.fromkeys(("model", "input_tokens", "output_tokens", "cached_tokens",
+                                        "total_tokens", "cached_in_input", "includes_subagents",
+                                        "usage_source", "subagents", "wall_seconds",
+                                        "provider_duration_seconds", "session_id")))
+        self.data["token_scope"] = "unknown"
+        self.data["complete"] = False
 
     @staticmethod
     def number(value):
         return value if type(value) is int and value >= 0 else None
+
+    @staticmethod
+    def duration(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value) if value >= 0 else None
+
+    def set_wall_seconds(self, value):
+        seconds = self.duration(value)
+        if seconds is not None:
+            self.data["wall_seconds"] = seconds
+
+    def _resolve_token_scope(self) -> str:
+        """有依據時才標 per_call；Antigravity 接續對話標 cumulative；無法判定標 unknown。"""
+        if self.party in ("claude", "codex"):
+            # Claude（result.usage / message usage）與 Codex（turn.completed / turn.failed）皆回報單輪用量。
+            return "per_call"
+        if self.party == "antigravity":
+            # Antigravity 接續對話（--conversation）時回報整段對話累積值；新對話第一輪可視為單輪。
+            if self.resumed is True:
+                return "cumulative"
+            if self.resumed is False:
+                return "per_call"
+        return "unknown"
 
     def model(self, obj):
         model = obj.get("model")
@@ -677,7 +716,7 @@ class _CallStats:
         includes = raw.get("includes_subagents")
         self.data.update(values, cached_in_input=cached_in_input,
                          includes_subagents=includes if type(includes) is bool else None,
-                         usage_source=source, complete=final)
+                         usage_source=source, token_scope=self._resolve_token_scope(), complete=final)
 
     def observable(self):
         if self.data["subagents"] is None:
@@ -726,6 +765,11 @@ class _CallStats:
             models = e.get("modelUsage")
             if self.data["model"] is None and isinstance(models, dict) and len(models) == 1:
                 self.model({"model": next(iter(models))})
+            ms = self.duration(e.get("duration_ms"))
+            if ms is not None:
+                self.data["provider_duration_seconds"] = ms / 1000.0
+            if isinstance(e.get("session_id"), str) and e["session_id"]:
+                self.data["session_id"] = e["session_id"]
             self.usage(e.get("usage"), "claude:result.usage", True)
         elif kind == "stream_event":
             event = e.get("event") or {}
@@ -766,6 +810,11 @@ class _CallStats:
         if kind == "result":
             result = e.get("result") or {}
             self.model(result)
+            dur = self.duration(result.get("duration_seconds"))
+            if dur is not None:
+                self.data["provider_duration_seconds"] = dur
+            if isinstance(result.get("conversation_id"), str) and result["conversation_id"]:
+                self.data["session_id"] = result["conversation_id"]
             self.usage(result.get("usage"), "antigravity:result.usage", True)
         elif kind == "step_update":
             step = e.get("step_update") or {}
@@ -787,6 +836,8 @@ class _CallStats:
 
     def codex(self, e):
         kind = e.get("type")
+        if kind == "thread.started" and isinstance(e.get("thread_id"), str) and e["thread_id"]:
+            self.data["session_id"] = e["thread_id"]
         if kind in ("thread.started", "turn.started", "turn.completed", "turn.failed"):
             self.model(e)
             self.usage(e.get("usage"), "codex:" + kind, kind in ("turn.completed", "turn.failed"))
@@ -912,10 +963,29 @@ def agy_failure(result: dict, stderr: str, cmd: list, workspace: Path, scratch: 
                      session_id=result.get("conversation_id"))
 
 
+def _format_agy_tokens(stats_data: dict, raw_usage: dict) -> str:
+    """依口徑格式化 Antigravity 的 token meta：單輪照舊、累積明標對話累積、未知標本輪 token 未知。"""
+    scope = stats_data.get("token_scope")
+    total = stats_data.get("total_tokens")
+    if total is None and isinstance(raw_usage, dict):
+        raw_total = raw_usage.get("total_tokens")
+        if type(raw_total) is int and raw_total >= 0:
+            total = raw_total
+    if scope == "per_call":
+        return f"{total} tokens" if total is not None else "本輪 token 未知"
+    if scope == "cumulative":
+        return f"對話累積 {total} tokens" if total is not None else "本輪 token 未知（口徑：cumulative）"
+    if total is not None:
+        return f"本輪 token 未知（原始 {total} tokens，口徑未知）"
+    return "本輪 token 未知"
+
+
 def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: bool, workspace: Path,
                      timeout: int, scratch: Path, live: Optional[Live] = None) -> Tuple[str, str, str]:
     sandbox.require_network()
-    stats = _CallStats(opts, "antigravity")
+    stats = _CallStats(opts, "antigravity", resumed=bool(session_id))
+    if session_id:
+        stats.data["session_id"] = session_id
     if not opts.get("subagents", True):
         prompt = NO_SUBAGENT_NOTE + prompt
     overflow = None
@@ -955,10 +1025,12 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
             if live:
                 antigravity_event(live, e)
 
+        started = time.monotonic()
         try:
             events, stderr = _run(cmd, workspace, None, timeout, on_event,
                                   {**(opts.get("env") or {}), SUBAGENTS_ENV: "1" if opts.get("subagents", True) else "0"})
         except subprocess.TimeoutExpired as exc:
+            stats.set_wall_seconds(time.monotonic() - started)
             stderr = exc.stderr or ""
             if isinstance(stderr, bytes):
                 stderr = stderr.decode("utf-8", errors="replace")
@@ -967,16 +1039,20 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
                 raise failure from None
             raise _AgyTimeout(failure, exc.timeout) from None
         except CallError as exc:
+            stats.set_wall_seconds(time.monotonic() - started)
             raise agy_failure({"error": exc.diagnostics.get("output") or str(exc)},
                               exc.diagnostics.get("stderr", ""), cmd, workspace, scratch, steps,
                               exit_code=exc.diagnostics.get("exit_code")) from None
         except OSError as exc:
+            stats.set_wall_seconds(time.monotonic() - started)
             failure = agy_failure({"error": str(exc)}, "", cmd, workspace, scratch, steps)
             if failure.blocked:
                 raise failure from None
             error = type(exc)(str(failure))
             error.diagnostics = failure.diagnostics
             raise error from None
+        elapsed = _elapsed_seconds(events, started)
+        stats.set_wall_seconds(elapsed)
         collect_from_events = not steps
         for e in events:
             stats.event(e)   # 也支援非串流 JSON fallback；重播不增加計數
@@ -988,7 +1064,7 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
         interrupted = stream_interrupted(result, reply)
         if ((result.get("status") != "SUCCESS" or not reply) and not interrupted) or result.get("denied_actions"):
             raise agy_failure(result, stderr, cmd, workspace, scratch, steps, getattr(events, "exit_code", None))
-        meta = f"{result.get('duration_seconds', 0):.0f}s, {result.get('usage', {}).get('total_tokens', '?')} tokens"
+        meta = f"{elapsed:.0f}s, {_format_agy_tokens(stats.data, result.get('usage') or {})}"
         if interrupted:
             meta += f", {STREAM_INTERRUPTED}"
         if stderr != without_telemetry(stderr):
@@ -1021,7 +1097,9 @@ def claude_event(live: Live, e: dict):
 def call_claude(prompt: str, session_id: Optional[str], opts: dict, work: bool, workspace: Path,
                 timeout: int, scratch: Path, live: Optional[Live] = None) -> Tuple[str, str, str]:
     sandbox.require_network()
-    stats = _CallStats(opts, "claude")
+    stats = _CallStats(opts, "claude", resumed=bool(session_id))
+    if session_id:
+        stats.data["session_id"] = session_id
     cmd = [quota.find_claude(), "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
     if work and opts.get("control_dir"):
         cmd += ["--add-dir", opts["control_dir"]]
@@ -1050,7 +1128,14 @@ def call_claude(prompt: str, session_id: Optional[str], opts: dict, work: bool, 
         if live:
             claude_event(live, e)
 
-    events, stderr = _run(cmd, workspace, prompt, timeout, on_event, opts.get("env"))
+    started = time.monotonic()
+    try:
+        events, stderr = _run(cmd, workspace, prompt, timeout, on_event, opts.get("env"))
+    except BaseException:
+        stats.set_wall_seconds(time.monotonic() - started)
+        raise
+    elapsed = _elapsed_seconds(events, started)
+    stats.set_wall_seconds(elapsed)
     for e in events:
         stats.event(e)
         if e.get("type") == "rate_limit_event":
@@ -1061,7 +1146,7 @@ def call_claude(prompt: str, session_id: Optional[str], opts: dict, work: bool, 
         detail = json.dumps(result, ensure_ascii=False)[:1500] + stderr[-500:]
         raise call_error(f"Claude 未產生回覆：{detail}", result, stderr[-500:],
                          denials=claude_denials(result.get("permission_denials")), session_id=result.get("session_id"))
-    meta = f"{result.get('duration_ms', 0) / 1000:.0f}s, ${result.get('total_cost_usd', 0):.3f}"
+    meta = f"{elapsed:.0f}s, ${result.get('total_cost_usd', 0):.3f}"
     return reply, result.get("session_id") or session_id, meta
 
 
@@ -1085,7 +1170,9 @@ def codex_event(live: Live, e: dict):
 def call_codex(prompt: str, session_id: Optional[str], opts: dict, work: bool, workspace: Path,
                timeout: int, scratch: Path, live: Optional[Live] = None) -> Tuple[str, str, str]:
     sandbox.require_network()
-    stats = _CallStats(opts, "codex")
+    stats = _CallStats(opts, "codex", resumed=bool(session_id))
+    if session_id:
+        stats.data["session_id"] = session_id
     # 討論與總結一律唯讀；工作模式預設只能寫工作區（Codex 沙箱），可由專案設定改為其他模式
     sandbox_mode = (opts.get("sandbox") or "workspace-write") if work else "read-only"
     cmd = [quota.find_codex(), "exec", "--json", "-s", sandbox_mode, "-C", str(workspace), "--skip-git-repo-check"]
@@ -1110,7 +1197,14 @@ def call_codex(prompt: str, session_id: Optional[str], opts: dict, work: bool, w
         if live:
             codex_event(live, e)
 
-    events, stderr = _run(cmd, workspace, prompt, timeout, on_event, opts.get("env"))
+    started = time.monotonic()
+    try:
+        events, stderr = _run(cmd, workspace, prompt, timeout, on_event, opts.get("env"))
+    except BaseException:
+        stats.set_wall_seconds(time.monotonic() - started)
+        raise
+    elapsed = _elapsed_seconds(events, started)
+    stats.set_wall_seconds(elapsed)
     for e in events:
         stats.event(e)
     thread_id = next((e.get("thread_id") for e in events if e.get("type") == "thread.started"), session_id)
@@ -1125,7 +1219,13 @@ def call_codex(prompt: str, session_id: Optional[str], opts: dict, work: bool, w
         detail = "；".join(errors)[:1500] + stderr[-500:]
         raise call_error(f"Codex 未產生回覆：{detail}", failures, stderr[-500:], session_id=thread_id)
     usage = next((e.get("usage") for e in reversed(events) if e.get("type") == "turn.completed"), {}) or {}
-    meta = f"{usage.get('input_tokens', '?')}+{usage.get('output_tokens', '?')} tokens"
+    if stats.data.get("token_scope") == "per_call" and (
+        stats.data.get("input_tokens") is not None or stats.data.get("output_tokens") is not None
+    ):
+        token_part = f"{usage.get('input_tokens', '?')}+{usage.get('output_tokens', '?')} tokens"
+    else:
+        token_part = "本輪 token 未知"
+    meta = f"{elapsed:.0f}s, {token_part}"
     if not allow_subagents and any((e.get("item") or {}).get("type") == "collab_tool_call" for e in events):
         meta += "，⚠ 仍使用了內建子代理（Codex 無法強制關閉）"
     return reply, thread_id, meta
