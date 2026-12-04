@@ -13,7 +13,8 @@ const { coreMatches } = require("./versions");
 const quotaDisplay = require("./media/quota-display");
 const { relayModelLabel, tierLabel } = require("./modellabel");
 const {
-  checkFailureDetails, finishedActivities, dispatchDirectory, finishedRelay, checkLogPath, consumeFinalizedCheck, interruptedCheck,
+  checkFailureDetails, finishedActivities, dispatchDirectory, finishedRelay, checkLogPath, consumeFinalizedCheck,
+  interruptedCheck, checkInterruptionDetails,
 } = require("./checkfailure");
 const { reportDraftAction, reportConfirmation, reportPrefillUrl, consentSummary } = require("./reportconsent");
 
@@ -21,11 +22,14 @@ const PARTIES = ["claude", "antigravity", "codex"];
 const EXTENSION_VERSION = require("./package.json").version;
 const NAMES = { claude: "Claude Code", antigravity: "Antigravity", codex: "Codex", human: "我" };
 const SHORT = { claude: "Claude", antigravity: "Agy", codex: "Codex" };
-const ACTIVE_RELAY = ["starting", "running", "waiting"];
+const ACTIVE_RELAY = ["starting", "running", "waiting", "checking"];
 const RELAY_LABELS = {
   starting: "啟動中", running: "執行中", waiting: "等額度重置", done: "已完成", stopped: "已暫停",
   failed: "失敗", max_rounds: "已達最大輪數", blocked: "需要人工處理", interrupted: "已中斷",
   needs_upgrade: "需要升級",
+  checking: "驗證中",
+  check_aborted: "驗證已由主持方中止（成果保留）",
+  check_timeout: "驗證逾時（成果保留）",
 };
 
 let output;
@@ -243,12 +247,18 @@ class ThreadsProvider {
       const cInfo = relayCommitInfo(relay);
       if (cInfo && cInfo.sha) relayDesc += ` · commit ${cInfo.sha}`;
       parts.push(relayDesc);
+      const directory = dispatchDirectory(thread.dir, relay.dispatch_id);
+      const manifest = !relay.check_priority && directory && readDispatchFile(directory, "manifest.json");
+      const priority = relay.check_priority
+        ?? (manifest?.dispatch_id === relay.dispatch_id ? manifest?.check_priority : undefined);
+      if (priority?.level === "urgent") parts.push("急件");
     }
     if (state.keep) parts.push("保留");
     if (interrupted) parts.push(interrupted.label);
     item.description = parts.join(" · ");
     const active = relay && ACTIVE_RELAY.includes(relay.status);
-    item.iconPath = new vscode.ThemeIcon(job || active ? "sync~spin" : relay ? "tasklist" : state.keep ? "pinned" : "comment-discussion");
+    const relayIcon = checkInterruptionDetails(relay)?.icon || "tasklist";
+    item.iconPath = new vscode.ThemeIcon(job || active ? "sync~spin" : relay ? relayIcon : state.keep ? "pinned" : "comment-discussion");
     item.contextValue = (active ? "thread-relay-active" : relay ? "thread-relay" : "thread") + (job ? "-job" : "")
       + (state.keep ? "-kept" : "");
     const tip = new vscode.MarkdownString();
@@ -395,6 +405,7 @@ function notifyFinished(item, thread, relay, finalized = false) {
   let text;
   let warn = false;
   let checkLog;
+  let recoveryCommand;
   let reportDraft = reportDraftAction(relay);
   if (item.type === "discussion") {
     let job = {};
@@ -408,11 +419,16 @@ function notifyFinished(item, thread, relay, finalized = false) {
       : `「${thread.state.topic}」的討論已完成。`;
   } else {
     const checkFailure = checkFailureDetails(relay);
+    const interruption = finalized ? undefined : checkInterruptionDetails(relay);
     const status = finalized ? "已提交（finalize 重驗通過）"
       : checkFailure?.notification || RELAY_LABELS[relay.status] || relay.status;
     checkLog = checkLogPath(thread.dir, item.dispatch_id, relay);
     const denied = finalized ? "" : deniedSummary(relay);
-    warn = !finalized && (relay.status !== "done" || !!denied);
+    warn = interruption?.warn ?? (!finalized && (relay.status !== "done" || !!denied));
+    if (interruption) {
+      reportDraft = undefined;
+      recoveryCommand = interruption.command;
+    }
     const branchInfo = relay.branch ? ` · 分支 ${relay.branch}` : "";
     const cInfo = relayCommitInfo(relay);
     const commitInfo = cInfo && cInfo.sha ? ` · commit ${cInfo.sha}` : "";
@@ -422,16 +438,19 @@ function notifyFinished(item, thread, relay, finalized = false) {
     if (denied) {
       text += ` ⚠️ ${denied}` + (relay.status === "done" ? "，之後卻宣告完成，請查證結果的來源。" : "。");
     }
+    if (recoveryCommand) text += `\n恢復指令：${recoveryCommand}`;
   }
   const buttons = item.type === "relay" ? ["開啟逐字稿", "檢視變更"] : ["開啟逐字稿"];
   if (checkLog) buttons.push("開啟驗證紀錄");
   if (reportDraft) buttons.push(reportDraft.label);
+  if (recoveryCommand) buttons.push("複製指令");
   const shown = warn ? vscode.window.showWarningMessage(`Agora：${text}`, ...buttons)
     : vscode.window.showInformationMessage(`Agora：${text}`, ...buttons);
-  shown.then((choice) => {
+  return shown.then((choice) => {
     if (choice === "檢視變更") vscode.commands.executeCommand("agora.changes", thread);
     else if (choice === "開啟驗證紀錄") openCheckLog(checkLog);
     else if (choice === "開啟逐字稿") openTranscript(thread);
+    else if (recoveryCommand && choice === "複製指令") return vscode.env.clipboard.writeText(recoveryCommand);
     else if (reportDraft && choice === reportDraft.label) return openReportDraft(reportDraft.path);
   }).then(undefined, showError);
 }
