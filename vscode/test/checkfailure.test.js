@@ -2,7 +2,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
 const {
-  checkFailureDetails, finishedActivities, finishedRelay, checkLogPath,
+  baselineSummary, checkFailureDetails, finishedActivities, finishedRelay, checkLogPath,
+  consumeFinalizedCheck, interruptedCheck,
 } = require("../checkfailure");
 
 const threadDir = path.resolve("threads", "issue-22");
@@ -79,4 +80,51 @@ test("只從符合結束事件 ID 的分派解析驗證紀錄", () => {
   assert.equal(checkLogPath(threadDir, dispatchId, finishedRelay(dispatchId, next, failed, {
     ...manifest, dispatch_id: "dispatch-b",
   })), resultLog);
+});
+
+test("基準比對顯示不穩定、新失敗、待比對與舊欄位缺漏", () => {
+  const flaky = { pending: false, new: [], preexisting: [], flaky: ["test.a", "test.b"], unparsed: [] };
+  const flakyText = "唯一失敗為不穩定項目，可用 finalize 重跑完整驗證";
+  assert.equal(baselineSummary(flaky), flakyText);
+  assert.equal(baselineSummary({ ...flaky, new: ["test.c"], preexisting: ["test.d"], unparsed: ["test.e"] }),
+    "新失敗 1 項、既有失敗 1 項、不穩定 2 項、無法比對 1 項");
+  assert.equal(baselineSummary({ ...flaky, pending: true }), "基準比對進行中");
+  assert.equal(baselineSummary(undefined), "");
+  const details = checkFailureDetails({ ...failed, baseline_classification: flaky });
+  assert.equal(details.summary, flakyText);
+  assert.ok(details.notification.includes(flakyText));
+});
+
+test("同一分派的 manifest 補上舊 relay 缺少的基準比對和草稿", () => {
+  const manifest = {
+    dispatch_id: dispatchId,
+    baseline_classification: { pending: true },
+    report_draft: { id: "draft-a" },
+  };
+  const relay = finishedRelay(dispatchId, failed, undefined, manifest);
+  assert.equal(checkFailureDetails(relay).summary, "基準比對進行中");
+  assert.deepEqual(relay.report_draft, manifest.report_draft);
+});
+
+test("只補發曾提示驗證失敗的同一分派，成功後便消耗待通知項目", () => {
+  const pending = new Map([["a", failed]]);
+  const unrelated = { dispatch_id: "dispatch-b", commit_status: "committed" };
+  const committed = { dispatch_id: dispatchId, commit_status: "committed" };
+  assert.equal(consumeFinalizedCheck(new Map(), "a", committed), undefined);
+  assert.equal(consumeFinalizedCheck(pending, "b", unrelated), undefined);
+  assert.equal(consumeFinalizedCheck(pending, "a", unrelated, failed), undefined);
+  const result = consumeFinalizedCheck(pending, "a", unrelated, failed, committed);
+  assert.equal(result.relay, committed);
+  assert.equal(result.remaining.size, 0);
+  assert.equal(consumeFinalizedCheck(result.remaining, "a", committed), undefined);
+});
+
+test("整合驗證中斷顯示替代標籤和指定分派的重跑指令", () => {
+  const item = { thread: "題目", dispatch_id: dispatchId };
+  assert.equal(interruptedCheck(item), undefined);
+  assert.equal(interruptedCheck({ ...item, check_interrupted: false }), undefined);
+  assert.deepEqual(interruptedCheck({ ...item, check_interrupted: true }), {
+    label: "整合驗證已中斷，請重跑",
+    command: 'agora merge "題目" --dispatch-id "dispatch-a"',
+  });
 });

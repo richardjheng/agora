@@ -12,7 +12,10 @@ const updates = require("./update");
 const { coreMatches } = require("./versions");
 const quotaDisplay = require("./media/quota-display");
 const { relayModelLabel, tierLabel } = require("./modellabel");
-const { checkFailureDetails, finishedActivities, dispatchDirectory, finishedRelay, checkLogPath } = require("./checkfailure");
+const {
+  checkFailureDetails, finishedActivities, dispatchDirectory, finishedRelay, checkLogPath, consumeFinalizedCheck, interruptedCheck,
+} = require("./checkfailure");
+const { reportDraftAction, reportConfirmation, reportPrefillUrl, consentSummary } = require("./reportconsent");
 
 const PARTIES = ["claude", "antigravity", "codex"];
 const EXTENSION_VERSION = require("./package.json").version;
@@ -96,7 +99,7 @@ function killTree(proc) {
 }
 
 /** 執行 agora.py；失敗時丟出 AgoraError（訊息為 agora.py 印在 stderr 的最後一段） */
-function runAgora(args, { input, token, onProgress, log = true } = {}) {
+function runAgora(args, { input, token, onProgress, log = true, captureOutput = false } = {}) {
   const agora = agoraCommand();
   const ws = workspaceRoot();
   if (!agora) {
@@ -134,7 +137,9 @@ function runAgora(args, { input, token, onProgress, log = true } = {}) {
       (e.code === "ENOENT" && agora.python && missingPythonMessage(9009)) || `無法執行 ${cmd}：${e.message}`)));
     proc.on("close", (code) => {
       const missing = agora.python && missingPythonMessage(code, stderr);
-      if (code === 0) {
+      if (captureOutput) {
+        resolve({ stdout, stderr, code });
+      } else if (code === 0) {
         resolve(stdout);
       } else if (token && token.isCancellationRequested) {
         reject(new AgoraError("已取消。"));
@@ -226,6 +231,7 @@ class ThreadsProvider {
     const relay = state.relay;
     const checkFailure = checkFailureDetails(relay);
     const job = this.activity.discussion(thread.id);
+    const interrupted = this.activity.interruptedCheck(thread.id);
     const parts = [];
     if (job) parts.push(job.current ? `${NAMES[job.current]} 回覆中 ${minutesSince(job.since)}` : "討論啟動中");
     parts.push(`${messages.length} 則`);
@@ -239,6 +245,7 @@ class ThreadsProvider {
       parts.push(relayDesc);
     }
     if (state.keep) parts.push("保留");
+    if (interrupted) parts.push(interrupted.label);
     item.description = parts.join(" · ");
     const active = relay && ACTIVE_RELAY.includes(relay.status);
     item.iconPath = new vscode.ThemeIcon(job || active ? "sync~spin" : relay ? "tasklist" : state.keep ? "pinned" : "comment-discussion");
@@ -258,6 +265,7 @@ class ThreadsProvider {
       if (cInfo) tip.appendText(`\nCommit：${cInfo.text}`);
       if (checkFailure?.summary) tip.appendText(`\n${checkFailure.summary}`);
     }
+    if (interrupted) tip.appendText(`\n\n${interrupted.label}\n${interrupted.command}`);
     item.tooltip = tip;
     item.id = thread.id;
     item.command = { command: "agora.openTranscript", title: "開啟逐字稿", arguments: [thread] };
@@ -275,6 +283,8 @@ function minutesSince(ts) {
 class Activity {
   constructor() {
     this.items = null;
+    this.failedChecks = new Map();
+    this.loadVersion = 0;
     this.emitter = new vscode.EventEmitter();
     this.onDidChange = this.emitter.event;
   }
@@ -283,17 +293,55 @@ class Activity {
     return (this.items || []).find((x) => x.type === "discussion" && x.thread === threadId);
   }
 
+  interruptedCheck(threadId) {
+    return interruptedCheck((this.items || []).find((x) => x.thread === threadId && x.check_interrupted === true));
+  }
+
   async load() {
+    const version = ++this.loadVersion;
     let items;
     try {
       items = JSON.parse(await runAgora(["activity", "--json"], { log: false }));
     } catch {
       return;
     }
-    const before = this.items;
+    if (version !== this.loadVersion || !Array.isArray(items)) return;
+    const before = this.items || [];
     this.items = items;
-    if (before) {
-      for (const gone of finishedActivities(before, items)) notifyFinished(gone);
+    const goneItems = finishedActivities(before, items)
+      .filter((item) => ["discussion", "relay"].includes(item.type) && !item.check_interrupted);
+    if (goneItems.length || this.failedChecks.size) {
+      const threads = new Map(loadThreads().map((thread) => [thread.id, thread]));
+      const recovered = new Set();
+      for (const [key, item] of this.failedChecks) {
+        const thread = threads.get(item.thread);
+        if (!thread) {
+          this.failedChecks.delete(key);
+          continue;
+        }
+        const { latest, archived, manifest } = dispatchRecords(thread, item.dispatch_id);
+        const finalized = consumeFinalizedCheck(this.failedChecks, key, latest, archived, manifest);
+        if (finalized) {
+          this.failedChecks = finalized.remaining;
+          recovered.add(key);
+          notifyFinished(item, thread, { ...item, ...finalized.relay }, true);
+        }
+      }
+      for (const item of goneItems) {
+        const thread = threads.get(item.thread);
+        if (!thread) continue;
+        if (item.type === "discussion") {
+          notifyFinished(item, thread);
+          continue;
+        }
+        const key = JSON.stringify([item.thread, item.dispatch_id]);
+        if (recovered.has(key) || this.failedChecks.has(key)) continue;
+        const { latest, archived, manifest } = dispatchRecords(thread, item.dispatch_id);
+        const relay = finishedRelay(item.dispatch_id, latest, archived, manifest);
+        if (!relay || relay.finalize_id) continue;
+        if (item.dispatch_id && checkFailureDetails(relay)) this.failedChecks.set(key, item);
+        notifyFinished(item, thread, relay);
+      }
     }
     this.emitter.fire();
   }
@@ -334,35 +382,37 @@ function readDispatchFile(directory, name) {
   }
 }
 
-function notifyFinished(item) {
-  const thread = loadThreads().find((t) => t.id === item.thread);
-  if (!thread) return;
+function dispatchRecords(thread, dispatchId) {
+  const directory = dispatchDirectory(thread.dir, dispatchId);
+  return {
+    latest: thread.state.relay,
+    archived: directory && readDispatchFile(directory, "relay.json"),
+    manifest: directory && readDispatchFile(directory, "manifest.json"),
+  };
+}
+
+function notifyFinished(item, thread, relay, finalized = false) {
   let text;
   let warn = false;
   let checkLog;
+  let reportDraft = reportDraftAction(relay);
   if (item.type === "discussion") {
     let job = {};
     try {
       job = JSON.parse(fs.readFileSync(path.join(thread.dir, "job.json"), "utf8"));
     } catch {}
     if (job.status === "stopped") return;
+    reportDraft = reportDraftAction(job);
     warn = job.status !== "done";
     text = warn ? `「${thread.state.topic}」的討論${job.status === "interrupted" ? "被中斷" : "失敗"}，詳見逐字稿。`
       : `「${thread.state.topic}」的討論已完成。`;
   } else {
-    const latest = thread.state.relay;
-    const dispatchId = item.dispatch_id;
-    const directory = dispatchId && dispatchId !== latest?.dispatch_id
-      ? dispatchDirectory(thread.dir, dispatchId) : undefined;
-    const relay = finishedRelay(dispatchId, latest,
-      directory && readDispatchFile(directory, "relay.json"),
-      directory && readDispatchFile(directory, "manifest.json"));
-    if (!relay) return;
     const checkFailure = checkFailureDetails(relay);
-    const status = checkFailure?.notification || RELAY_LABELS[relay.status] || relay.status;
-    checkLog = checkLogPath(thread.dir, dispatchId, relay);
-    const denied = deniedSummary(relay);
-    warn = relay.status !== "done" || !!denied;
+    const status = finalized ? "已提交（finalize 重驗通過）"
+      : checkFailure?.notification || RELAY_LABELS[relay.status] || relay.status;
+    checkLog = checkLogPath(thread.dir, item.dispatch_id, relay);
+    const denied = finalized ? "" : deniedSummary(relay);
+    warn = !finalized && (relay.status !== "done" || !!denied);
     const branchInfo = relay.branch ? ` · 分支 ${relay.branch}` : "";
     const cInfo = relayCommitInfo(relay);
     const commitInfo = cInfo && cInfo.sha ? ` · commit ${cInfo.sha}` : "";
@@ -375,13 +425,15 @@ function notifyFinished(item) {
   }
   const buttons = item.type === "relay" ? ["開啟逐字稿", "檢視變更"] : ["開啟逐字稿"];
   if (checkLog) buttons.push("開啟驗證紀錄");
+  if (reportDraft) buttons.push(reportDraft.label);
   const shown = warn ? vscode.window.showWarningMessage(`Agora：${text}`, ...buttons)
     : vscode.window.showInformationMessage(`Agora：${text}`, ...buttons);
   shown.then((choice) => {
     if (choice === "檢視變更") vscode.commands.executeCommand("agora.changes", thread);
     else if (choice === "開啟驗證紀錄") openCheckLog(checkLog);
     else if (choice === "開啟逐字稿") openTranscript(thread);
-  });
+    else if (reportDraft && choice === reportDraft.label) return openReportDraft(reportDraft.path);
+  }).then(undefined, showError);
 }
 
 async function openCheckLog(logPath) {
@@ -390,6 +442,145 @@ async function openCheckLog(logPath) {
     await vscode.window.showTextDocument(document);
   } catch {
     vscode.window.showErrorMessage(`Agora：無法開啟驗證紀錄。請確認檔案存在且可讀取：${logPath}`);
+  }
+}
+
+async function openReportDraft(file) {
+  const document = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+  await vscode.window.showTextDocument(document);
+  return document;
+}
+
+function ensureWorkspace(expected) {
+  if (expected !== workspaceRoot()) throw new AgoraError("Agora 工作區已變更，請重新執行指令。");
+}
+
+async function showReportDrafts() {
+  const workspace = workspaceRoot();
+  const reports = await runJson(["report", "list", "--json"]);
+  const choices = reports.flatMap((draft) => {
+    const action = reportDraftAction({ report_draft: draft });
+    if (!action || !draft.id) return [];
+    return [{
+      label: draft.title || draft.code || draft.id,
+      description: [draft.code, draft.status, draft.count && `${draft.count} 次`].filter(Boolean).join(" · "),
+      draft, action,
+    }];
+  });
+  if (!choices.length) {
+    void vscode.window.showInformationMessage("Agora：此工作區沒有問題回報草稿。");
+    return;
+  }
+  const selected = await vscode.window.showQuickPick(choices, { placeHolder: "選擇問題回報草稿" });
+  if (!selected) return;
+  const { draft, action } = selected;
+  const document = await openReportDraft(action.path);
+  if (draft.status && draft.status !== "draft") return;
+  const choice = await vscode.window.showInformationMessage(`Agora：${selected.label}`, "送出", "捨棄");
+  if (choice === "捨棄") {
+    const discard = await vscode.window.showWarningMessage(
+      `要捨棄「${selected.label}」嗎？`, { modal: true }, "捨棄草稿");
+    if (discard !== "捨棄草稿") return;
+    ensureWorkspace(workspace);
+    await runAgora(["report", "dismiss", draft.id], { log: false });
+    void vscode.window.showInformationMessage("Agora：已捨棄回報草稿。");
+  } else if (choice === "送出") {
+    await submitReportDraft(workspace, draft, document);
+  }
+}
+
+async function submitReportDraft(workspace, draft, document) {
+  if (document.isDirty && !await document.save()) throw new AgoraError("無法儲存回報草稿。");
+  const file = document.uri.fsPath;
+  const markdown = await fs.promises.readFile(file, "utf8");
+  const confirmed = await vscode.window.showWarningMessage(
+    reportConfirmation(draft, markdown), { modal: true, detail: markdown }, "確認送出");
+  if (confirmed !== "確認送出") return;
+  const saved = await fs.promises.readFile(file, "utf8");
+  if (document.isDirty || saved !== markdown) throw new AgoraError("回報草稿在確認期間已變更，請重新檢視後送出。");
+  ensureWorkspace(workspace);
+  const { stdout, stderr, code } = await runAgora(["report", "submit", draft.id, "--yes"],
+    { log: false, captureOutput: true });
+  const url = code === 0 ? reportPrefillUrl(stdout) : undefined;
+  if (url) {
+    const open = await vscode.window.showWarningMessage(
+      "要在瀏覽器開啟 GitHub 預填網址嗎？網址會將草稿的標題和內文傳給 GitHub。",
+      { modal: true, detail: url }, "開啟預填網址");
+    if (open === "開啟預填網址" && !await vscode.env.openExternal(vscode.Uri.parse(url, true))) {
+      throw new AgoraError("無法開啟 GitHub 預填網址。");
+    }
+  } else if (code !== 0) {
+    void vscode.window.showErrorMessage("Agora：未能送出回報。", {
+      modal: true, detail: stderr.trim() || stdout.trim() || `agora report submit 失敗（exit ${code}）`,
+    });
+  } else {
+    void vscode.window.showInformationMessage(`Agora：${stdout.trimEnd().split("\n").pop() || "已送出問題回報。"}`);
+  }
+}
+
+async function askConsentGrant(workspace) {
+  const recipients = await vscode.window.showQuickPick(
+    PARTIES.map((id) => ({ label: NAMES[id], id })),
+    { title: "外送同意 · 接收方", canPickMany: true, placeHolder: "選擇允許接收資料的 AI" },
+  );
+  if (!recipients?.length) return undefined;
+  const purpose = await vscode.window.showInputBox({
+    title: "外送同意 · 用途", validateInput: (value) => value.trim() ? undefined : "請輸入用途。",
+  });
+  if (purpose === undefined) return undefined;
+  const form = { workspace, recipients: recipients.map(({ id }) => id), purpose: purpose.trim() };
+  const fields = [
+    ["data_classes", "資料類別", "用逗號分隔，例如：source,context", true],
+    ["allow_paths", "允許的 glob", "用逗號分隔工作區相對路徑，例如：src/**,README.md", true],
+    ["deny_paths", "額外排除的 glob", "用逗號分隔工作區相對路徑，可留空", false],
+  ];
+  for (const [key, label, prompt, required] of fields) {
+    const split = (value) => value.split(key === "data_classes" ? /[,，、]/ : /[,，]/)
+      .map((part) => part.trim()).filter(Boolean);
+    const input = await vscode.window.showInputBox({
+      title: `外送同意 · ${label}`, prompt,
+      validateInput: (value) => {
+        const values = split(value);
+        if (required && !values.length) return `請輸入至少一項${label}。`;
+        if (values.some((part) => part.startsWith("-"))) return "項目開頭不可使用連字號。";
+        return undefined;
+      },
+    });
+    if (input === undefined) return undefined;
+    form[key] = split(input);
+  }
+  const days = await vscode.window.showInputBox({
+    title: "外送同意 · 效期（天數）",
+    validateInput: (value) => /^[1-9]\d*$/.test(value.trim()) ? undefined : "請輸入正整數天數。",
+  });
+  return days === undefined ? undefined : { ...form, expires_days: days.trim() };
+}
+
+async function showOutboundConsent() {
+  const workspace = workspaceRoot();
+  const current = await runJson(["consent", "show", "--json"]);
+  const choice = await vscode.window.showInformationMessage("Agora：外送同意（總授權）",
+    { modal: true, detail: consentSummary(current) }, "建立或更新", ...(current ? ["撤銷"] : []));
+  if (choice === "撤銷") {
+    const confirmed = await vscode.window.showWarningMessage("要撤銷此工作區的外送同意嗎？",
+      { modal: true, detail: consentSummary(current) }, "確認撤銷");
+    if (confirmed !== "確認撤銷") return;
+    ensureWorkspace(workspace);
+    await runAgora(["consent", "revoke"], { log: false });
+    void vscode.window.showInformationMessage("Agora：已撤銷此工作區的外送同意。");
+  } else if (choice === "建立或更新") {
+    const grant = await askConsentGrant(workspace);
+    if (!grant) return;
+    const confirmed = await vscode.window.showWarningMessage("要儲存此工作區的外送同意嗎？",
+      { modal: true, detail: consentSummary(grant) }, "確認授權");
+    if (confirmed !== "確認授權") return;
+    ensureWorkspace(workspace);
+    const args = ["consent", "grant", "--to", ...grant.recipients, `--purpose=${grant.purpose}`,
+      "--data-classes", ...grant.data_classes, "--allow", ...grant.allow_paths,
+      "--expires", grant.expires_days];
+    if (grant.deny_paths.length) args.push("--deny", ...grant.deny_paths);
+    await runAgora(args, { log: false });
+    void vscode.window.showInformationMessage("Agora：已儲存此工作區的外送同意。");
   }
 }
 
@@ -1073,12 +1264,18 @@ function activate(context) {
       activityBar.hide();
       return;
     }
-    activityBar.text = `$(sync~spin) Agora ${items.length} 進行中`;
-    activityBar.tooltip = "Agora 進行中（關閉視窗也會繼續）\n" + items.map((x) => x.type === "discussion"
-      ? `💬 ${x.topic}：${x.current ? `${NAMES[x.current]} 回覆中（${minutesSince(x.since)}）` : "啟動中"}`
-      : `🛠 ${x.topic}：${NAMES[x.worker]} 接手${RELAY_LABELS[x.status] || x.status}，已跑 ${x.rounds} 輪`
+    const active = items.filter((item) => !item.check_interrupted).length;
+    activityBar.text = active ? `$(sync~spin) Agora ${active} 進行中` : "$(warning) Agora 整合驗證已中斷";
+    activityBar.tooltip = items.map((x) => {
+      const interrupted = interruptedCheck(x);
+      if (interrupted) return `⚠️ ${x.topic}：${interrupted.label}\n${interrupted.command}`;
+      if (x.type === "discussion") {
+        return `💬 ${x.topic}：${x.current ? `${NAMES[x.current]} 回覆中（${minutesSince(x.since)}）` : "啟動中"}`;
+      }
+      return `🛠 ${x.topic}：${NAMES[x.worker]} 接手${RELAY_LABELS[x.status] || x.status}，已跑 ${x.rounds} 輪`
         + ` · 等級 ${tierLabel(x.tier)} · ${relayModelLabel(x)}`
-        + (x.denied_summary ? `（⚠️ ${x.denied_summary}）` : "")).join("\n");
+        + (x.denied_summary ? `（⚠️ ${x.denied_summary}）` : "");
+    }).join("\n");
     activityBar.show();
   });
   context.subscriptions.push(activityBar);
@@ -1112,6 +1309,9 @@ function activate(context) {
 
   const command = (id, fn) => context.subscriptions.push(
     vscode.commands.registerCommand(id, (...a) => Promise.resolve(fn(...a)).catch(showError)));
+
+  command("agora.reportDrafts", showReportDrafts);
+  command("agora.outboundConsent", showOutboundConsent);
 
   command("agora.refresh", async () => {
     refreshAll();
@@ -1492,7 +1692,7 @@ function activate(context) {
     activity.load();
   }
   const activityTimer = setInterval(() => {
-    if (activity.items && activity.items.length) activity.load();   // 更新經過時間、偵測被強制結束的程序
+    if (activity.items?.length || activity.failedChecks.size) activity.load();
   }, 30 * 1000);
   context.subscriptions.push({ dispose: () => clearInterval(activityTimer) });
   if (minutes > 0) {

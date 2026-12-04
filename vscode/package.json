@@ -126,6 +126,16 @@
         "category": "Agora"
       },
       {
+        "command": "agora.reportDrafts",
+        "title": "問題回報草稿",
+        "category": "Agora"
+      },
+      {
+        "command": "agora.outboundConsent",
+        "title": "外送同意（總授權）",
+        "category": "Agora"
+      },
+      {
         "command": "agora.prune",
         "title": "清理不再需要的討論串",
         "category": "Agora",
@@ -179,6 +189,16 @@
           "command": "agora.refresh",
           "when": "view == agora.threads",
           "group": "navigation@2"
+        },
+        {
+          "command": "agora.reportDrafts",
+          "when": "view == agora.threads",
+          "group": "2_report@1"
+        },
+        {
+          "command": "agora.outboundConsent",
+          "when": "view == agora.threads",
+          "group": "2_report@2"
         },
         {
           "command": "agora.prune",
