@@ -75,22 +75,31 @@ class FinalizeTests(unittest.TestCase):
         self.assertEqual(done[0]["commit_sha"], saved["commit_sha"])
 
     def test_interrupted_checks_cannot_commit_or_compare_baseline(self):
-        for status, summary in (("timeout", "驗證逾時（上限 1 秒）"), ("aborted", "驗證被主持方中止")):
+        cases = (
+            ("timeout", "驗證逾時（上限 1 秒，成果保留）"),
+            ("aborted", "驗證已由主持方中止（成果保留）"),
+        )
+        for status, summary in cases:
             with self.subTest(status=status):
                 meta = self.retained(status)
                 result = {"exit_code": 1, "status": status, "timeout_seconds": 1}
+                expected_recovery = f'agora finalize "{self.thread.name}" --dispatch-id {status}'
                 with patch("agoralib.baseline.compare") as compare, \
                         self.assertRaises(worktree.WorktreeError) as caught:
                     worktree.finalize(meta, lambda _: result, accept_preexisting=True, reason="測試主持方核准")
                 self.assertIn(summary, str(caught.exception))
+                self.assertIn(expected_recovery, str(caught.exception))
                 compare.assert_not_called()
                 saved = self.read_meta(meta)
                 self.assertEqual(saved["commit_status"], "check_" + status)
+                self.assertEqual(saved["recovery_command"], expected_recovery)
                 self.assertIsNone(saved["commit_sha"])
                 self.assertNotIn("preexisting_approval", saved)
                 self.assertEqual(worktree.git(Path(saved["worktree"]), "rev-parse", "HEAD"), saved["base_sha"])
-                event = completions.event(self.thread, "relay", {**saved, "status": "failed"})
-                self.assertIn(summary, completions.describe(event))
+                event = completions.event(self.thread, "relay", {**saved, "status": "check_" + status})
+                desc = completions.describe(event)
+                self.assertIn(summary, desc)
+                self.assertIn(expected_recovery, desc)
 
     def test_committed_is_idempotent_even_if_message_removed(self):
         meta = self.retained()

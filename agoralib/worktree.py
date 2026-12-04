@@ -39,7 +39,8 @@ INTEGRATION_CHECK_ENV = "AGORA_INTEGRATION_CHECK"
 FIELDS = ("dispatch_id", "source_branch", "base_sha", "branch", "branch_naming_version", "initial_worker",
           "worktree", "control_root", "manifest", "commit_message", "check_result", "check_failure_summary",
           "commit_sha", "commit_status", "environment_status", "baseline_comparison", "baseline_classification",
-          "preexisting_approval", "merge_record", "cleanup_record", "report_draft")
+          "preexisting_approval", "merge_record", "cleanup_record", "report_draft",
+          "recovery_command", "check_priority")
 AI_BRANCH_PREFIX = {"claude": "claude", "codex": "codex", "antigravity": "agy", "agy": "agy"}
 BRANCH_PREFIXES = ("claude", "codex", "agy")
 BRANCH_NAMING_VERSION = 2
@@ -152,6 +153,7 @@ def extend_scope(meta, values, reason, by, at=""):
     meta.pop("baseline_comparison", None)
     meta.pop("baseline_classification", None)
     meta.pop("report_draft", None)
+    meta.pop("recovery_command", None)
     meta["commit_status"] = "pending"
     return added
 
@@ -716,6 +718,7 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
     meta.pop("baseline_classification", None)
     meta.pop("check_failure_summary", None)
     meta.pop("report_draft", None)
+    meta.pop("recovery_command", None)
     meta.update(commit_status="checking", checked_tree=tree)
     save(meta)
     result = run_check(meta)
@@ -724,8 +727,10 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
     interruption = checkqueue.interruption_summary(result)
     if interruption:
         meta["commit_status"] = "check_" + result["status"]
+        meta["recovery_command"] = retry
         save(meta)
-        raise WorktreeError(f"{interruption}，成果已保留。重跑指令：{retry}")
+        label = checkqueue.relay_interruption_label({"status": meta["commit_status"], "check_result": result}) or interruption
+        raise WorktreeError(f"{label}。恢復指令：{retry}")
     meta["commit_status"] = "check_failed" if result.get("exit_code") != 0 else "checked"
     if result.get("exit_code") != 0:
         summary = checksummary.from_check_result(meta, result)
@@ -740,9 +745,12 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
             meta["report_draft"] = meta["baseline_comparison"]["report_draft"]
         all_preexisting = baseline.eligible(meta["baseline_comparison"])
         meta["commit_status"] = "check_failed_preexisting" if all_preexisting else "check_failed"
+        baseline_interrupted = checkqueue.interruption_summary(meta["baseline_comparison"].get("verification"))
+        if baseline_interrupted:
+            meta["recovery_command"] = retry
         save(meta)
-        if checkqueue.interruption_summary(meta["baseline_comparison"].get("verification")):
-            raise WorktreeError(f"基準重跑未完成，成果已保留。重跑指令：{retry}\n" + baseline.describe(meta))
+        if baseline_interrupted:
+            raise WorktreeError(f"基準比對未完成（主驗證已失敗），成果已保留。重跑指令：{retry}\n" + baseline.describe(meta))
         if not accept_preexisting or not all_preexisting:
             raise WorktreeError("agora check 失敗或未執行，成果保留但不提交\n" + baseline.describe(meta))
         # An approval request made against old content cannot authorize new content,

@@ -441,8 +441,17 @@ def compare(meta, result, can_continue=lambda: True):
         directory.mkdir()
         root = Path(meta["control_root"])
         cache_home = root / ".agora" / "baselines" / key
+        priority = checkqueue.record_priority(meta)
+        if meta.get("manifest"):
+            try:
+                latest_meta = completions.read_object(Path(meta["manifest"]))
+                if latest_meta.get("check_priority"):
+                    priority = checkqueue.record_priority(latest_meta)
+            except (OSError, ValueError):
+                pass
         verification = checkqueue.Verification(root, target, "baseline", config.check_timeout_seconds(commands),
-                                               thread=meta.get("thread"), dispatch_id=meta["dispatch_id"])
+                                               thread=meta.get("thread"), dispatch_id=meta["dispatch_id"],
+                                               priority=priority)
         # The original check has exited and released its slot. No nested slot.
         with verification.acquire(label=meta["dispatch_id"] + " baseline", stop_check=lambda: not can_continue()):
             try:
@@ -594,7 +603,10 @@ def describe(record):
                     continue
             groups.append(f"{label}：" + ", ".join(items))
         reason = _unknown_reason(comparison, unknown_ids)
-        groups.append(f"無法比對失敗項目（不代表沒有新失敗）：{reason}")
+        if checkqueue.interruption_summary(comparison.get("verification")):
+            groups.append(f"基準比對未完成（無法比對失敗項目，不代表沒有新失敗）：{reason}")
+        else:
+            groups.append(f"無法比對失敗項目（不代表沒有新失敗）：{reason}")
         resume_hint = _resume_framework_hint(record, comparison)
         if resume_hint:
             groups.append(resume_hint)

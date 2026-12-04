@@ -89,16 +89,17 @@ $A send <id> --from claude --blind --file q.md      # 獨立作答：各方看�
 $A send <id> --from human --message "..."           # 使用者插話（只記錄，下次轉給 AI）
 $A reply <id> --party antigravity                   # 不發言，直接請某方回覆
 $A auto <id> --rounds 6 [--order codex,claude]      # AI 依序自動發言（各方都表示【已達成共識】時提前結束）
-$A assign <id> --from claude [--tier standard] [--to codex --reason "指定理由"] [--name slug] --allow "src/**" [--allow ...] --file 工作單.md   # 分派工作（--to 留空則依比例輪流挑選）
-$A assign <id> --resume <分派ID> --from claude [--allow "新路徑" --reason "理由"] [--to <AI>] [--message "補充"]  # 沿用原 branch/worktree 續跑未提交的分派
+$A assign <id> --from claude [--tier standard] [--to codex --reason "指定理由"] [--priority urgent --priority-reason "急件理由"] [--name slug] --allow "src/**" [--allow ...] --file 工作單.md   # 分派工作（--to 留空則依比例輪流挑選）
+$A assign <id> --resume <分派ID> --from claude [--allow "新路徑" --reason "理由"] [--priority urgent --priority-reason "急件理由"] [--to <AI>] [--message "補充"]  # 沿用原 branch/worktree 續跑未提交的分派
 $A summarize <id> --by claude                       # 用新對話讀完整逐字稿，產出共識、取捨、異議與工作單（summary.md）
 $A assign <id> --from human --from-summary --allow "src/**" [--yes]  # 用總結的工作單分派；總結過期時要 --yes 確認
 $A status <id> [--wait 540] [--json]                # 分派狀態與最新進度（見下方 exit code）
 $A changes <id> [--json]                            # 分派期間的變更（相對於分派當下的工作區快照）
-$A finalize <id> [--dispatch-id <分派ID>]             # 程序結束後，完整驗證保留成果並提交
-$A merge <id> [--dispatch-id <分派ID>] [--keep | --delete-branch] [--force-recheck]  # 使用者同意後合併並整合驗證
+$A finalize <id> [--dispatch-id <分派ID>] [--priority urgent --priority-reason "急件理由"]  # 程序結束後，完整驗證保留成果並提交
+$A merge <id> [--dispatch-id <分派ID>] [--keep | --delete-branch] [--force-recheck] [--priority urgent --priority-reason "急件理由"]  # 使用者同意後合併並整合驗證
+$A check-priority <id> [--dispatch-id <分派ID>] {normal|urgent} --priority-reason "<理由>"  # 主持方原地調整排隊中驗證與分派紀錄的優先序
 $A recall <id> [--wait [秒數]]                       # 請接手方停止；--wait 等到真的停止（預設最多 600 秒）
-$A recall <id> --abort-check [--wait [秒數]]         # 主持方要求中止該討論串的驗證
+$A recall <id> --abort-check [--wait [秒數]]         # 主持方要求中止該討論串的驗證（狀態為 check_aborted，成果保留）
 $A check                                            # 工作區驗證（語法檢查＋測試）
 $A test                                             # 隔離分派內跑相關測試（讀 test-targets.txt 或依變更自動挑選；不作為提交依據）
 $A build                                            # 專案建置（.agora/config.json 的 build 指令）
@@ -136,7 +137,7 @@ $A consent revoke                                   # 撤銷此工作區的外�
 | exit code | 意思 |
 |---|---|
 | 0 | 已結束，而且完成（`done`） |
-| 1 | 已結束，但沒有完成（`failed`、`blocked`、`interrupted`、`stopped`、`max_rounds`），或沒有分派紀錄 |
+| 1 | 已結束，但沒有完成（`failed`、`check_aborted`、`check_timeout`、`blocked`、`interrupted`、`stopped`、`max_rounds`），或沒有分派紀錄 |
 | 2 | 等待逾時，任務仍在進行。文字輸出第一行顯示「等待逾時（N 秒），任務仍在 running」（使用當下狀態） |
 
 沒加 `--wait` 時，正常查詢只報告狀態並返回 0。`--json` 將逾時訊息放在 `timeout_message`，並保留 `timed_out` 與 `exit_code` 狀態欄位。若沒有分派紀錄，JSON 回傳 `{"status": null}`。
@@ -176,7 +177,9 @@ manifest 保存兩份診斷結果、時間、log 及核准理由；commit 記錄
   assign 必須先寫入狀態再啟動背景程序（背景程序一啟動就讀取它），所以用這段緩衝，而不是先啟動再寫入。
 - `recall` 依當時狀態說明多久會停：等待額度時約 1 分鐘內（每分鐘檢查一次）；正在執行某一輪時，要等這一輪結束（會顯示第幾輪、已執行多久）。
   可用 `agora recall <討論串> --wait 540` 等到真的停止。停止或完成時 exit code 0，以其他狀態結束為 1，逾時為 2。
-- 完整驗證明顯異常時，主持方可執行 `agora recall <討論串> --abort-check`。排隊中的驗證會退出，執行中的驗證會自行結束程序樹，確認退出後釋放槽位。沒有進行中的驗證時，指令會回報現況。中止要求僅適用於當下的批次。
+- **驗證排隊與不要中斷**：`agora check` 跨分派依控制根目錄 `.agora/config.json` 的 `check_concurrency`（預設 1）排隊，支援兩級優先序 `normal`（預設）與 `urgent`（急件）：升格順序為 `(urgent 優先, seq 遞增)`，同級維持 FIFO，只重排等待者，不中斷執行中批次、不做 aging。排隊訊息與 `activity` 會標示「急件」。排隊或執行中不要中斷，也不要因為耗時久就改判失敗。
+  - **主持方限定優先序**：`assign`（含 `--resume`）、`finalize`、`merge` 可加 `--priority {normal,urgent} --priority-reason "<理由>"`（`urgent` 理由必填，不共用既有 `--reason`）；已排隊項目可用 `agora check-priority <討論串> [--dispatch-id <分派ID>] {normal,urgent} --priority-reason "<理由>"` 原地調整排隊順序與分派紀錄（之後的收尾與重跑沿用）。分派環境（`AGORA_DISPATCH_MANIFEST`／`AGORA_DISPATCH_ID`／`AGORA_WORKTREE`）或 `AGORA_INVOKED=1` 一律拒絕。基準重跑繼承所屬收尾的優先序；`merge` 預設繼承分派優先序，可用 `--priority` 覆寫。優先序紀錄為 `check_priority={level, reason, by, time}` 並寫入 `progress.md`。
+  - **中止／逾時狀態與恢復**：完整驗證明顯異常時，主持方可執行 `agora recall <討論串> --abort-check`。排隊中的驗證會退出，執行中的驗證會自行結束程序樹，確認退出後釋放槽位。中止要求僅適用於當下的批次。主持方中止後的終態為 `check_aborted`、驗證逾時為 `check_timeout`（皆不起草問題回報，成果保留，`status`／`activity`／`watch` 顯示「驗證已由主持方中止（成果保留）」／「驗證逾時（上限 N 秒，成果保留）」並附恢復指令，且於 relay 寫入 `recovery_command`）。恢復指令依階段：完整驗證用 `agora finalize "<討論串>" --dispatch-id <分派ID>`；`merge` 整合驗證中止用 `agora merge "<討論串>" --dispatch-id <分派ID>`；基準重跑中止則維持 `check_failed` 並標示「基準比對未完成」，不覆蓋為主驗證中止。
 - `agora status <討論串>` 顯示完整驗證已執行的時間。有同一工作區、同類驗證的成功紀錄時，會顯示最近五次以內的耗時中位數。
 - 不提供強制中止（`--now`）：每一輪結束時，Agora 會還原接手方改動的 hook、自動執行的設定與 `.agora/config.json`（見[權限與安全](#權限與安全)）。
   中途終止會跳過這一步，等於讓接手方繞過指令白名單；被中斷的 CLI 對話狀態也無法預期。

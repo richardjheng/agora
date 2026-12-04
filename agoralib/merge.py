@@ -688,7 +688,14 @@ def _main_check_environment(root: Path, record_path: Optional[Path] = None) -> T
     return python, env
 
 
-def run_main_check(root: Path, record_dir: Optional[Path] = None, *, dispatch=None, batch_id=None) -> dict:
+def run_main_check(
+    root: Path,
+    record_dir: Optional[Path] = None,
+    *,
+    dispatch=None,
+    batch_id=None,
+    priority: Optional[str] = None,
+) -> dict:
     """Run `agora check` once in the main workspace as post-merge integration verification."""
     target_dir = Path(record_dir) if record_dir is not None else (root / ".agora" / "integration-checks")
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -700,7 +707,10 @@ def run_main_check(root: Path, record_dir: Optional[Path] = None, *, dispatch=No
 
     python, env = _main_check_environment(root, record_path=record)
     batch_id = batch_id or uuid.uuid4().hex
-    context = {"batch_id": batch_id}
+    effective_priority = (
+        checkqueue.normalize_priority(priority) if priority is not None else checkqueue.record_priority(dispatch)
+    )
+    context = {"batch_id": batch_id, "priority": effective_priority}
     if dispatch:
         context.update({
             "thread": dispatch["thread"], "dispatch_id": dispatch["dispatch_id"],
@@ -902,6 +912,9 @@ def merge_dispatch(
     keep: bool = False,
     delete_branch: bool = False,
     force_recheck: bool = False,
+    priority: Optional[str] = None,
+    priority_reason: Optional[str] = None,
+    sender: Optional[str] = None,
     run_check: Optional[Callable[[Path], dict]] = None,
 ) -> dict:
     """Validate preconditions, merge with `--no-ff`, run integration check, and clean up worktree."""
@@ -911,11 +924,21 @@ def merge_dispatch(
         raise MergePreflightError("--keep 與 --delete-branch 不能同時使用")
     if force_recheck and (os.getenv(worktree.MANIFEST_ENV) or os.getenv(worktree.DISPATCH_ENV)):
         raise MergePreflightError("只有主持方可用 merge --force-recheck。")
+    if priority is not None or priority_reason is not None:
+        if (os.getenv(worktree.MANIFEST_ENV) or os.getenv(worktree.DISPATCH_ENV)
+                or os.getenv(worktree.WORK_ENV) or os.getenv(parties.NESTED_ENV)):
+            raise MergePreflightError("只有主持方可用 merge --priority。")
+        try:
+            priority, priority_reason = cli.validate_priority_args(priority, priority_reason)
+        except ValueError as exc:
+            raise MergePreflightError(str(exc)) from exc
     if os.getenv(worktree.WORK_ENV) or ws.root.resolve() != ws.control_root.resolve():
         raise MergePreflightError("agora merge 必須在主工作區執行，不能在分派 worktree 內執行")
     root = ws.control_root.resolve()
 
     batch_pending = False
+    priority_note = None
+    effective_priority = "normal"
     try:
         with shares.dispatch_lock(root), cli.thread_lock(thread, wait=cli.WORKER_LOCK_WAIT):
             state = cli.load_state(thread)
@@ -1073,12 +1096,22 @@ def merge_dispatch(
                 if batch_id is None:
                     _sync_dispatch_records(thread, meta, locked_state=state)
             manifest = Path(meta["manifest"])
+            if priority is not None:
+                by = cli.canonical(sender) if sender else ((relay or {}).get("from") or parties.HUMAN)
+                cp = {"level": priority, "reason": priority_reason or "", "by": by, "time": _now_str()}
+                meta["check_priority"] = cp
+                effective_priority = priority
+                priority_note = cli.format_priority_progress_line(key, cp, source="merge")
+            else:
+                cp = meta.get("check_priority")
+                effective_priority = checkqueue.record_priority(meta)
             if batch_id is not None:
                 integration_sha = merge_sha if not already_merged else worktree.git(root, "rev-parse", "HEAD")
                 pid = os.getpid()
                 meta["merge_record"].update({
                     "check_result": None,
                     "check_passed": None,
+                    **({"check_priority": cp} if isinstance(cp, dict) else {}),
                     "check_in_progress": {
                         "batch_id": batch_id,
                         "integration_sha": integration_sha,
@@ -1086,10 +1119,17 @@ def merge_dispatch(
                         "pid": pid,
                         "pid_started": jobs.pid_started(pid),
                         "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "priority": effective_priority,
                     },
                 })
                 batch_pending = True
                 _sync_dispatch_records(thread, meta, locked_state=state)
+            elif priority is not None:
+                meta.setdefault("merge_record", {})["check_priority"] = cp
+                _sync_dispatch_records(thread, meta, locked_state=state)
+
+        if priority_note:
+            cli.append_progress(thread, "驗證優先序", priority_note)
 
         # 8. Run the integration check outside both locks so queue and recall can operate.
         if batch_pending:
@@ -1099,7 +1139,8 @@ def merge_dispatch(
                 cli.append_progress(thread, "agora merge 整合驗證", replacement_note)
             try:
                 check_result = (run_check(root) if run_check is not None
-                                else run_main_check(root, record_dir=manifest.parent, dispatch=meta, batch_id=batch_id))
+                                else run_main_check(root, record_dir=manifest.parent, dispatch=meta,
+                                                    batch_id=batch_id, priority=effective_priority))
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 check_result = {"exit_code": 1, "output_tail": f"無法執行整合檢查：{exc}"}
             check_result = {**check_result, "batch_id": batch_id}
@@ -1120,6 +1161,13 @@ def merge_dispatch(
                     del record["check_in_progress"]
                     if not check_passed:
                         record["branch_kept"] = ref_exists(root, branch_ref)
+                        if interruption:
+                            recovery_cmd = f'agora merge "{thread.name}" --dispatch-id {key}'
+                            record["recovery_command"] = recovery_cmd
+                            meta["recovery_command"] = recovery_cmd
+                    else:
+                        record.pop("recovery_command", None)
+                        meta.pop("recovery_command", None)
                     _sync_dispatch_records(thread, meta, locked_state=state)
                     batch_pending = False
                 else:
@@ -1170,6 +1218,7 @@ def merge_dispatch(
                 "check_result": check_result,
                 "check_passed": False,
                 "check_ran": True,
+                "recovery_command": f'agora merge "{thread.name}" --dispatch-id {key}' if interruption else None,
                 "preflight_warnings": preflight_warnings,
                 "cleanup": {"status": "skipped_check_failed", "reason": interruption or "整合驗證失敗，不回滾合併且不清理"},
             }
@@ -1445,6 +1494,9 @@ def cmd_merge(ws, args) -> None:
             keep=bool(getattr(args, "keep", False)),
             delete_branch=delete_branch,
             force_recheck=bool(getattr(args, "force_recheck", False)),
+            priority=getattr(args, "priority", None),
+            priority_reason=getattr(args, "priority_reason", None),
+            sender=getattr(args, "sender", None),
         )
     except MergeCheckBusy as exc:
         if getattr(args, "json", False):
