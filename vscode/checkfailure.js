@@ -29,6 +29,12 @@ function checkFailureDetails(relay) {
   return { label, summary, notification };
 }
 
+function isRunningActivity(item) {
+  return !!item
+    && ["discussion", "relay", "merge_check"].includes(item.type)
+    && item.check_interrupted !== true;
+}
+
 function finishedActivities(before, current) {
   const key = (item) => JSON.stringify([
     item.type, item.thread, item.type === "relay" ? item.dispatch_id || null : null,
@@ -92,5 +98,5 @@ function checkLogPath(threadDir, dispatchId, relay) {
 
 module.exports = {
   baselineSummary, checkFailureDetails, finishedActivities, dispatchDirectory, finishedRelay, checkLogPath,
-  consumeFinalizedCheck, interruptedCheck, checkInterruptionDetails,
+  consumeFinalizedCheck, interruptedCheck, checkInterruptionDetails, isRunningActivity,
 };

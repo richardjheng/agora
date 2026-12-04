@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const path = require("path");
 const {
   baselineSummary, checkFailureDetails, finishedActivities, finishedRelay, checkLogPath,
-  consumeFinalizedCheck, interruptedCheck,
+  consumeFinalizedCheck, interruptedCheck, isRunningActivity,
 } = require("../checkfailure");
 
 const threadDir = path.resolve("threads", "issue-22");
@@ -127,4 +127,38 @@ test("整合驗證中斷顯示替代標籤和指定分派的重跑指令", () =>
     label: "整合驗證已中斷，請重跑",
     command: 'agora merge "題目" --dispatch-id "dispatch-a"',
   });
+});
+
+test("isRunningActivity 計入進行中的討論、分派與整合驗證，排除中斷項目", () => {
+  const running = [
+    { type: "discussion", thread: "t1" },
+    { type: "relay", thread: "t2", dispatch_id: "d1", check_interrupted: false },
+    { type: "merge_check", thread: "t3", status: "checking", check_interrupted: false },
+  ];
+  const notRunning = [
+    { type: "merge_check", thread: "t3", status: "interrupted", check_interrupted: true },
+    { type: "relay", thread: "t2", dispatch_id: "d1", check_interrupted: true },
+    { type: "check_interrupted", thread: "t4", status: "check_timeout" },
+    { type: "unknown", thread: "t5" },
+    null,
+    undefined,
+  ];
+  for (const item of running) assert.equal(isRunningActivity(item), true);
+  for (const item of notRunning) assert.equal(isRunningActivity(item), false);
+
+  const items = [...running, ...notRunning.filter(Boolean)];
+  assert.equal(items.filter(isRunningActivity).length, 3);
+  assert.equal(items.some(isRunningActivity), true);
+  assert.equal(notRunning.filter(Boolean).some(isRunningActivity), false);
+});
+
+test("goneItems 過濾不因 merge_check 或中斷項目結束而發出通知", () => {
+  const discussion = { type: "discussion", thread: "issue-22" };
+  const relay = { type: "relay", thread: "issue-22", dispatch_id: dispatchId, check_interrupted: false };
+  const mergeCheck = { type: "merge_check", thread: "issue-22", status: "checking", check_interrupted: false };
+  const mergeInterrupted = { type: "merge_check", thread: "issue-22", status: "interrupted", check_interrupted: true };
+  const checkInterrupted = { type: "check_interrupted", thread: "issue-22", status: "check_aborted" };
+  const gone = finishedActivities([discussion, relay, mergeCheck, mergeInterrupted, checkInterrupted], [])
+    .filter((item) => isRunningActivity(item) && ["discussion", "relay"].includes(item.type));
+  assert.deepEqual(gone, [discussion, relay]);
 });
