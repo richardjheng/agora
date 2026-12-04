@@ -93,7 +93,7 @@ def pid_alive(pid: Optional[int], started: Optional[float] = None) -> bool:
         except OSError:
             exists = False
         created = pid_started(pid) if exists else None
-    if exists and started and created:
+    if exists and started is not None and created is not None:
         return abs(created - started) < 2
     return exists
 
@@ -572,6 +572,27 @@ def run(thread: Path, func: Callable[[], None]):
             code = 1
         else:
             code = e.code or 0
+    except Exception as exc:
+        import traceback
+        try:
+            from agoralib import cli
+            ws_root = thread.parent.parent.parent if thread.parent.name == "threads" and thread.parent.parent.name == ".agora" else thread
+            cli.record_report_event(
+                ws_root,
+                {
+                    "type": "internal_exception",
+                    "operation": read(thread).get("kind") or "discussion",
+                    "exception": exc,
+                    "summary": f"背景討論執行發生未預期例外（{type(exc).__name__}）。",
+                    "feature": f"job:{type(exc).__name__}",
+                    "evidence": {"exception": exc, "traceback": traceback.format_exc()},
+                },
+                thread=thread,
+            )
+        except Exception:
+            pass
+        traceback.print_exc()
+        code = 1
     except BaseException:
         import traceback
         traceback.print_exc()

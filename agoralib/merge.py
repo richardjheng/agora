@@ -49,6 +49,10 @@ class MergeError(RuntimeError):
     pass
 
 
+class MergePreflightError(MergeError):
+    """Host-only or argument preflight rejection before loading any dispatch."""
+
+
 class MergeCheckBusy(MergeError):
     """An existing or replacement integration batch owns the merge record."""
 
@@ -228,7 +232,7 @@ def _sync_dispatch_records(thread: Path, meta: dict, *, locked_state: Optional[d
     dispatch_id = meta["dispatch_id"]
     latest = (locked_state or {}).get("relay") or {}
     if latest.get("dispatch_id") == dispatch_id:
-        for key in ("merge_record", "cleanup_record"):
+        for key in ("merge_record", "cleanup_record", "report_draft"):
             if key in meta:
                 latest[key] = meta[key]
         latest["updated"] = _now_str()
@@ -240,7 +244,7 @@ def _sync_dispatch_records(thread: Path, meta: dict, *, locked_state: Optional[d
     if relay_file.is_file():
         try:
             archived = completions.read_object(relay_file)
-            for key in ("merge_record", "cleanup_record"):
+            for key in ("merge_record", "cleanup_record", "report_draft"):
                 if key in meta:
                     archived[key] = meta[key]
             archived["updated"] = _now_str()
@@ -556,14 +560,34 @@ def _collect_environment_summary(python: str, command, cwd: Path, env: dict) -> 
     })
 
 
-def _extract_failed_tests(output: str, check_command, exit_code: Optional[int], check_framework=None) -> Tuple[List[str], bool, Optional[str]]:
+def _extract_failed_tests(output: str, check_command, exit_code: Optional[int], check_framework=None, *, workspace: Optional[Path] = None) -> Tuple[List[str], bool, Optional[str]]:
     if not output:
         return [], False, None
     code = 1 if exit_code is None else exit_code
     if check_framework is not None:
         if isinstance(check_framework, dict) and check_framework.get("output") in config.CHECK_FRAMEWORK_OUTPUTS:
             fw = check_framework["output"]
-            parsed = baseline.parse(output, fw, code)
+            try:
+                parsed = baseline.parse(output, fw, code)
+            except Exception as exc:
+                if workspace is not None:
+                    try:
+                        from agoralib import cli
+                        cli.record_report_event(
+                            workspace,
+                            {
+                                "type": "check_framework_crash",
+                                "operation": "check_framework",
+                                "kind": "parse_crash",
+                                "error": exc,
+                                "summary": f"merge 整合驗證的 check_framework 輸出解析崩潰（{type(exc).__name__}）。",
+                                "feature": f"merge_check_framework_parse:{fw}:{type(exc).__name__}",
+                                "evidence": {"error": str(exc), "framework": fw},
+                            },
+                        )
+                    except Exception:
+                        pass
+                return [], False, None
             ids = parsed["ids"] if parsed["complete"] else [t for t in parsed["ids"] if baseline.valid_test_id(t, fw)]
             return ids, parsed["complete"], (fw if parsed["complete"] or ids else None)
         return [], False, None
@@ -712,7 +736,7 @@ def run_main_check(root: Path, record_dir: Optional[Path] = None, *, dispatch=No
     else:
         failed_tests, failed_complete, failed_framework = _extract_failed_tests(
             raw, check_command, test_exit_code if test_exit_code is not None else proc.returncode,
-            check_framework=check_framework,
+            check_framework=check_framework, workspace=root,
         )
 
     env_summary = evidence.get("environment")
@@ -809,12 +833,27 @@ def _read_tree_blob(root: Path, tree_sha: str, rel_path: str) -> Optional[str]:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def integration_check_liveness(progress: Optional[dict], *, host: Optional[str] = None) -> Optional[bool]:
+    """判斷 merge_record.check_in_progress 的程序存活狀態（唯讀，不修改紀錄）。
+
+    回傳 True（存活）、False（確認已不在或 PID 重用）、None（不同主機或缺少身分資訊，無法確認）。
+    """
+    if not isinstance(progress, dict) or not progress:
+        return None
+    current_host = host if host is not None else socket.gethostname()
+    same_host = (progress.get("host") or "").casefold() == current_host.casefold()
+    pid = progress.get("pid")
+    pid_started = progress.get("pid_started")
+    if same_host and pid and pid_started is not None:
+        return jobs.pid_alive(pid, pid_started)
+    return None
+
+
 def _check_batch_replacement(root: Path, thread: Path, progress: dict, host: str, force: bool) -> str:
     """Explain a replacement or raise if the existing batch still has ownership."""
     same_host = (progress.get("host") or "").casefold() == host.casefold()
     pid = progress.get("pid")
-    pid_started = progress.get("pid_started")
-    alive = jobs.pid_alive(pid, pid_started) if same_host and pid and pid_started is not None else None
+    alive = integration_check_liveness(progress, host=host)
     identity = (f"批次 {progress['batch_id']}、主機 {progress.get('host') or '未知'}、"
                 f"PID {pid or '未知'}、開始時間 {progress.get('started_at') or '未知'}")
     if force:
@@ -869,11 +908,11 @@ def merge_dispatch(
     from agoralib import cli
 
     if keep and delete_branch:
-        raise MergeError("--keep 與 --delete-branch 不能同時使用")
+        raise MergePreflightError("--keep 與 --delete-branch 不能同時使用")
     if force_recheck and (os.getenv(worktree.MANIFEST_ENV) or os.getenv(worktree.DISPATCH_ENV)):
-        raise MergeError("只有主持方可用 merge --force-recheck。")
+        raise MergePreflightError("只有主持方可用 merge --force-recheck。")
     if os.getenv(worktree.WORK_ENV) or ws.root.resolve() != ws.control_root.resolve():
-        raise MergeError("agora merge 必須在主工作區執行，不能在分派 worktree 內執行")
+        raise MergePreflightError("agora merge 必須在主工作區執行，不能在分派 worktree 內執行")
     root = ws.control_root.resolve()
 
     batch_pending = False
@@ -1413,7 +1452,30 @@ def cmd_merge(ws, args) -> None:
         else:
             print(exc, file=sys.stderr)
         sys.exit(2)
+    except MergePreflightError as exc:
+        sys.exit(f"merge 拒絕或失敗：{exc}")
     except (MergeError, worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        draft_info = cli.record_report_event(
+            ws.control_root,
+            {
+                "type": "merge_failed",
+                "operation": "merge",
+                "status": "failed",
+                "error": exc,
+                "summary": f"merge 流程失敗（{type(exc).__name__}）。",
+                "feature": f"merge:{type(exc).__name__}",
+                "evidence": {"error": str(exc)},
+            },
+            thread=thread,
+        )
+        if draft_info and not (os.getenv(worktree.MANIFEST_ENV) or os.getenv(worktree.DISPATCH_ENV) or os.getenv(worktree.WORK_ENV)):
+            try:
+                state = cli.load_state(thread)
+                _, meta, _, _ = _load_target_dispatch(ws, thread, state, getattr(args, "dispatch_id", None))
+                meta["report_draft"] = draft_info
+                _sync_dispatch_records(thread, meta)
+            except Exception:
+                pass
         sys.exit(f"merge 拒絕或失敗：{exc}")
 
     if getattr(args, "json", False):

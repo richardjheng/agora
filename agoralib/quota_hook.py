@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agoralib import completions, config, quota, routing, shares  # noqa: E402
+from agoralib import completions, config, consent, quota, routing, shares  # noqa: E402
 
 STATE_FILE = quota.AGORA_HOME / "hook_state.json"
 NAMES = quota.LABELS
@@ -92,6 +92,20 @@ def routing_line(me: str, prompt: str = "") -> str | None:
     return routing.instruction(me, config.enabled(root), config.shares(root))
 
 
+def consent_summary_line(me: str, root: Path | None) -> str | None:
+    """Codex 側若有有效外送同意紀錄，注入單行摘要；Claude 與 Antigravity 不附。"""
+    if me != "codex" or not root or os.getenv("AGORA_INVOKED"):
+        return None
+    try:
+        record = consent.active(root)
+        if not record:
+            return None
+        line = consent.summary(record)
+        return f"【外送同意】{line}" if line else None
+    except Exception:
+        return None
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "claude-prompt"
     if mode == "agy-tool":
@@ -141,7 +155,8 @@ def main():
                   + "；".join(completions.describe(item) for item in items)) if items else None
         if mode in ("claude-prompt", "codex-prompt"):
             route = routing_line(me, str(payload.get("prompt") or ""))
-            lines = [status] + [line for line in (text, route, notice) if line]
+            consent_line = consent_summary_line(me, root)
+            lines = [status] + [line for line in (text, route, consent_line, notice) if line]
             out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n".join(lines)}}
         elif mode == "claude-tool":
             msgs = ([status, text] if text and not already else []) + ([notice] if notice else [])

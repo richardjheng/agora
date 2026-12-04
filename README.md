@@ -114,6 +114,14 @@ $A prune [--days 30] [--verbose]                    # 列出不再需要的討�
 $A prune --yes [--keep-sessions]                    # 確認刪除討論串
 $A prune --merged [--thread <id>] [--delete-branch] [--yes]  # 只清理已合併但未清的分派 worktree（預設保留分支，加 --delete-branch 才刪；不刪討論串）
 $A keep <id> [--off]                                # 標記保留，prune 不會清理
+$A report list [--json]                             # 列出本機問題回報草稿
+$A report show <id>                                 # 檢視草稿摘要與全文
+$A report edit <id>                                 # 印出 draft.md 路徑供編輯
+$A report submit <id> [--comment <issue#>] [--yes]  # 預覽並確認送出問題回報（僅限使用者本人）
+$A report dismiss <id>                              # 略過草稿
+$A consent grant --to <AI…> --purpose <用途> --data-classes <類別…> --allow <glob…> [--deny <glob…>] --expires <時間或天數>  # 建立外送同意紀錄（僅限使用者本人）
+$A consent show [--json]                            # 顯示目前有效的外送同意紀錄、預設排除規則與剩餘效期
+$A consent revoke                                   # 撤銷此工作區的外送同意紀錄
 ```
 
 `<id>` 可以用前綴或 `latest`。沒給 `--message` / `--file` 時讀 stdin。
@@ -466,6 +474,42 @@ Agora 在建立訊息、背景 job 或派工 worktree 前立即回報 sandbox �
 
 需要執行程式比對、跑測試、查 Git 歷史或 GitHub issue 時，請把具體項目交給主持方。主持方在已有權限的環境代查，再把結果與來源帶回討論。遇到權限阻擋時，請勿改用其他工具或指令規避。若有未執行的驗證，每項另起一行寫 `機械驗證未執行：<項目>（原因）`，只把實際完成的項目列為已驗證。
 
+### 失敗發生在哪個階段
+
+排查 Agora 呼叫或協作失敗時，先區分失敗發生在哪個階段（#23）：
+
+1. **平台事前拒絕**：呼叫端平台（例如 Codex 的 `auto_review` 或沙箱核准機制）在啟動 Agora 前就擋下指令。此時 Agora 尚未啟動，因此**不會建立討論串、訊息或分派紀錄**；超出外送同意範圍或未核准時，應請使用者核准具體範圍，或改由其他未受限的入口發起，不要重試繞過。
+2. **Agora preflight**：Agora 啟動後、實際呼叫他方 CLI 之前的前置檢查失敗（例如網路受限沙箱檢查、缺少必要權限、`--allow` 範圍不合法或觸及機密規則、`commit-message.md` 缺失、無合格接手方等）。此階段會立即回報原因，不建立無效資源或背景程序。
+3. **接收端 CLI 的工具權限**：已成功啟動接收端 AI，但在該 AI 執行期間因唯讀討論限制或工具白名單被拒（詳見上方[工具被拒](#工具被拒)與[討論模式的權限](#討論模式的權限)）。
+4. **網路、額度或回覆失敗**：已送出呼叫但遇到驗證失敗（`auth`）、帳務／credits（`billing`）、速率或週期額度用盡（`quota`）、短暫連線異常（`network`／`timeout`）或 CLI 協定／未預期錯誤。疑似 Agora 自身缺陷者會自動在本機起草問題回報。
+
+## 問題回報
+
+Agora 偵測到疑似自身缺陷的事件時（例如 `CallError(kind="unknown")` 或 CLI 協定異常、Agora 內部未預期例外、`merge`／`finalize`／`worktree` 流程失敗、`check_framework` 解析崩潰、已完成權限設定仍被拒絕），會自動在本機起草一份 GitHub issue 草稿，存在工作區的 `.agora/reports/<id>/`（含公開稿 `draft.md`、`meta.json` 與僅留本機的 `evidence.json`），並以相同指紋在 `~/.agora/report_history.json` 去重計次。額度不足、帳務、驗證、短暫網路異常、使用者取消與專案本身測試失敗只記錄本機歷史，不起草 issue。
+
+- **流程**：
+  1. 起草完成後，stderr 會提示 `已起草問題回報 <id>：agora report show <id>`；若與分派有關，也會把 `report_draft` 寫入 relay、manifest 與完成事件。
+  2. 使用者以 `agora report list`、`agora report show <id>` 檢視草稿，必要時用 `agora report edit <id>` 取得 `draft.md` 路徑自行修改，或以 `agora report dismiss <id>` 略過。
+  3. 執行 `agora report submit <id>` 會先顯示完整公開稿與目標（新 issue 或 `--comment <issue#>` 補充留言），並以公開錯誤碼呼叫 `gh` 查詢是否已有相同問題；確認無敏感資訊後，加上 `--yes` 才真正送出至 `richardjheng/agora`。若沒有安裝 `gh` 或尚未登入，草稿會保留並印出預填標題與內文的 GitHub 網址。
+- **去識別的範圍**：公開稿採白名單結構化組裝，僅包含固定錯誤碼、操作、Agora 版本、公開 BUILD、OS、三方 CLI 版本與去識別後的摘要；自動清理憑證與 token、工作區與家目錄路徑、絕對路徑、專案名與 git remote、使用者名稱、email、討論串 ID／標題及 40 碼與短 SHA。原始例外、stderr、cwd 與原始碼只留本機 `evidence.json`。送出前一律重跑殘留掃描，命中任何敏感資訊即拒絕送出。
+- **只有使用者可以送出**：問題回報**絕不自動送出**，也**不納入外送總授權**。在 `AGORA_INVOKED=1` 或分派環境下，`agora report submit` 會直接拒絕執行；AI 只能提示使用者查看草稿，必須由使用者本人檢視並確認送出。
+
+## 外送同意（總授權）
+
+針對跨 AI 協作時需要外送工作區資料給其他 AI（例如 Codex 執行 `agora send`／`assign` 提權時），使用者可為個別專案建立明確、有範圍、有時效且可隨時撤銷的外送同意紀錄：
+
+```bash
+agora consent grant --to claude codex --purpose "程式碼審查與協作" --data-classes "原始碼,測試摘要" --allow "src/**" "tests/**" --expires 7d
+agora consent show [--json]
+agora consent revoke
+```
+
+- **同意紀錄存在工作區外**：儲存在本機 `~/.agora/consents.json`（可用 `AGORA_CONSENTS_PATH` 覆寫，但強制拒絕位於工作區內），以工作區正規化路徑為鍵，避免惡意 repo 透過版控偽造授權。
+- **只有使用者本人可以操作**：`agora consent` 在 `AGORA_INVOKED=1` 或分派環境下會拒絕執行。
+- **預設排除規則**：不論 `--allow` 怎麼寫，系統一律強制排除機密與敏感路徑（`.env*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`*.crt`／`*.cer`／`*.cert`／`*.der`、`*.ppk`、`*.jks`／`*.keystore`、`id_rsa*`、`id_ed25519*`、`id_ecdsa*`、`id_dsa*`、`.git`、`.agora`、`.ssh`、`.aws`、`credentials.json` 等）；`agora consent show` 會列出目前有效紀錄、預設排除規則與剩餘效期。
+- **Codex hook 摘要注入**：有有效紀錄時，`quota_hook.py` 會在 Codex 的 `UserPromptSubmit` 附上一行外送同意摘要，供 Codex 核對範圍並在提權理由中引用（Claude 與 Antigravity 不附）。
+- **平台審核仍可能拒絕**：外送同意紀錄是使用者明確範圍的佐證，**不會**寫入 `prefix_rule` 放行規則，也不會關閉或繞過任何平台審核（例如 Codex `auto_review`）；**平台審核仍可能拒絕**。超出範圍或沒有紀錄時，須另行請使用者核准具體範圍，或改送不含私有資料的通用問題。
+
 ## 設定
 
 | 環境變數 | 預設 |
@@ -584,7 +628,9 @@ agoralib/jobs.py       背景執行（關閉視窗不中斷）、進度轉送
 agoralib/models.py     各 AI 可選的模型
 agoralib/parties.py    三方 CLI 呼叫
 agoralib/quota.py      三方額度
-agoralib/quota_hook.py 額度提醒與依勾選分工的 hook
+agoralib/quota_hook.py 額度提醒、依勾選分工與 Codex 外送同意摘要的 hook
+agoralib/report.py     問題回報草稿、去識別、殘留掃描、指紋歷史與送出
+agoralib/consent.py    工作區外送同意紀錄、範圍檢查與摘要文字
 agoralib/routing.py    依勾選分工：對話框所在的 AI 該怎麼處理使用者的訊息
 agoralib/statusline.py Claude Code status line（選用）
 skills/                各 AI 的使用說明（claude：.claude/skills；agents：Antigravity 與 Codex 共用的 .agents/skills）

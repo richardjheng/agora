@@ -83,12 +83,14 @@ class TestMergeIntegrationOwnership(fixtures.MergeTestBase):
                     self.assertIn("agora status", text)
                     alive.assert_any_call(*owner)
                     duplicate.assert_not_called()
-            with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            with patch.object(merge.jobs, "pid_alive", side_effect=lambda *identity: identity == owner), \
+                    patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 cli.cmd_status(ws, argparse.Namespace(thread=self.thread.name, wait=None, json=False))
             self.assertIn("整合驗證進行中", stdout.getvalue())
             self.assertIn(batch_id, stdout.getvalue())
             self.assertIn("已經過", stdout.getvalue())
-            with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            with patch.object(merge.jobs, "pid_alive", side_effect=lambda *identity: identity == owner), \
+                    patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 cli.cmd_status(ws, argparse.Namespace(thread=self.thread.name, wait=None, json=True))
             self.assertEqual(json.loads(stdout.getvalue())["integration_checks_in_progress"], {
                 meta["dispatch_id"]: progress,

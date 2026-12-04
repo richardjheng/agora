@@ -22,6 +22,85 @@ from agoralib.worktree import RECORD_ENV
 LABELS = {"new": "新失敗", "preexisting": "既有失敗", "flaky": "不穩定", "unknown": "無法比對"}
 
 
+class _ParseCrashError(ValueError):
+    """check_framework 解析意外崩潰時攜帶已起草的 report_draft，不中斷原本 fail-closed 流程。"""
+
+    def __init__(self, message, report_draft=None):
+        super().__init__(message)
+        self.report_draft = report_draft
+
+
+def _report_parse_crash(exc, *, meta=None, framework=None, is_custom=False):
+    control_root = _resolve_control_root(meta or {}) if isinstance(meta, dict) else None
+    if control_root is None:
+        return None
+    try:
+        from agoralib import cli
+        thread = Path(meta["thread"]) if isinstance(meta, dict) and meta.get("thread") else None
+        return cli.record_report_event(
+            control_root,
+            {
+                "type": "check_framework_crash",
+                "operation": "check_framework",
+                "kind": "parse_crash",
+                "error": exc,
+                "summary": f"check_framework 輸出解析發生崩潰（{type(exc).__name__}）。",
+                "feature": f"check_framework_parse:{framework or 'unknown'}:{type(exc).__name__}",
+                "evidence": {"error": str(exc), "framework": framework, "custom": bool(is_custom)},
+            },
+            thread=thread,
+        )
+    except Exception:
+        return None
+
+
+def _parse_safely(output, framework, exit_code, *, meta=None, is_custom=False):
+    try:
+        return parse(output, framework, exit_code)
+    except Exception as exc:
+        draft = _report_parse_crash(exc, meta=meta, framework=framework, is_custom=is_custom)
+        raise _ParseCrashError(f"check_framework 解析崩潰：{exc}", report_draft=draft) from exc
+
+
+def classification_summary(comparison=None, *, pending=False):
+    """回傳共用欄位 `baseline_classification` 結構（I1-V 與 Python 端共用，勿改格式）。"""
+    if pending:
+        return {"pending": True, "new": [], "preexisting": [], "flaky": [], "unparsed": []}
+    buckets = {"new": [], "preexisting": [], "flaky": [], "unparsed": []}
+    classifications = (comparison or {}).get("classifications") or {}
+    for test_id, kind in sorted(classifications.items()):
+        if kind in ("new", "preexisting", "flaky"):
+            buckets[kind].append(test_id)
+        else:
+            buckets["unparsed"].append(test_id)
+    if (comparison or {}).get("error") and not any(buckets.values()):
+        buckets["unparsed"].append("<unparsed>")
+    return {"pending": False, **buckets}
+
+
+def all_flaky(record):
+    """判斷所有收尾驗證失敗項目是否全數為「不穩定」（flaky）。"""
+    if not isinstance(record, dict):
+        return False
+    bc = record.get("baseline_classification")
+    if isinstance(bc, dict):
+        if bc.get("pending"):
+            return False
+        return bool(bc.get("flaky")) and not bc.get("new") and not bc.get("preexisting") and not bc.get("unparsed")
+    comparison = record.get("baseline_comparison")
+    if not isinstance(comparison, dict) or comparison.get("error"):
+        return False
+    values = comparison.get("classifications") or {}
+    return bool(values) and set(values.values()) == {"flaky"}
+
+
+def flaky_hint(record):
+    """唯一失敗全為不穩定項目時的提示訊息。"""
+    thread = Path((record or {}).get("thread") or "<thread>").name
+    dispatch_id = (record or {}).get("dispatch_id") or "<id>"
+    return f"唯一失敗為不穩定項目，可用 `agora finalize {thread} --dispatch-id {dispatch_id}` 重跑完整驗證"
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -300,7 +379,8 @@ def rerun(meta, target, selected, ids, directory, label, can_continue=lambda: Tr
             path.write_text(output.rstrip() + "\n" + verification.note() + "\n", encoding="utf-8")
             raise checkqueue.CheckStopped(verification.note())
         path.write_text(output, encoding="utf-8")
-        parsed = parse(output, selected["framework"], proc.returncode)
+        parsed = _parse_safely(output, selected["framework"], proc.returncode,
+                               meta=meta, is_custom=bool(selected.get("custom")))
         state = "unknown"
         if parsed["complete"] and parsed["count"] == 1:
             if proc.returncode == 0 and not parsed["ids"]:
@@ -334,7 +414,13 @@ def compare(meta, result, can_continue=lambda: True):
         commands = meta.get("commands") or {}
         target = Path(meta["worktree"])
         if commands.get("check_framework") is not None:
-            selected = plan_custom(commands.get("check_framework"), root=target)
+            try:
+                selected = plan_custom(commands.get("check_framework"), root=target)
+            except ValueError:
+                raise
+            except Exception as exc:
+                draft = _report_parse_crash(exc, meta=meta, is_custom=True)
+                raise _ParseCrashError(f"check_framework 設定解析崩潰：{exc}", report_draft=draft) from exc
         else:
             selected = plan(commands.get("check"))
         if (result.get("status") in checkqueue.INTERRUPTED or
@@ -342,7 +428,8 @@ def compare(meta, result, can_continue=lambda: True):
                 or result.get("exit_code") != 1 or result.get("test_exit_code") != 1):
             raise ValueError("首次驗證未完整執行或有語法錯誤")
         output = Path(result.get("test_log") or result["log"]).read_text(encoding="utf-8")
-        parsed = parse(output, selected["framework"], result["test_exit_code"])
+        parsed = _parse_safely(output, selected["framework"], result["test_exit_code"],
+                               meta=meta, is_custom=bool(selected.get("custom")))
         ids = parsed["ids"]
         if not parsed["complete"] or not ids:
             raise ValueError("收集／匯入失敗、輸出不完整或無法解析失敗項目")
@@ -395,6 +482,8 @@ def compare(meta, result, can_continue=lambda: True):
     except (OSError, ValueError, KeyError, TypeError, worktree.WorktreeError, checkqueue.CheckStopped, subprocess.SubprocessError) as exc:
         comparison["error"] = (verification.note() if verification else "") or str(exc)
         comparison["classifications"] = {test: "unknown" for test in ids or ["<unparsed>"]}
+        if isinstance(exc, _ParseCrashError) and exc.report_draft:
+            comparison["report_draft"] = exc.report_draft
         if verification and verification.status in checkqueue.INTERRUPTED:
             log = directory / "verification.log"
             log.write_text(comparison["error"] + "\n", encoding="utf-8")
@@ -462,8 +551,32 @@ def _resume_framework_hint(record, comparison):
 
 def describe(record):
     comparison = record.get("baseline_comparison")
+    bc = record.get("baseline_classification")
     if not comparison:
-        return ""
+        if not isinstance(bc, dict):
+            return ""
+        if bc.get("pending"):
+            return "基準比對進行中"
+        unparsed = list(bc.get("unparsed") or [])
+        if unparsed:
+            groups = []
+            for key, label in (("new", "新失敗"), ("preexisting", "既有失敗"), ("flaky", "不穩定")):
+                items = list(bc.get(key) or [])
+                if items:
+                    groups.append(f"{label}：" + ", ".join(items))
+            if unparsed == ["<unparsed>"]:
+                ref_lines = checksummary.format_reference_lines(record.get("check_failure_summary"))
+                groups.extend(ref_lines or ["無法比對：<unparsed>"])
+            else:
+                groups.append("無法比對：" + ", ".join(unparsed))
+            return "\n".join(groups)
+        groups = [
+            f"{label}：" + (", ".join(bc.get(key) or []) or "無")
+            for key, label in (("new", "新失敗"), ("preexisting", "既有失敗"), ("flaky", "不穩定"), ("unparsed", "無法比對"))
+        ]
+        if all_flaky(record) and not record.get("commit_sha"):
+            groups.append(flaky_hint(record))
+        return "\n".join(groups)
     classifications = comparison.get("classifications") or {}
     unknown_ids = [k for k, v in classifications.items() if v == "unknown"]
     has_unknown = bool(comparison.get("error")) or bool(unknown_ids)
@@ -493,6 +606,8 @@ def describe(record):
     if eligible(comparison) and not record.get("commit_sha"):
         thread = Path(record.get("thread") or "<thread>").name
         groups.append(f'主持方可核准（不自動核准）：agora finalize "{thread}" --dispatch-id {record["dispatch_id"]} --accept-preexisting --reason "<理由>"')
+    elif all_flaky(record) and not record.get("commit_sha"):
+        groups.append(flaky_hint(record))
     return "\n".join(groups)
 
 

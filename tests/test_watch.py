@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import cli, completions, jobs, quota_hook
+from agoralib import cli, completions, consent, jobs, quota_hook, report
 
 
 def concurrent_delivery(root, queue):
@@ -25,8 +25,12 @@ class WatchFixture(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self._outside_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._outside_tmp.cleanup)
         env = patch.dict(os.environ, {"AGORA_WORKSPACE": "", "AGORA_WORKTREE": "",
-                                     "AGORA_CONTROL_ROOT": "", "AGORA_INVOKED": ""})
+                                     "AGORA_CONTROL_ROOT": "", "AGORA_INVOKED": "",
+                                     report.HISTORY_ENV: str(Path(self._outside_tmp.name).resolve() / "report_history.json"),
+                                     consent.STORE_ENV: str(Path(self._outside_tmp.name).resolve() / "consents.json")})
         env.start()
         self.addCleanup(env.stop)
         self.ws = cli.Workspace(self.root)
