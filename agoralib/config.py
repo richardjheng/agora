@@ -30,6 +30,7 @@ build、check、add_dirs、sandbox 會影響接手方能執行的指令與能寫
 
 import errno
 import json
+import math
 import os
 import posixpath
 import re
@@ -50,6 +51,7 @@ SANDBOX_PARTIES = ("codex",)
 CHECK_FRAMEWORK_OUTPUTS = ("unittest", "pytest")
 CHECK_FRAMEWORK_TARGET_FORMATS = ("path", "module")
 DEFAULT_CHECK_TIMEOUT_SECONDS = 7200
+DEFAULT_DEPENDENCY_CACHE_HOURS = 24
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
@@ -265,6 +267,14 @@ def check_concurrency(root: Path, data: Optional[dict] = None) -> int:
     raw = (load(root) if data is None else data).get("check_concurrency", 1)
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         return 1
+    return raw
+
+
+def dependency_cache_hours(root: Path, data: Optional[dict] = None) -> float:
+    """分派環境本機 wheelhouse 快取有效時數（預設 24，0 表示停用，無效值視為 24）"""
+    raw = (load(root) if data is None else data).get("dependency_cache_hours", DEFAULT_DEPENDENCY_CACHE_HOURS)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw < 0:
+        return DEFAULT_DEPENDENCY_CACHE_HOURS
     return raw
 
 
