@@ -37,6 +37,14 @@ function finishedActivities(before, current) {
   return before.filter((item) => !active.has(key(item)));
 }
 
+function checkInterruptionDetails(relay) {
+  const aborted = relay?.status === "check_aborted";
+  if (!aborted && relay?.status !== "check_timeout") return undefined;
+  const command = typeof relay.recovery_command === "string" && relay.recovery_command.trim()
+    ? relay.recovery_command : undefined;
+  return { warn: !aborted, icon: aborted ? "debug-pause" : "clock", command };
+}
+
 function dispatchDirectory(threadDir, dispatchId) {
   if (typeof dispatchId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(dispatchId)) return undefined;
   return path.join(threadDir, "dispatches", dispatchId);
@@ -52,6 +60,7 @@ function finishedRelay(dispatchId, latest, archived, manifest) {
     ...manifest, ...relay,
     report_draft: relay.report_draft ?? manifest.report_draft,
     baseline_classification: relay.baseline_classification ?? manifest.baseline_classification,
+    recovery_command: relay.recovery_command ?? manifest.recovery_command,
   };
 }
 
@@ -83,5 +92,5 @@ function checkLogPath(threadDir, dispatchId, relay) {
 
 module.exports = {
   baselineSummary, checkFailureDetails, finishedActivities, dispatchDirectory, finishedRelay, checkLogPath,
-  consumeFinalizedCheck, interruptedCheck,
+  consumeFinalizedCheck, interruptedCheck, checkInterruptionDetails,
 };
