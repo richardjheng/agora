@@ -16,12 +16,14 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import venv
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from agoralib import checkqueue, checksummary, config, jobs, parties, quota, snapshot
 
@@ -413,29 +415,223 @@ def _environment_note(meta, message):
     print(message, flush=True)
 
 
+_REQ_INCLUDE_RE = re.compile(
+    r"^(?:-(?:r|c)|--(?:requirement|constraint))(?:=|\s+)(.+)$"
+)
+
+
+def _top_level_requirement(name):
+    return "/" not in name and "\\" not in name and fnmatch.fnmatchcase(name, "requirements*.txt")
+
+
+def _strip_req_comment(line):
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return ""
+    match = re.search(r"\s+#", stripped)
+    if match:
+        stripped = stripped[:match.start()].rstrip()
+    return stripped
+
+
+def _iter_nested_requirement_paths(req_file, root_resolved):
+    try:
+        text = req_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    logical_lines = []
+    buf = ""
+    for raw in text.splitlines():
+        if raw.endswith("\\"):
+            buf += raw[:-1]
+            continue
+        logical_lines.append(buf + raw)
+        buf = ""
+    if buf:
+        logical_lines.append(buf)
+    for raw in logical_lines:
+        line = _strip_req_comment(raw)
+        if not line:
+            continue
+        match = _REQ_INCLUDE_RE.match(line)
+        if not match:
+            continue
+        ref = match.group(1).strip()
+        if len(ref) >= 2 and ref[0] == ref[-1] and ref[0] in ("'", '"'):
+            ref = ref[1:-1].strip()
+        if not ref or "://" in ref or ref.lower().startswith(("http:", "https:", "file:")):
+            continue
+        if ref.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", ref) or Path(ref).is_absolute():
+            continue
+        candidate = req_file.parent / ref
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if root_resolved not in resolved.parents or not resolved.is_file():
+            continue
+        yield resolved
+
+
 def _dependency_hashes(target):
-    files = [target / name for name in _PROJECT_DECLARATIONS]
-    default_requirements = [target / "requirements.txt", target / "requirements-dev.txt"]
-    files.extend(default_requirements)
-    files.extend(path for path in sorted(target.glob("requirements*.txt"))
-                 if path not in default_requirements)
-    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in files if path.is_file()}
+    root_resolved = Path(target).resolve()
+    files = [root_resolved / name for name in _PROJECT_DECLARATIONS]
+    default_requirements = [root_resolved / "requirements.txt", root_resolved / "requirements-dev.txt"]
+    req_files = list(default_requirements)
+    req_files.extend(path for path in sorted(root_resolved.glob("requirements*.txt"))
+                     if path not in default_requirements)
+    files.extend(req_files)
+    hashes = {}
+    visited_reqs = set()
+    queue = []
+    for path in files:
+        if path.is_file():
+            try:
+                resolved = path.resolve()
+            except OSError:
+                continue
+            if root_resolved not in resolved.parents:
+                continue
+            rel = resolved.relative_to(root_resolved).as_posix()
+            hashes[rel] = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            if path in req_files and resolved not in visited_reqs:
+                visited_reqs.add(resolved)
+                queue.append(resolved)
+    while queue:
+        current = queue.pop(0)
+        for nested in _iter_nested_requirement_paths(current, root_resolved):
+            if nested not in visited_reqs:
+                visited_reqs.add(nested)
+                rel = nested.relative_to(root_resolved).as_posix()
+                hashes[rel] = hashlib.sha256(nested.read_bytes()).hexdigest()
+                queue.append(nested)
+    return hashes
 
 
 def _dependencies_changed(meta, target, hashes):
     if "dependency_hashes" in meta:
-        return meta["dependency_hashes"] != hashes
+        recorded = meta["dependency_hashes"]
+        if recorded == hashes:
+            return False
+        for key, digest in recorded.items():
+            if hashes.get(key) != digest:
+                return True
+        extra = set(hashes) - set(recorded)
+        if any(name in _PROJECT_DECLARATIONS or _top_level_requirement(name) for name in extra):
+            return True
+        # Legacy manifest recorded only top-level declarations/requirements*.txt;
+        # treat newly discovered nested -r/-c files as changed only if modified or added since base_sha.
+        extra_paths = [f":(literal){name}" for name in sorted(extra)]
+        if git(target, "diff", "--name-only", meta["base_sha"], "--", *extra_paths):
+            return True
+        base_files = set(git(target, "ls-tree", "-r", "--name-only", "-z", meta["base_sha"]).split("\0"))
+        return bool(extra - base_files)
     # Legacy dispatches installed at creation. Check against the dispatch base
     # until an actual reinstall can supply the manifest's first fingerprint.
     paths = [*(f":(top,literal){name}" for name in _PROJECT_DECLARATIONS),
-             ":(top,glob)requirements*.txt"]
+             ":(top,glob)requirements*.txt",
+             *(f":(literal){name}" for name in sorted(hashes)
+               if name not in _PROJECT_DECLARATIONS and not _top_level_requirement(name))]
     if git(target, "diff", "--name-only", meta["base_sha"], "--", *paths):
         return True
     if not hashes:
         return False
-    base_files = git(target, "ls-tree", "--name-only", "-z", meta["base_sha"]).split("\0")
+    base_files = git(target, "ls-tree", "-r", "--name-only", "-z", meta["base_sha"]).split("\0")
     return bool(hashes.keys() - set(base_files))
+
+
+def _python_abi():
+    if sys.implementation.name == "cpython":
+        abiflags = getattr(sys, "abiflags", "")
+        return f"cp{sys.version_info.major}{sys.version_info.minor}{abiflags}"
+    return sys.implementation.cache_tag or f"{sys.implementation.name}{sys.version_info.major}{sys.version_info.minor}"
+
+
+def _wheelhouse_key(hashes):
+    abi = _python_abi()
+    platform = sysconfig.get_platform()
+    payload = json.dumps({
+        "hashes": dict(sorted(hashes.items())),
+        "abi": abi,
+        "platform": platform,
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()[:16]
+    safe_platform = re.sub(r"[^A-Za-z0-9._-]+", "-", platform)
+    return f"{abi}-{safe_platform}-{digest}"
+
+
+def _wheelhouse_root(meta):
+    return Path(meta["control_root"]).resolve() / ".agora" / "wheelhouse"
+
+
+def _wheelhouse_dir(meta, key):
+    return _wheelhouse_root(meta) / key
+
+
+def _load_fresh_snapshot(cache_dir, cache_hours):
+    snap_path = cache_dir / "snapshot.json"
+    lock_path = cache_dir / "requirements.lock"
+    if not snap_path.is_file() or not lock_path.is_file():
+        return None
+    try:
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    created_ts = data.get("created_ts")
+    created_at = data.get("created_at")
+    if (isinstance(created_ts, bool) or not isinstance(created_ts, (int, float))
+            or not math.isfinite(created_ts) or not isinstance(created_at, str) or not created_at):
+        return None
+    if time.time() - created_ts > cache_hours * 3600:
+        return None
+    return data
+
+
+def _is_worktree_requirement(line, target):
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return True
+    if stripped.startswith(("-e ", "--editable ", "-e=", "--editable=")):
+        return True
+    if " @ " in stripped:
+        _, _, url = stripped.partition(" @ ")
+        url = url.strip()
+        if url.lower().startswith("file:"):
+            parsed = urlparse(url)
+            path_str = unquote(parsed.path)
+            if len(path_str) > 2 and path_str[0] == "/" and path_str[2] == ":":
+                path_str = path_str[1:]
+            try:
+                resolved = Path(path_str).resolve()
+                root = Path(target).resolve()
+                if resolved == root or root in resolved.parents:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def _filter_freeze_lines(output, target):
+    return [line.strip() for line in (output or "").splitlines()
+            if not _is_worktree_requirement(line, target)]
+
+
+def _pip_env(meta):
+    env = project_environment(environment(meta))
+    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    return env
+
+
+def _pip_retry_delay():
+    try:
+        delay = float(os.getenv("AGORA_PIP_RETRY_DELAY", "2"))
+        if not math.isfinite(delay) or delay < 0:
+            raise ValueError
+    except ValueError as exc:
+        raise WorktreeError("AGORA_PIP_RETRY_DELAY 須為非負且有限的秒數。") from exc
+    return delay
 
 
 def _editable_requirement(meta, target):
@@ -456,21 +652,155 @@ def _editable_requirement(meta, target):
 
 def _install_dependencies(meta, target, hashes):
     pip = [str(python_path(target)), "-m", "pip", "install"]
-    specs = [["-r", name] for name in hashes if name not in _PROJECT_DECLARATIONS]
+    specs = [["-r", name] for name in hashes if _top_level_requirement(name)]
     if any(name in hashes for name in _PROJECT_DECLARATIONS):
         specs.append(["-e", _editable_requirement(meta, target)])
     if not specs:
         return
-    try:
-        delay = float(os.getenv("AGORA_PIP_RETRY_DELAY", "2"))
-        if not math.isfinite(delay) or delay < 0:
-            raise ValueError
-    except ValueError as exc:
-        raise WorktreeError("AGORA_PIP_RETRY_DELAY 須為非負且有限的秒數。") from exc
-    env = project_environment(environment(meta))
-    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    delay = _pip_retry_delay()
+    env = _pip_env(meta)
     for spec in specs:
         _run_pip(meta, target, pip + spec, env, delay)
+
+
+def _install_from_wheelhouse(meta, target, hashes, cache_dir):
+    lock_path = cache_dir / "requirements.lock"
+    lock_lines = [line.strip() for line in lock_path.read_text(encoding="utf-8").splitlines()
+                  if line.strip() and not line.strip().startswith("#")]
+    pip = [str(python_path(target)), "-m", "pip", "install"]
+    specs = []
+    if lock_lines:
+        specs.append(["--no-index", "--find-links", str(cache_dir), "-r", str(lock_path)])
+    if any(name in hashes for name in _PROJECT_DECLARATIONS):
+        specs.append(["--find-links", str(cache_dir), "-e", _editable_requirement(meta, target)])
+    if not specs:
+        return
+    env = _pip_env(meta)
+    for spec in specs:
+        proc = subprocess.run(pip + spec, cwd=target, env=env, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=600, **quota.NO_WINDOW)
+        if proc.returncode != 0:
+            output = proc.stdout + proc.stderr
+            raise WorktreeError(f"離線依賴安裝失敗：{output[-2000:]}")
+
+
+def _publish_wheelhouse_dir(tmp_dir, dest):
+    old_dir = None
+    if dest.exists():
+        old_dir = dest.parent / f".{dest.name}.old.{os.getpid()}.{time.time_ns()}"
+        os.replace(dest, old_dir)
+    try:
+        os.replace(tmp_dir, dest)
+    except BaseException:
+        if old_dir is not None and old_dir.exists() and not dest.exists():
+            try:
+                os.replace(old_dir, dest)
+            except OSError:
+                pass
+        raise
+    if old_dir is not None:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def _cleanup_stale_wheelhouse(wheelhouse_root, current_key, cache_hours):
+    cutoff = time.time() - cache_hours * 3600 * 7
+    tmp_cutoff = time.time() - 3600
+    try:
+        entries = list(wheelhouse_root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        name = entry.name
+        if name == current_key or not entry.is_dir():
+            continue
+        if name.startswith("."):
+            try:
+                if entry.stat().st_mtime < tmp_cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                pass
+            continue
+        created_ts = None
+        snap_path = entry / "snapshot.json"
+        if snap_path.is_file():
+            try:
+                data = json.loads(snap_path.read_text(encoding="utf-8"))
+                ts = data.get("created_ts")
+                if not isinstance(ts, bool) and isinstance(ts, (int, float)) and math.isfinite(ts):
+                    created_ts = ts
+            except (OSError, ValueError):
+                pass
+        if created_ts is None:
+            try:
+                created_ts = entry.stat().st_mtime
+            except OSError:
+                continue
+        if created_ts >= cutoff:
+            continue
+        try:
+            with config._config_lock(wheelhouse_root / f"{name}.json", timeout=0):
+                shutil.rmtree(entry, ignore_errors=True)
+        except (ValueError, OSError):
+            continue
+
+
+def _build_wheelhouse_snapshot(meta, target, hashes, key, cache_hours, *, force=False):
+    wheelhouse_root = _wheelhouse_root(meta)
+    dest = wheelhouse_root / key
+    try:
+        wheelhouse_root.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(config._config_lock(wheelhouse_root / f"{key}.json", timeout=0))
+            except ValueError:
+                _environment_note(meta, f"依賴快照鎖正被其他程序使用，略過建立快取（{key}）。")
+                return
+            if not force and _load_fresh_snapshot(dest, cache_hours) is not None:
+                return
+            env = _pip_env(meta)
+            freeze = subprocess.run(
+                [str(python_path(target)), "-m", "pip", "freeze", "--exclude-editable"],
+                cwd=target, env=env, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=300, **quota.NO_WINDOW,
+            )
+            if freeze.returncode != 0:
+                output = freeze.stdout + freeze.stderr
+                raise WorktreeError(f"pip freeze 失敗：{output[-1000:]}")
+            lock_lines = _filter_freeze_lines(freeze.stdout, target)
+            tmp_dir = Path(tempfile.mkdtemp(prefix=f".{key}.", suffix=".tmp", dir=wheelhouse_root))
+            try:
+                lock_file = tmp_dir / "requirements.lock"
+                lock_file.write_text("\n".join(lock_lines) + ("\n" if lock_lines else ""), encoding="utf-8")
+                if lock_lines:
+                    wheel = subprocess.run(
+                        [str(python_path(target)), "-m", "pip", "wheel", "--no-deps",
+                         "-r", str(lock_file), "-w", str(tmp_dir)],
+                        cwd=target, env=env, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=600, **quota.NO_WINDOW,
+                    )
+                    if wheel.returncode != 0:
+                        output = wheel.stdout + wheel.stderr
+                        raise WorktreeError(f"pip wheel 失敗：{output[-1000:]}")
+                now_ts = time.time()
+                snap_data = {
+                    "key": key,
+                    "created_at": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
+                    "created_ts": now_ts,
+                    "abi": _python_abi(),
+                    "platform": sysconfig.get_platform(),
+                    "dependency_hashes": hashes,
+                    "requirements_lock": "requirements.lock",
+                }
+                (tmp_dir / "snapshot.json").write_text(
+                    json.dumps(snap_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+                _publish_wheelhouse_dir(tmp_dir, dest)
+            finally:
+                if tmp_dir.exists():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+        _cleanup_stale_wheelhouse(wheelhouse_root, key, cache_hours)
+    except Exception as exc:
+        _environment_note(meta, f"建立依賴快照失敗（不影響分派）：{exc}")
 
 
 def _run_pip(meta, target, command, env, delay):
@@ -543,12 +873,38 @@ def ensure_environment(meta, target, *, refresh=False, recover=False):
         elif refresh and _dependencies_changed(meta, target, hashes):
             _environment_note(meta, "依賴宣告已變更，重新安裝並驗證分派環境。")
             install = True
-        if install:
-            _install_dependencies(meta, target, hashes)
+        cache_hours = 0
+        cache_key = None
+        used_cache = False
+        offline_failed = False
+        if install and hashes:
+            cache_hours = config.dependency_cache_hours(Path(meta["control_root"]))
+            if cache_hours > 0:
+                cache_key = _wheelhouse_key(hashes)
+                cache_dir = _wheelhouse_dir(meta, cache_key)
+                snap = _load_fresh_snapshot(cache_dir, cache_hours)
+                if snap is not None:
+                    _environment_note(meta, f"採用 {snap['created_at']} 建立的依賴快照（{cache_key}）。")
+                    try:
+                        _install_from_wheelhouse(meta, target, hashes, cache_dir)
+                        used_cache = True
+                    except (WorktreeError, OSError, subprocess.TimeoutExpired) as exc:
+                        _environment_note(meta, f"離線依賴快照安裝失敗，刪除 .venv 重建並改為線上安裝：{exc}")
+                        _remove_failed_venv(path)
+                        venv.EnvBuilder(with_pip=True).create(path)
+                        offline_failed = True
+                        _install_dependencies(meta, target, hashes)
+                else:
+                    _environment_note(meta, f"快取未命中／過期，線上安裝（{cache_key}）。")
+                    _install_dependencies(meta, target, hashes)
+            else:
+                _install_dependencies(meta, target, hashes)
         verify_environment(meta)
         if install:
             if _dependency_hashes(target) != hashes:
                 raise WorktreeError("安裝期間依賴宣告已變更，請續跑以重建環境。")
+            if cache_key and not used_cache:
+                _build_wheelhouse_snapshot(meta, target, hashes, cache_key, cache_hours, force=offline_failed)
             meta.update(environment_status="ready", dependency_hashes=hashes)
             meta.pop("error", None)
             changed = True

@@ -141,3 +141,18 @@ class LegacyTierConfigTests(unittest.TestCase):
                         "heavy": {"model": "heavy-main", "effort": "high"},
                     })
                     self.assertEqual(saved["claude"]["tiers"], {"standard": {"model": "claude-main"}})
+
+
+class DependencyCacheHoursConfigTests(unittest.TestCase):
+    def test_dependency_cache_hours_defaults_validates_and_disables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(config.dependency_cache_hours(root), 24)
+            self.assertEqual(config.dependency_cache_hours(root, {"dependency_cache_hours": 0}), 0)
+            self.assertEqual(config.dependency_cache_hours(root, {"dependency_cache_hours": 12}), 12)
+            self.assertEqual(config.dependency_cache_hours(root, {"dependency_cache_hours": 0.5}), 0.5)
+            for invalid in (-1, -0.5, True, False, "24", None, float("inf"), float("nan")):
+                with self.subTest(invalid=invalid):
+                    self.assertEqual(config.dependency_cache_hours(root, {"dependency_cache_hours": invalid}), 24)
+            config.save(root, {"dependency_cache_hours": 0})
+            self.assertEqual(config.dependency_cache_hours(root), 0)

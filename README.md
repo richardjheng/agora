@@ -536,6 +536,7 @@ agora consent revoke
 - `check_timeout_seconds` 接受非負整數，預設為 7200 秒，`0` 表示不限。Agora 在分派時凍結設定，從取得驗證槽位起計時。適用於完整 `agora check`、收尾、`agora merge` 整合驗證與基準重跑。局部 `agora test` 有獨立的 300 秒上限。完整驗證逾時或被中止後，成果及紀錄會保留，主持方可用 `agora finalize` 或 `agora merge` 重跑相應的驗證。
 - `check_framework`：可選，當 `check` 使用自訂測試入口（不是標準 `python -m unittest|pytest`）時，宣告輸出格式、單項重跑範本、環境變數與選測格式，讓既有失敗比對、`agora test` 與整合驗證失敗解析能正常運作（見下方[自訂測試入口（`check_framework`）](#自訂測試入口check_framework)）。
 - `add_dirs`：Codex 接手工作（workspace-write）時額外可寫的目錄，相對路徑以工作區為準，不存在的略過。
+- `dependency_cache_hours`：分派環境本機 wheelhouse 快取有效時數（預設 `24`，設為 `0` 停用）。
 
 `build`、`check` 寫成字串時交給 shell 執行；寫成字串清單時直接執行、不經 shell；寫成清單的清單時依序執行，遇到失敗就停。
 參與的 AI、模型與 Codex 的沙箱模式可用 `agora parties` 或 VSCode 面板調整。
@@ -556,7 +557,7 @@ Agora 建立分派的 `.venv` 時，會安裝專案根目錄的 `requirements*.t
 
 分派的 `agora check` 會比對 `pyproject.toml`、`setup.py`、`setup.cfg`、`requirements*.txt` 的安裝指紋。宣告變動時，先重新安裝並驗證載入來源，再選擇及執行測試，讓接手方與收尾驗證共用同一流程。環境安裝、check 與 build 共用分派鎖，遇到鎖衝突時可稍後重試。
 
-pip 使用 UTF-8，遇到暫時性錯誤最多重試三次。重試間隔預設為 2、4、6 秒，設定 `AGORA_PIP_RETRY_DELAY` 可調整基準秒數。重試與 extras 退路會記在分派 manifest 旁的 `environment.log`。
+pip 使用 UTF-8，遇到暫時性錯誤最多重試三次。重試間隔預設為 2、4、6 秒，設定 `AGORA_PIP_RETRY_DELAY` 可調整基準秒數。重試與 extras 退路會記在分派 manifest 旁的 `environment.log`。首次線上安裝並驗證通過後，會將第三方依賴 wheels 與釘選清單快取在主工作區 `.agora/wheelhouse/<key>/`（預設 24 小時，可由 `.agora/config.json` 的 `dependency_cache_hours` 調整或設為 `0` 停用）；後續同依賴分派優先離線安裝，失敗時自動重建 `.venv` 並回退線上安裝。
 
 沒有設定 `check` 時，`agora check` 自動偵測：
 
