@@ -17,7 +17,8 @@ from pathlib import Path
 from agoralib import checkqueue, jobs
 
 RELAY_ACTIVE = ("starting", "running", "waiting", "checking")
-TERMINAL = {"done", "failed", "stopped", "interrupted", "blocked", "needs_upgrade", "max_rounds"}
+TERMINAL = {"done", "failed", "stopped", "interrupted", "blocked", "needs_upgrade", "max_rounds",
+            "check_aborted", "check_timeout"}
 
 
 def read_object(path):
@@ -56,7 +57,8 @@ def event(thread, kind, record, topic=""):
                                          "check_result", "check_failure_summary", "baseline_comparison",
                                          "baseline_classification", "report_draft",
                                          "finalize_id", "finalize_passed",
-                                         "merge_record", "cleanup_record", "targeted_test_offered")}}
+                                         "merge_record", "cleanup_record", "targeted_test_offered",
+                                         "recovery_command", "check_priority")}}
     if item["baseline_classification"] is None and item.get("baseline_comparison"):
         from agoralib import baseline
         item["baseline_classification"] = baseline.classification_summary(item["baseline_comparison"])
@@ -193,8 +195,10 @@ def describe(item):
         and bool(item.get("commit_sha"))
         and bool(item.get("finalize_passed") or item.get("finalize_id"))
     )
+    interrupted_label = checkqueue.relay_interruption_label(item)
     status_display = (
         "已提交（finalize 重驗通過）" if finalize_committed
+        else f"{status}：{interrupted_label}" if interrupted_label
         else checksummary.format_check_failure_message(item) if check_failure
         else status
     )
@@ -210,15 +214,18 @@ def describe(item):
         merge_summary = f"整合驗證進行中（{checkqueue.integration_progress_details(merge_progress)}）"
     else:
         merge_summary = checkqueue.interruption_summary(merge_rec.get("check_result"))
-    thread_arg = f'\"{item["thread"]}\" --dispatch-id {identity}'
-    if check_summary or checkqueue.interruption_summary(baseline_result):
-        next_step = f"重新執行 agora finalize {thread_arg}"
+    thread_arg = f'"{item["thread"]}" --dispatch-id {identity}'
+    recovery = item.get("recovery_command")
+    if status in checkqueue.RELAY_INTERRUPTED_STATUSES:
+        next_step = f"重新執行 {recovery or f'agora finalize {thread_arg}'}"
+    elif check_summary or checkqueue.interruption_summary(baseline_result):
+        next_step = f"重新執行 {recovery or f'agora finalize {thread_arg}'}"
     elif merge_interrupted:
         next_step = f"重新執行 agora merge {thread_arg}"
     elif merge_progress:
         next_step = f'查看 agora status "{item["thread"]}"'
     elif merge_summary:
-        next_step = f"重新執行 agora merge {thread_arg}"
+        next_step = f"重新執行 {merge_rec.get('recovery_command') or f'agora merge {thread_arg}'}"
     elif status != "done":
         next_step = "查看 progress.md 與錯誤，處理原因後重新分派" if kind == "分派" else "查看逐字稿與 job.err，處理原因後再討論"
         if status == "needs_upgrade":
@@ -248,8 +255,10 @@ def describe(item):
     error = item.get("blocked_reason") or item.get("error")
     if check_failure and error and str(error).startswith("agora check 失敗或未執行"):
         error = None
+    if interrupted_label and error and (interrupted_label in str(error)):
+        error = None
     outcomes = "｜".join(summary for summary in (check_summary, merge_summary)
-                        if summary and summary not in (error or ""))
+                        if summary and summary not in (error or "") and not (summary == check_summary and interrupted_label))
     targeted_summary = (item.get("targeted_test") or {}).get("summary")
     report_draft = item.get("report_draft") if isinstance(item.get("report_draft"), dict) else None
     draft_note = (

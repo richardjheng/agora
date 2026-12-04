@@ -20,7 +20,7 @@ class TestMergeIntegrationOwnership(fixtures.MergeTestBase):
         ws = cli.Workspace(self.root)
         meta = self.make_committed_dispatch()
 
-        def check(root, *, record_dir, dispatch, batch_id):
+        def check(root, *, record_dir, dispatch, batch_id, priority=None):
             record = self.read_meta(meta)["merge_record"]
             progress = record["check_in_progress"]
             self.assertEqual(progress["batch_id"], batch_id)

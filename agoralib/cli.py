@@ -386,6 +386,78 @@ def guard_user_only(action: str, ws: Optional["Workspace"] = None):
         sys.exit(f"只有使用者本人可以執行 {action}；AI 透過 Agora 或在分派環境執行時禁止操作。")
 
 
+def guard_host_only(action: str):
+    """僅允許主持方於非分派環境執行（AGORA_INVOKED=1 或分派 worktree 環境拒絕）。"""
+    guard_nested()
+    if os.getenv(worktree.MANIFEST_ENV) or os.getenv(worktree.DISPATCH_ENV) or os.getenv(worktree.WORK_ENV):
+        sys.exit(f"只有主持方可用 {action}。")
+
+
+def validate_priority_args(
+    priority: Optional[str],
+    priority_reason: Optional[str],
+    *,
+    require_level: bool = False,
+) -> Tuple[Optional[str], str]:
+    reason = (priority_reason or "").strip()
+    if priority is None:
+        if require_level:
+            raise ValueError("必須指定驗證優先序（normal 或 urgent）。")
+        if reason:
+            raise ValueError("--priority-reason 必須搭配 --priority 使用。")
+        return None, ""
+    level = checkqueue.normalize_priority(priority)
+    if level == "urgent" and not reason:
+        raise ValueError("--priority urgent 必須提供非空的 --priority-reason。")
+    return level, reason
+
+
+def format_priority_progress_line(dispatch_id: Optional[str], cp: dict, *, source: str = "") -> str:
+    level_label = "急件（urgent）" if cp.get("level") == "urgent" else "一般（normal）"
+    parts: List[str] = []
+    if dispatch_id:
+        parts.append(f"分派：{dispatch_id}")
+    if source:
+        parts.append(f"來源：{source}")
+    parts.append(f"優先序：{level_label}")
+    if cp.get("reason"):
+        parts.append(f"理由：{cp['reason']}")
+    if cp.get("by"):
+        parts.append(f"操作者：{NAMES.get(cp['by'], cp['by'])}")
+    return "；".join(parts)
+
+
+def _is_check_interrupted(meta: Optional[dict]) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("commit_status") in checkqueue.RELAY_INTERRUPTED_STATUSES:
+        return True
+    cr = meta.get("check_result")
+    return isinstance(cr, dict) and cr.get("status") in checkqueue.INTERRUPTED
+
+
+def _finalize_relay_status(thread: Path, meta: Optional[dict], error) -> str:
+    if not error:
+        return "done"
+    if stop_requested(thread):
+        return "stopped"
+    if isinstance(meta, dict) and meta.get("commit_status") in checkqueue.RELAY_INTERRUPTED_STATUSES:
+        return meta["commit_status"]
+    return "failed"
+
+
+def _default_recovery_command(thread: Path, record: Optional[dict]) -> Optional[str]:
+    if not isinstance(record, dict):
+        return None
+    existing = record.get("recovery_command")
+    if existing:
+        return str(existing)
+    did = record.get("dispatch_id")
+    if not did:
+        return None
+    return f'agora finalize "{thread.name}" --dispatch-id {did}'
+
+
 def report_draft_summary(draft: Optional[dict]) -> Optional[dict]:
     """將 report.create_draft 回傳結果轉為共用欄位 report_draft 格式。"""
     if not isinstance(draft, dict) or not draft.get("id"):
@@ -486,6 +558,8 @@ def _call_error_event(ws: "Workspace", party: str, operation: str, err: BaseExce
 
 def _finalize_failure_event(thread: Path, meta: Optional[dict], exc: BaseException) -> dict:
     if stop_requested(thread):
+        return {"operation": "finalize", "kind": "cancelled", "status": "failed", "error": exc}
+    if _is_check_interrupted(meta):
         return {"operation": "finalize", "kind": "cancelled", "status": "failed", "error": exc}
     if isinstance(meta, dict) and meta.get("commit_status") in ("check_failed", "check_failed_preexisting"):
         cr = meta.get("check_result")
@@ -1367,6 +1441,14 @@ def _cmd_resume_locked(ws: Workspace, args):
     reason = (getattr(args, "reason", None) or "").strip()
     override = bool(getattr(args, "user_override", False))
     allow_arg = getattr(args, "allow", None)
+    raw_priority = getattr(args, "priority", None)
+    raw_priority_reason = getattr(args, "priority_reason", None)
+    if raw_priority is not None or raw_priority_reason is not None:
+        guard_host_only("assign --priority")
+    try:
+        priority_level, priority_reason = validate_priority_args(raw_priority, raw_priority_reason)
+    except ValueError as exc:
+        sys.exit(str(exc))
     relay = None
 
     try:
@@ -1452,7 +1534,8 @@ def _cmd_resume_locked(ws: Workspace, args):
                 added_paths = worktree.extend_scope(meta, allow_arg, reason, owner, at=now_str())
             else:
                 added_paths = []
-                if meta.get("commit_status") in ("failed", "check_failed", "check_failed_preexisting", "no_changes"):
+                if meta.get("commit_status") in ("failed", "check_failed", "check_failed_preexisting",
+                                                 *checkqueue.RELAY_INTERRUPTED_STATUSES, "no_changes"):
                     meta["commit_status"] = "pending"
                     meta.pop("error", None)
             meta.pop("preexisting_approval", None)
@@ -1460,6 +1543,14 @@ def _cmd_resume_locked(ws: Workspace, args):
             meta.pop("baseline_classification", None)
             meta.pop("check_failure_summary", None)
             meta.pop("report_draft", None)
+            meta.pop("recovery_command", None)
+            if priority_level is not None:
+                meta["check_priority"] = {
+                    "level": priority_level,
+                    "reason": priority_reason,
+                    "by": owner,
+                    "time": now_str(),
+                }
             meta["worker"] = worker
             cleared_stop = record_stop_clearance(meta, control, "resume")
             worktree.save(meta)  # Save scope_extensions & stop_clearances before clearing stop_requested.
@@ -1558,6 +1649,8 @@ def _cmd_resume_locked(ws: Workspace, args):
                 prog_lines.append(f"理由：{reason}")
             if cleared_stop:
                 prog_lines.append("已確認舊程序結束並解除舊停止要求。")
+            if priority_level is not None:
+                prog_lines.append("驗證優先序：" + format_priority_progress_line(key, meta["check_priority"], source="assign --resume"))
             if note:
                 prog_lines.append(f"\n補充說明：\n{note}")
             append_progress(thread, f"續跑第 {resume_count} 次", "\n".join(prog_lines))
@@ -1635,6 +1728,14 @@ def _cmd_assign_locked(ws: Workspace, args):
         sys.exit("--dispatch-id 只能含英文字母、數字、底線或連字號，長度 1~128。")
     reason = (getattr(args, "reason", None) or "").strip()
     override = bool(getattr(args, "user_override", False))
+    raw_priority = getattr(args, "priority", None)
+    raw_priority_reason = getattr(args, "priority_reason", None)
+    if raw_priority is not None or raw_priority_reason is not None:
+        guard_host_only("assign --priority")
+    try:
+        priority_level, priority_reason = validate_priority_args(raw_priority, raw_priority_reason)
+    except ValueError as exc:
+        sys.exit(str(exc))
     if (reason or override) and not args.to:
         sys.exit("--reason 與 --user-override 只用於 --to 指定分派。")
     if args.to and not reason and config.shares(ws.control_root).get(canonical(args.to), 1) > 0:
@@ -1644,6 +1745,8 @@ def _cmd_assign_locked(ws: Workspace, args):
                "subagents": getattr(args, "subagents", None), "trigger": getattr(args, "trigger", None),
                "reason": reason, "user_override": override, "allowed_paths": getattr(args, "allow", None),
                "name": getattr(args, "name", None)}
+    if priority_level is not None:
+        request.update(priority=priority_level, priority_reason=priority_reason)
     import hashlib
     fingerprint = hashlib.sha256(json.dumps(request, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
     previous = shares.dispatch_state(ws.root)["dispatches"].get(dispatch_id)
@@ -1714,14 +1817,25 @@ def _cmd_assign_locked(ws: Workspace, args):
         sys.exit(f"無法建立隔離分派：{exc}；已建立的資源保留，不自動覆蓋或刪除。")
     task["commands"] = commands
     task.update(worker=worker, started=now_str())
+    if priority_level is not None:
+        task["check_priority"] = {
+            "level": priority_level,
+            "reason": priority_reason,
+            "by": owner,
+            "time": now_str(),
+        }
     worktree.save(task)
     if task["source_dirty"]:
         print("⚠️ 來源有未 commit 修改；新 worktree 從固定 HEAD 建立，不包含這些修改，原修改保留。")
     paths["control"].write_text(json.dumps({"stop_requested": False}), encoding="utf-8")
     if not paths["progress"].exists():
         paths["progress"].write_text(f"# 工作進度：{state['topic']}\n", encoding="utf-8")
+    priority_progress_line = (
+        f"\n驗證優先序：{format_priority_progress_line(dispatch_id, task['check_priority'], source='assign')}\n"
+        if priority_level is not None else ""
+    )
     with open(paths["progress"], "a", encoding="utf-8") as f:
-        f.write(f"\n## {now_str()} · {NAMES[owner]} 分派給 {NAMES[worker]}\n\n{text.strip()}\n")
+        f.write(f"\n## {now_str()} · {NAMES[owner]} 分派給 {NAMES[worker]}\n\n{text.strip()}\n{priority_progress_line}")
 
     baseline = {"commit": task["base_sha"], "ref": task["branch"]}
 
@@ -1792,9 +1906,21 @@ def _cmd_assign_locked(ws: Workspace, args):
 
 def finish_finalize(thread: Path, relay: dict, meta: dict, error=None, *, finalize_passed: bool = False):
     """Update this dispatch without replacing a newer assignment's relay."""
+    if isinstance(meta, dict) and meta.get("manifest"):
+        try:
+            latest_meta = completions.read_object(Path(meta["manifest"]))
+            if latest_meta.get("check_priority"):
+                meta["check_priority"] = latest_meta["check_priority"]
+        except (OSError, ValueError):
+            pass
+    final_status = _finalize_relay_status(thread, meta, error)
     result = {**relay, **{k: meta.get(k) for k in worktree.FIELDS},
-              "status": ("stopped" if stop_requested(thread) else "failed") if error else "done",
+              "status": final_status,
               "error": str(error) if error else None, "updated": now_str(), "waiting_until": None}
+    if final_status in checkqueue.RELAY_INTERRUPTED_STATUSES and not result.get("recovery_command"):
+        result["recovery_command"] = _default_recovery_command(thread, result)
+    elif not error:
+        result["recovery_command"] = None
     if finalize_passed and not error and meta.get("commit_status") == "committed" and meta.get("commit_sha"):
         result["finalize_passed"] = True
     if "finalize_previous_pid" in relay:
@@ -1814,7 +1940,11 @@ def finish_finalize(thread: Path, relay: dict, meta: dict, error=None, *, finali
         detail += "\n" + summary
     append_progress(thread, "finalize", f"分派：{meta['dispatch_id']}；{detail}")
     if error:
-        if checksummary.is_check_failure(result):
+        interrupted_label = checkqueue.relay_interruption_label(result)
+        if interrupted_label:
+            rec_cmd = result.get("recovery_command") or _default_recovery_command(thread, result)
+            add_system_note(thread, f"⏸ {interrupted_label}" + (f"｜恢復：{rec_cmd}" if rec_cmd else ""))
+        elif checksummary.is_check_failure(result):
             msg = f"⚠️ {checksummary.format_check_failure_message(result)}"
             if failure_baseline.all_flaky(result):
                 msg += "\n" + failure_baseline.flaky_hint({**result, "thread": str(thread)})
@@ -1836,6 +1966,14 @@ def cmd_finalize(ws: Workspace, args):
     guard_nested()
     accept = getattr(args, "accept_preexisting", False)
     reason = getattr(args, "reason", None)
+    raw_priority = getattr(args, "priority", None)
+    raw_priority_reason = getattr(args, "priority_reason", None)
+    if raw_priority is not None or raw_priority_reason is not None:
+        guard_host_only("finalize --priority")
+    try:
+        priority_level, priority_reason = validate_priority_args(raw_priority, raw_priority_reason)
+    except ValueError as exc:
+        sys.exit(str(exc))
     if accept and not (reason or "").strip():
         sys.exit("--accept-preexisting 必須提供非空的 --reason")
     if reason and not accept:
@@ -1845,6 +1983,7 @@ def cmd_finalize(ws: Workspace, args):
     recovered_commit = False
     relay = None
     meta = None
+    priority_note = None
     try:
         # Serialize setup with assign, but release both locks throughout the check.
         # recall can then write a NEW stop request while checks run or queue.
@@ -1879,18 +2018,28 @@ def cmd_finalize(ws: Workspace, args):
                             f"缺少非空的提交說明：{message}。主持方可補寫任務目的與測試範圍後重跑 finalize"
                         )
                 clear_stop_for_recovery(thread, meta, "finalize")
+                if priority_level is not None:
+                    by = canonical(args.sender) if getattr(args, "sender", None) else ((relay or {}).get("from") or HUMAN)
+                    cp = {"level": priority_level, "reason": priority_reason, "by": by, "time": now_str()}
+                    meta["check_priority"] = cp
+                    worktree.save(meta)
+                    priority_note = format_priority_progress_line(key, cp, source="finalize")
                 relay = {**relay, "finalize_id": uuid.uuid4().hex, "status": "checking",
+                         **({"check_priority": meta["check_priority"]} if meta.get("check_priority") else {}),
                          "finalize_previous_pid": relay.get("pid"),
                          "finalize_previous_pid_started": relay.get("pid_started"),
                          "pid": os.getpid(), "pid_started": jobs.pid_started(os.getpid()),
                          "updated": now_str(), "error": None}
                 relay.pop("finalize_passed", None)
+                relay.pop("recovery_command", None)
                 state["finalizer"] = relay
                 if latest.get("dispatch_id") == key:
                     state["relay"] = relay
                 save_state(thread, state)
                 archive_relay(thread, relay)
                 started = True
+        if priority_note:
+            append_progress(thread, "驗證優先序", priority_note)
         if started:
             meta = worktree.finalize(meta, run_task_check, lambda: not stop_requested(thread),
                                     accept_preexisting=accept, reason=reason,
@@ -1898,7 +2047,7 @@ def cmd_finalize(ws: Workspace, args):
         finish_finalize(thread, relay, meta, finalize_passed=started or recovered_commit)
     except (worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         draft_info = (meta or {}).get("report_draft") if isinstance(meta, dict) else None
-        if not draft_info:
+        if not draft_info and not _is_check_interrupted(meta):
             draft_info = record_report_event(
                 ws.control_root,
                 _finalize_failure_event(thread, meta if isinstance(meta, dict) else None, exc),
@@ -2534,18 +2683,33 @@ def cmd_work(ws: Workspace, args):
                     append_progress(thread, "Agora 驗證與提交", json.dumps(
                         {k: task.get(k) for k in worktree.FIELDS}, ensure_ascii=False))
                 except (worktree.WorktreeError, snapshot.SnapshotError, OSError, subprocess.SubprocessError) as exc:
+                    if isinstance(task, dict) and task.get("manifest"):
+                        try:
+                            latest_meta = completions.read_object(Path(task["manifest"]))
+                            if latest_meta.get("check_priority"):
+                                task["check_priority"] = latest_meta["check_priority"]
+                        except (OSError, ValueError):
+                            pass
                     task.update(error=str(exc))
-                    if task.get("commit_status") not in ("check_failed", "check_failed_preexisting"):
+                    if task.get("commit_status") not in ("check_failed", "check_failed_preexisting",
+                                                         *checkqueue.RELAY_INTERRUPTED_STATUSES):
                         task["commit_status"] = "failed"
-                    if not task.get("report_draft"):
+                    if not task.get("report_draft") and not _is_check_interrupted(task):
                         draft_info = record_report_event(ws.control_root, _finalize_failure_event(thread, task, exc), thread=thread)
                         if draft_info:
                             task["report_draft"] = draft_info
+                    relay_status = _finalize_relay_status(thread, task, exc)
+                    if relay_status in checkqueue.RELAY_INTERRUPTED_STATUSES and not task.get("recovery_command"):
+                        task["recovery_command"] = _default_recovery_command(thread, task)
                     worktree.save(task)
-                    relay = update_relay(thread, status="stopped" if stop_requested(thread) else "failed", error=str(exc),
+                    relay = update_relay(thread, status=relay_status, error=str(exc),
                                          **{k: task.get(k) for k in worktree.FIELDS})
                     append_progress(thread, "驗證或提交未完成，成果保留", str(exc))
-                    if checksummary.is_check_failure(relay):
+                    interrupted_label = checkqueue.relay_interruption_label(relay)
+                    if interrupted_label:
+                        rec_cmd = relay.get("recovery_command") or _default_recovery_command(thread, relay)
+                        add_system_note(thread, f"⏸ {interrupted_label}" + (f"｜恢復：{rec_cmd}" if rec_cmd else ""))
+                    elif checksummary.is_check_failure(relay):
                         msg = f"⚠️ {checksummary.format_check_failure_message(relay)}"
                         if failure_baseline.all_flaky(relay):
                             msg += "\n" + failure_baseline.flaky_hint({**relay, "thread": str(thread)})
@@ -2716,6 +2880,9 @@ def cmd_status(ws: Workspace, args):
                           "targeted_test": targeted_test,
                           "failure_summary": failure_baseline.describe(relay_view),
                           **relay_model_fields(relay), "exit_code": code}
+        if (relay.get("status") in checkqueue.RELAY_INTERRUPTED_STATUSES
+                and not status_payload.get("recovery_command")):
+            status_payload["recovery_command"] = _default_recovery_command(thread, relay)
         if live_baseline_classification is not None:
             status_payload["baseline_classification"] = live_baseline_classification
         print(json.dumps(status_payload, ensure_ascii=False, indent=2))
@@ -2727,6 +2894,14 @@ def cmd_status(ws: Workspace, args):
         print(f"接手方：{NAMES[relay['worker']]}｜狀態：{relay['status']}{waiting}｜已跑 {relay.get('rounds', 0)} 輪{resumed}｜"
               f"背景程序：{'執行中' if alive else '已結束'}｜更新：{relay.get('updated')}")
         print(relay_model_line(relay))
+        cp = relay.get("check_priority")
+        if isinstance(cp, dict) and cp.get("level") == "urgent":
+            reason_part = f"（理由：{cp['reason']}）" if cp.get("reason") else ""
+            print(f"驗證優先序：急件{reason_part}")
+        interrupted_label = checkqueue.relay_interruption_label(relay)
+        if interrupted_label:
+            rec_cmd = relay.get("recovery_command") or _default_recovery_command(thread, relay)
+            print(interrupted_label + (f"｜恢復：{rec_cmd}" if rec_cmd else ""))
         merge_batches = {progress["batch_id"] for progress in integration_checks.values()}
         queue_by_batch = {entry["batch_id"]: entry for entry in verifications if entry.get("kind") == "merge"}
         for verification in verifications:
@@ -2842,6 +3017,77 @@ def cmd_recall(ws: Workspace, args):
         sys.exit(2)
     print(f"接手方已停止（狀態：{relay['status']}）。")
     sys.exit(0 if relay["status"] in ("stopped", "done") else 1)
+
+
+def cmd_check_priority(ws: Workspace, args):
+    """主持方原地調整排隊中驗證項目與分派紀錄的優先序（normal / urgent）。"""
+    guard_host_only("check-priority")
+    try:
+        level, reason = validate_priority_args(
+            getattr(args, "priority", None),
+            getattr(args, "priority_reason", None),
+            require_level=True,
+        )
+    except ValueError as exc:
+        sys.exit(str(exc))
+    thread = ws.resolve_thread(args.thread)
+    dispatch_id_arg = getattr(args, "dispatch_id", None)
+    key = None
+    cp = None
+    with thread_lock(thread, wait=WORKER_LOCK_WAIT):
+        state = load_state(thread)
+        latest = state.get("relay") or {}
+        target_key = dispatch_id_arg or latest.get("dispatch_id")
+        meta = None
+        relay = latest
+        if target_key and (thread / "dispatches" / target_key / "manifest.json").is_file():
+            try:
+                key, meta, relay, latest = load_recovery_target(ws, thread, state, target_key)
+            except worktree.WorktreeError as exc:
+                sys.exit(str(exc))
+        elif dispatch_id_arg:
+            sys.exit(f"找不到分派紀錄：{dispatch_id_arg}")
+        else:
+            key = target_key
+        by = (
+            canonical(args.sender) if getattr(args, "sender", None)
+            else ((relay or {}).get("from") or (latest or {}).get("from") or HUMAN)
+        )
+        cp = {"level": level, "reason": reason, "by": by, "time": now_str()}
+        if isinstance(meta, dict):
+            meta["check_priority"] = cp
+            merge_rec = meta.get("merge_record")
+            if isinstance(merge_rec, dict) and isinstance(merge_rec.get("check_in_progress"), dict):
+                merge_rec["check_priority"] = cp
+                merge_rec["check_in_progress"]["priority"] = level
+            worktree.save(meta)
+        if isinstance(latest, dict) and (not key or latest.get("dispatch_id") == key):
+            latest["check_priority"] = cp
+            state["relay"] = latest
+        finalizer = state.get("finalizer")
+        if isinstance(finalizer, dict) and (not key or finalizer.get("dispatch_id") == key):
+            finalizer["check_priority"] = cp
+            state["finalizer"] = finalizer
+        save_state(thread, state)
+        if isinstance(relay, dict) and key:
+            updated_relay = {**relay, "check_priority": cp}
+            archive_relay(thread, updated_relay)
+
+    queue_result = checkqueue.update_queued_priority(
+        ws.control_root, thread, level, dispatch_id=key, reason=reason,
+    )
+    append_progress(thread, "驗證優先序調整", format_priority_progress_line(key, cp, source="check-priority"))
+    level_label = "急件（urgent）" if level == "urgent" else "一般（normal）"
+    updated_count = len(queue_result["updated"])
+    running_count = len(queue_result["running"])
+    parts = [f"已將驗證優先序調整為 {level_label}"]
+    if updated_count:
+        parts.append(f"已原地更新 {updated_count} 批排隊中項目")
+    if running_count:
+        parts.append(f"{running_count} 批執行中批次不受影響")
+    if not updated_count and not running_count:
+        parts.append("目前沒有排隊中驗證，後續收尾與重跑將沿用此優先序")
+    print("；".join(parts) + "。")
 
 
 # ───────────────────────── 其他 ─────────────────────────
@@ -3451,7 +3697,7 @@ def run_task_check(meta, *, manual=False):
     # The child may have refreshed the venv. Keep its manifest updates when the
     # controller next saves the check result or frozen command.
     updated = worktree.load(meta)
-    for key in ("environment_status", "dependency_hashes", "build_outputs", "error"):
+    for key in ("environment_status", "dependency_hashes", "build_outputs", "error", "check_priority"):
         if key in updated:
             meta[key] = updated[key]
         else:
@@ -3536,6 +3782,22 @@ def cmd_check(ws: Workspace, args):
         check_workspace(ws)
 
 
+def _check_slot_priority(ws: Workspace, integration_context: Optional[dict] = None) -> str:
+    manifest = os.getenv(worktree.MANIFEST_ENV)
+    if manifest:
+        try:
+            meta = json.loads(Path(manifest).read_text(encoding="utf-8"))
+            return checkqueue.record_priority(meta)
+        except (OSError, ValueError):
+            pass
+    if isinstance(integration_context, dict) and integration_context.get("priority"):
+        try:
+            return checkqueue.normalize_priority(integration_context.get("priority"))
+        except ValueError:
+            pass
+    return "normal"
+
+
 def check_workspace(ws: Workspace):
     cmd_cfg = command_config(ws)
     check = cmd_cfg.get("check")
@@ -3580,10 +3842,12 @@ def check_workspace(ws: Workspace):
         sys.exit(1 if errors or os.getenv(worktree.MANIFEST_ENV) else 0)
     control_root, task_thread, slot_label = check_slot_context(ws)
     stop_check = (lambda: stop_requested(task_thread)) if manifest and task_thread else None
+    slot_priority = _check_slot_priority(ws, integration_context)
     verification = checkqueue.Verification(control_root, ws.root, "merge" if integration else "check",
                                            timeout_seconds, thread=task_thread,
                                            dispatch_id=slot_label if task_thread else None,
-                                           batch_id=integration_context.get("batch_id"))
+                                           batch_id=integration_context.get("batch_id"),
+                                           priority=slot_priority)
     record = os.getenv(failure_baseline.RECORD_ENV)
     manual = bool(manifest and not record)
     if manual:
@@ -4129,7 +4393,7 @@ def cmd_stop(ws: Workspace, args):
 
 
 def activity(ws: Workspace) -> List[dict]:
-    """工作區內所有進行中的討論與分派"""
+    """工作區內所有進行中的討論與分派（含待恢復的中止／逾時驗證與進行中整合驗證）。"""
     items = []
     threads = sorted(p for p in ws.threads.glob("*") if (p / "state.json").exists()) if ws.threads.exists() else []
     for thread in threads:
@@ -4140,22 +4404,47 @@ def activity(ws: Workspace) -> List[dict]:
             items.append({"thread": thread.name, "topic": state["topic"], "type": "discussion", "kind": job.get("kind"),
                           "current": job.get("current"), "since": job.get("since"), "started": job.get("started"),
                           "pid": job.get("pid"), "live": str(live) if live.exists() else None})
+        try:
+            verifications = checkqueue.matching_verifications(ws.control_root, thread)
+        except (OSError, TimeoutError):
+            verifications = []
         finalizer = state.get("finalizer") or {}
         relay = finalizer if jobs.alive(finalizer) else state.get("relay") or {}
         if relay.get("status") in RELAY_ACTIVE:
             if relay_alive(relay):
                 live = live_path(thread, "work")
+                relay_verifications = [v for v in verifications if v.get("kind") != "merge"]
+                live_priority = (
+                    "urgent" if any(v.get("priority") == "urgent" for v in relay_verifications)
+                    else checkqueue.record_priority(relay)
+                )
                 items.append({"thread": thread.name, "topic": state["topic"], "type": "relay",
                               "worker": relay["worker"], "status": relay["status"], "rounds": relay.get("rounds", 0),
                               "waiting_until": relay.get("waiting_until"), "started": relay.get("started"),
                               "pid": relay.get("pid"), "live": str(live) if live.exists() else None,
                               "denied": len(relay.get("denied") or []), "denied_summary": denial_summary(relay),
+                              "priority": live_priority,
+                              "active_verifications": relay_verifications,
                               **relay_model_fields(relay)})
             else:
                 update_relay(thread, status="interrupted")
+        elif relay.get("status") in checkqueue.RELAY_INTERRUPTED_STATUSES:
+            rec_cmd = relay.get("recovery_command") or _default_recovery_command(thread, relay)
+            items.append({"thread": thread.name, "topic": state["topic"], "type": "check_interrupted",
+                          "worker": relay.get("worker"), "status": relay["status"],
+                          "rounds": relay.get("rounds", 0), "updated": relay.get("updated"),
+                          "error": relay.get("error"), "recovery_command": rec_cmd,
+                          **relay_model_fields(relay)})
         integration_checks = merge.integration_checks_in_progress(thread, state.get("relay") or {})
+        merge_queue_by_batch = {v.get("batch_id"): v for v in verifications if v.get("kind") == "merge"}
         for dispatch_id, progress in integration_checks.items():
             interrupted = merge.integration_check_liveness(progress) is False
+            queued_entry = merge_queue_by_batch.get(progress.get("batch_id"))
+            merge_priority = (
+                (queued_entry or {}).get("priority")
+                or progress.get("priority")
+                or "normal"
+            )
             items.append({
                 "thread": thread.name,
                 "topic": state["topic"],
@@ -4166,6 +4455,7 @@ def activity(ws: Workspace) -> List[dict]:
                 "pid": progress.get("pid"),
                 "pid_started": progress.get("pid_started"),
                 "started_at": progress.get("started_at"),
+                "priority": merge_priority,
                 "status": "interrupted" if interrupted else "checking",
                 "check_interrupted": interrupted,
             })
@@ -4214,15 +4504,26 @@ def cmd_activity(ws: Workspace, args):
             who = f"等待 {NAMES[it['current']]} 回覆（{int((time.time() - it['since']) / 60)} 分鐘）" \
                 if it.get("current") and it.get("since") else "啟動中"
             print(f"💬 {it['thread']}｜{it['topic']}｜{it['kind']}｜{who}")
+        elif it["type"] == "check_interrupted":
+            label = checkqueue.relay_interruption_label(it) or it["status"]
+            worker_name = NAMES.get(it.get("worker"), it.get("worker") or "")
+            rec_cmd = it.get("recovery_command")
+            print(f"⏸ {it['thread']}｜{it['topic']}｜{worker_name}｜{label}"
+                  + (f"｜恢復：{rec_cmd}" if rec_cmd else ""))
         elif it["type"] == "merge_check":
             if it.get("check_interrupted"):
                 print(f"⚠️ {it['thread']}｜{it['topic']}｜整合驗證程序已中斷（未完成），請重跑：agora merge {it['thread']} --dispatch-id {it['dispatch_id']}")
             else:
                 details = checkqueue.integration_progress_details(it)
-                print(f"🔍 {it['thread']}｜{it['topic']}｜整合驗證進行中（分派 {it['dispatch_id']}、{details}）")
+                urgent = "【急件】" if it.get("priority") == "urgent" else ""
+                print(f"🔍 {urgent}{it['thread']}｜{it['topic']}｜整合驗證進行中（分派 {it['dispatch_id']}、{details}）")
         else:
             wait = f"，等到 {quota.fmt_time(it['waiting_until'])}" if it.get("waiting_until") else ""
-            print(f"🛠 {it['thread']}｜{it['topic']}｜{NAMES[it['worker']]} 接手 {it['status']}{wait}｜已跑 {it['rounds']} 輪"
+            urgent = "【急件】" if (it.get("priority") == "urgent" or checkqueue.record_priority(it) == "urgent") else ""
+            verif_parts = [checkqueue.activity_summary(v) for v in (it.get("active_verifications") or [])]
+            verif_str = f"｜{'、'.join(verif_parts)}" if verif_parts else ""
+            print(f"🛠 {urgent}{it['thread']}｜{it['topic']}｜{NAMES[it['worker']]} 接手 {it['status']}{wait}｜已跑 {it['rounds']} 輪"
+                  + verif_str
                   + (f"｜⚠️ {it['denied_summary']}" if it.get("denied_summary") else ""))
 
 
@@ -5010,6 +5311,8 @@ def main(argv=None):
         p.add_argument("--session", help="接續接手方先前的對話 ID")
         p.add_argument("--from-summary", action="store_true", help="用討論串總結（summarize）的工作單分派")
         p.add_argument("--yes", action="store_true", help="總結可能已過期時仍確認分派")
+        p.add_argument("--priority", choices=checkqueue.PRIORITIES, help="驗證排隊優先序：normal（預設）或 urgent（急件，主持方限定）")
+        p.add_argument("--priority-reason", help="設定驗證優先序的理由（--priority urgent 必填）")
         add_message_args(p)
         p.set_defaults(func=cmd_assign)
 
@@ -5036,7 +5339,9 @@ def main(argv=None):
     p.add_argument("--dispatch-id", help="收尾指定的隔離分派；預設最近一次")
     p.add_argument("--accept-preexisting", action="store_true", help="主持方明確核准所有已證實的既有失敗；仍須完整驗證")
     p.add_argument("--reason", help="核准既有失敗的理由（--accept-preexisting 必填）")
-    p.add_argument("--from", dest="sender", choices=who, help="記錄核准主持方；預設分派發起方")
+    p.add_argument("--priority", choices=checkqueue.PRIORITIES, help="驗證排隊優先序：normal 或 urgent（急件，主持方限定）")
+    p.add_argument("--priority-reason", help="設定驗證優先序的理由（--priority urgent 必填）")
+    p.add_argument("--from", dest="sender", choices=who, help="記錄核准或操作主持方；預設分派發起方")
     p.set_defaults(func=cmd_finalize)
 
     p = sub.add_parser("merge", help="使用者明確要求時，以 --no-ff 合併已驗證提交的分派分支、整合驗證並預設清理 worktree（保留分支）")
@@ -5045,8 +5350,19 @@ def main(argv=None):
     p.add_argument("--keep", action="store_true", help="合併並驗證通過後保留 worktree 與分支，不自動清理")
     p.add_argument("--delete-branch", action="store_true", help="合併並驗證通過後一併以 git branch -d 刪除分派分支（預設保留分支、只清 worktree）")
     p.add_argument("--force-recheck", action="store_true", help="主持方接手整合驗證並以新批次重跑")
+    p.add_argument("--priority", choices=checkqueue.PRIORITIES, help="整合驗證排隊優先序：normal 或 urgent（預設繼承分派優先序，主持方限定）")
+    p.add_argument("--priority-reason", help="覆寫整合驗證優先序的理由（--priority urgent 必填）")
+    p.add_argument("--from", dest="sender", choices=who, help="記錄操作主持方；預設分派發起方")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_merge)
+
+    p = sub.add_parser("check-priority", help="主持方原地調整排隊中驗證項目與分派紀錄的優先序（normal / urgent）")
+    p.add_argument("thread")
+    p.add_argument("priority", choices=checkqueue.PRIORITIES, help="驗證優先序：normal（一般）或 urgent（急件）")
+    p.add_argument("--dispatch-id", help="指定分派 ID；預設最近一次")
+    p.add_argument("--priority-reason", help="調整優先序的理由（urgent 必填）")
+    p.add_argument("--from", dest="sender", choices=who, help="記錄操作主持方；預設分派發起方")
+    p.set_defaults(func=cmd_check_priority)
 
     p = sub.add_parser("recall", help="請接手方在下一個檢查點暫停")
     p.add_argument("thread")

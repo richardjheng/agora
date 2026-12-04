@@ -245,7 +245,7 @@ def from_check_result(meta: Optional[dict], result: Optional[dict]) -> Optional[
 
 
 def is_check_failure(record: Optional[dict]) -> bool:
-    """判斷是否為「接手方完成、收尾驗證失敗」（維持 status=failed）。"""
+    """判斷是否為「接手方完成、收尾驗證失敗」（維持 status=failed）；不含中止與逾時。"""
     if not isinstance(record, dict):
         return False
     if record.get("status") != "failed":
@@ -254,6 +254,8 @@ def is_check_failure(record: Optional[dict]) -> bool:
         return False
     check_result = record.get("check_result")
     if not isinstance(check_result, dict):
+        return False
+    if check_result.get("status") in ("aborted", "timeout"):
         return False
     exit_code = check_result.get("exit_code")
     return isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0

@@ -1,9 +1,9 @@
-"""跨分派的 check 驗證槽位（FIFO 排隊）。
+"""跨分派的 check 驗證槽位（支援 normal／urgent 兩級優先序，同級嚴格 FIFO）。
 
 槽位與排隊檔放在控制根目錄的 `.agora/check-slots/`：
 - `queue.lock`：短暫持有的 OS 檔案鎖，只包住檢查／回收／入隊／升格／釋放。
-- `seq`：單調遞增序號，保證嚴格 FIFO。
-- `wait-<seq>-<pid>-<token>.json`：排隊中項目（記 PID 與程序建立時間）。
+- `seq`：單調遞增序號，保證同級嚴格 FIFO。
+- `wait-<seq>-<pid>-<token>.json`：排隊中項目（記 PID、程序建立時間與優先序）。
 - `slot-<seq>-<pid>-<token>.json`：執行中槽位（記 PID 與程序建立時間）。
 
 回收只看 `jobs.pid_alive(pid, pid_started)`，程序不在就回收；絕不依逾時刪除任何 Git `index.lock`。
@@ -29,6 +29,45 @@ INTEGRATION_CONTEXT_ENV = "AGORA_INTEGRATION_CHECK_CONTEXT"
 DEFAULT_POLL_INTERVAL = 0.25
 DEFAULT_REPORT_INTERVAL = 15.0
 INTERRUPTED = ("timeout", "aborted")
+RELAY_INTERRUPTED_STATUSES = ("check_aborted", "check_timeout")
+PRIORITIES = ("normal", "urgent")
+PRIORITY_RANK = {"normal": 0, "urgent": 1}
+
+
+def normalize_priority(value: Optional[str]) -> str:
+    if value is None or value == "":
+        return "normal"
+    if value in PRIORITIES:
+        return value
+    raise ValueError(f"無效的驗證優先序：{value}（可用：normal、urgent）")
+
+
+def record_priority(record: Optional[dict]) -> str:
+    if not isinstance(record, dict):
+        return "normal"
+    cp = record.get("check_priority")
+    if isinstance(cp, dict) and cp.get("level") in PRIORITIES:
+        return cp["level"]
+    raw = record.get("priority")
+    if raw in PRIORITIES:
+        return raw
+    return "normal"
+
+
+def relay_interruption_label(record: Optional[dict]) -> str:
+    """回傳 check_aborted／check_timeout 的終態顯示文字；非中止或逾時回傳空字串。"""
+    if not isinstance(record, dict):
+        return ""
+    status = record.get("status")
+    if status == "check_aborted":
+        return "驗證已由主持方中止（成果保留）"
+    if status == "check_timeout":
+        cr = record.get("check_result") if isinstance(record.get("check_result"), dict) else {}
+        timeout = cr.get("timeout_seconds")
+        if isinstance(timeout, int) and not isinstance(timeout, bool) and timeout > 0:
+            return f"驗證逾時（上限 {timeout} 秒，成果保留）"
+        return "驗證逾時（成果保留）"
+    return ""
 
 
 class CheckStopped(Exception):
@@ -52,9 +91,10 @@ def _duration(seconds):
 
 def activity_summary(entry, *, include_kind=True):
     kind = {"check": "完整驗證", "merge": "整合驗證", "baseline": "基準重跑"}[entry["kind"]] if include_kind else ""
+    urgent = "【急件】" if entry.get("priority") == "urgent" else ""
     if "elapsed_seconds" not in entry:
-        return f"{kind}等待槽位"
-    summary = f"{kind}已執行 {_duration(entry['elapsed_seconds'])}"
+        return f"{urgent}{kind}等待槽位"
+    summary = f"{urgent}{kind}已執行 {_duration(entry['elapsed_seconds'])}"
     if entry.get("median_seconds") is not None:
         summary += f"（平常約 {_duration(entry['median_seconds'])}）"
     return summary
@@ -62,6 +102,11 @@ def activity_summary(entry, *, include_kind=True):
 
 def integration_progress_details(progress, verification=None):
     details = [f"批次 {progress['batch_id']}", f"PID {progress.get('pid') or '未知'}"]
+    is_urgent = (progress.get("priority") == "urgent") or (
+        isinstance(verification, dict) and verification.get("priority") == "urgent"
+    )
+    if is_urgent:
+        details.insert(0, "急件")
     try:
         elapsed = max(0, time.time() - datetime.fromisoformat(progress["started_at"]).timestamp())
     except (KeyError, TypeError, ValueError, OSError, OverflowError):
@@ -151,7 +196,8 @@ def _next_seq(directory: Path) -> int:
 
 
 def _reap_locked(directory: Path) -> Tuple[List[Tuple[Path, dict]], List[Tuple[Path, dict]]]:
-    """在持有 queue.lock 時回收已結束程序的槽位與排隊檔，回傳依序排列的 (slots, waiters)。"""
+    """在持有 queue.lock 時回收已結束程序的槽位與排隊檔，回傳依序排列的 (slots, waiters)。
+    waiters 依 (urgent 優先, seq 遞增) 排序，同級維持 FIFO；不動執行中的 slots。"""
     slots: List[Tuple[Path, dict]] = []
     waiters: List[Tuple[Path, dict]] = []
     for pattern, bucket in (("slot-*.json", slots), ("wait-*.json", waiters)):
@@ -161,6 +207,7 @@ def _reap_locked(directory: Path) -> Tuple[List[Tuple[Path, dict]], List[Tuple[P
                 path.unlink(missing_ok=True)
                 continue
             bucket.append((path, entry))
+    waiters.sort(key=lambda item: (-PRIORITY_RANK.get(item[1].get("priority"), 0), item[1].get("seq", 0), item[0].name))
     return slots, waiters
 
 
@@ -169,12 +216,13 @@ def _format_ahead(entries: List[dict]) -> str:
     for entry in entries[:5]:
         pid = entry.get("pid")
         label = (entry.get("label") or "").strip()
+        urgent = "[急件]" if entry.get("priority") == "urgent" else ""
         if label and label != f"PID {pid}":
-            parts.append(f"{label} (PID {pid})")
+            parts.append(f"{urgent}{label} (PID {pid})")
         elif pid:
-            parts.append(f"PID {pid}")
+            parts.append(f"{urgent}PID {pid}")
         elif label:
-            parts.append(label)
+            parts.append(f"{urgent}{label}")
     text = "、".join(parts)
     if len(entries) > 5:
         text += f"…等 {len(entries)} 個"
@@ -237,14 +285,54 @@ def matching_verifications(control_root, thread, *, request_abort=False):
     return matches
 
 
+def update_queued_priority(
+    control_root,
+    thread,
+    priority: str,
+    *,
+    dispatch_id: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> dict:
+    """在排隊鎖內原地調整等待中驗證項目的優先序；不中斷執行中槽位。"""
+    level = normalize_priority(priority)
+    directory = slots_dir(control_root)
+    if not directory.is_dir():
+        return {"updated": [], "running": []}
+    thread_key = _path_key(thread)
+    updated: List[dict] = []
+    running: List[dict] = []
+    with _queue_lock(directory):
+        slots, waiters = _reap_locked(directory)
+        for _, entry in slots:
+            if entry.get("thread") != thread_key or entry.get("finished"):
+                continue
+            if dispatch_id and entry.get("dispatch_id") != dispatch_id:
+                continue
+            running.append(entry)
+        for path, entry in waiters:
+            if entry.get("thread") != thread_key or entry.get("finished"):
+                continue
+            if dispatch_id and entry.get("dispatch_id") != dispatch_id:
+                continue
+            new_entry = {**entry, "priority": level}
+            if reason is not None:
+                new_entry["priority_reason"] = reason
+            _write_entry(path, new_entry)
+            updated.append(new_entry)
+    return {"updated": updated, "running": running}
+
+
 class Verification:
     """One full check or baseline batch, with a timeout budget shared by its commands."""
 
-    def __init__(self, control_root, workspace, kind, timeout_seconds, *, thread=None, dispatch_id=None, batch_id=None):
+    def __init__(self, control_root, workspace, kind, timeout_seconds, *, thread=None, dispatch_id=None,
+                 batch_id=None, priority="normal"):
         self.control_root = control_root
         self.timeout_seconds = timeout_seconds
+        self.priority = normalize_priority(priority)
         self.identity = {"batch_id": batch_id or uuid.uuid4().hex, "workspace": _path_key(workspace), "kind": kind,
-                         "thread": _path_key(thread) if thread else None, "dispatch_id": dispatch_id}
+                         "thread": _path_key(thread) if thread else None, "dispatch_id": dispatch_id,
+                         "priority": self.priority}
         self.status = None
         self.run_start = None
         self.wait_seconds = None
@@ -326,11 +414,13 @@ def acquire_slot(
     output: Optional[Callable[[str], None]] = None,
     dirname: str = SLOTS_DIRNAME,
     verification: Optional[Verification] = None,
+    priority: str = "normal",
 ):
-    """取得跨分派驗證槽位（嚴格 FIFO），離開（含例外／KeyboardInterrupt／SystemExit）時必釋放。"""
+    """取得跨分派驗證槽位（支援 normal／urgent 優先序，同級 FIFO），離開（含例外／KeyboardInterrupt／SystemExit）時必釋放。"""
     control_root = Path(control_root).resolve()
     directory = slots_dir(control_root, dirname=dirname)
     effective_limit = _normalize_limit(control_root, limit)
+    effective_priority = verification.priority if verification is not None else normalize_priority(priority)
     emit = output or (lambda msg: print(msg, flush=True))
 
     if stop_check is not None and stop_check():
@@ -350,6 +440,7 @@ def acquire_slot(
             "pid": pid,
             "pid_started": started,
             "label": label or control_root.name,
+            "priority": effective_priority,
             "enqueued_at": jobs.now_str(),
             "enqueued_ts": time.time(),
             **(verification.identity if verification else {}),
@@ -359,6 +450,7 @@ def acquire_slot(
     try:
         last_report: Optional[float] = None
         last_pos: Optional[int] = None
+        last_priority: Optional[str] = None
         waited = False
         started_at = ""
         while True:
@@ -369,6 +461,7 @@ def acquire_slot(
             pos = 0
             ahead_text = ""
             active_count = 0
+            cur_priority = effective_priority
             with _queue_lock(directory):
                 slots, waiters = _reap_locked(directory)
                 wait_paths = [p for p, _ in waiters]
@@ -377,6 +470,10 @@ def acquire_slot(
                     slots, waiters = _reap_locked(directory)
                     wait_paths = [p for p, _ in waiters]
                 entry = _read_entry(wait_path) or entry
+                cur_priority = entry.get("priority") or "normal"
+                if verification:
+                    verification.priority = cur_priority
+                    verification.identity["priority"] = cur_priority
                 if verification and entry.get("abort_check"):
                     verification.status = "aborted"
                     raise CheckStopped("驗證被主持方中止，已退出排隊。")
@@ -399,15 +496,19 @@ def acquire_slot(
 
             if acquired:
                 prefix = "已取得驗證槽位，開始驗證" if waited else "開始驗證"
-                emit(f"{prefix}（{started_at}；槽位 {active_count}/{effective_limit}）")
+                priority_tag = "急件；" if cur_priority == "urgent" else ""
+                emit(f"{prefix}（{priority_tag}{started_at}；槽位 {active_count}/{effective_limit}）")
                 break
 
             waited = True
             now_mono = time.monotonic()
-            if last_report is None or pos != last_pos or (now_mono - last_report) >= report_interval:
-                emit(f"等待驗證中（第 {pos} 位，前面：{ahead_text or '其他程序'}）")
+            if (last_report is None or pos != last_pos or cur_priority != last_priority
+                    or (now_mono - last_report) >= report_interval):
+                priority_tag = "急件，" if cur_priority == "urgent" else ""
+                emit(f"等待驗證中（{priority_tag}第 {pos} 位，前面：{ahead_text or '其他程序'}）")
                 last_report = now_mono
                 last_pos = pos
+                last_priority = cur_priority
             time.sleep(poll_interval)
 
         yield {
