@@ -15,13 +15,15 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agoralib import cli, config, jobs, parties, prune, quota, quota_hook, sandbox, shares, snapshot  # noqa: E402
+from agoralib import cli, config, consent, jobs, parties, prune, quota, quota_hook, report, sandbox, shares, snapshot  # noqa: E402
 from agoralib.parties import HUMAN, canonical  # noqa: E402
 
-# 測試不能動到使用者真正的「無法使用」標記（~/.agora/blocked.json）
+# 測試不能動到使用者真正的「無法使用」標記（~/.agora/blocked.json）與回報／同意紀錄
 _TEST_HOME = Path(tempfile.mkdtemp())
 quota.BLOCKED_FILE = _TEST_HOME / "blocked.json"
 cli.INSTALL_WRITES = _TEST_HOME / "install_writes.jsonl"
+os.environ[report.HISTORY_ENV] = str(_TEST_HOME / "report_history.json")
+os.environ[consent.STORE_ENV] = str(_TEST_HOME / "consents.json")
 os.environ.pop(parties.NESTED_ENV, None)
 os.environ.pop(parties.LOCKED_ENV, None)
 # The suite also runs inside an Agora task. Its temporary projects must not

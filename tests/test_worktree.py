@@ -12,7 +12,7 @@ import venv
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import cli, config, parties, prune, snapshot, worktree
+from agoralib import cli, config, consent, parties, prune, report, snapshot, worktree
 
 
 class TestGitEnvironment(unittest.TestCase):
@@ -90,6 +90,10 @@ class WorktreeTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
+        self._agora_home_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._agora_home_tmp.cleanup)
+        os.environ[report.HISTORY_ENV] = str(Path(self._agora_home_tmp.name).resolve() / "report_history.json")
+        os.environ[consent.STORE_ENV] = str(Path(self._agora_home_tmp.name).resolve() / "consents.json")
         worktree.git(self.root, "init", "-b", "main")
         worktree.git(self.root, "config", "user.email", "test@localhost")
         worktree.git(self.root, "config", "user.name", "Test")

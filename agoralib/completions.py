@@ -54,7 +54,12 @@ def event(thread, kind, record, topic=""):
             **{k: record.get(k) for k in ("dispatch_id", "job_id", "worker", "kind", "status", "branch",
                                          "commit_sha", "commit_status", "error", "blocked_reason",
                                          "check_result", "check_failure_summary", "baseline_comparison",
+                                         "baseline_classification", "report_draft",
+                                         "finalize_id", "finalize_passed",
                                          "merge_record", "cleanup_record", "targeted_test_offered")}}
+    if item["baseline_classification"] is None and item.get("baseline_comparison"):
+        from agoralib import baseline
+        item["baseline_classification"] = baseline.classification_summary(item["baseline_comparison"])
     if kind == "relay":
         from agoralib import targeted
         dispatch_dir = None
@@ -177,22 +182,39 @@ def one_line(value):
 
 
 def describe(item):
-    from agoralib import baseline, checksummary
+    from agoralib import baseline, checksummary, merge
     kind = "分派" if item["type"] == "relay" else "討論"
     identity = item.get("dispatch_id") or item.get("job_id") or item["id"][:12]
     status = item["status"]
     check_failure = checksummary.is_check_failure(item)
-    status_display = checksummary.format_check_failure_message(item) if check_failure else status
+    finalize_committed = (
+        status == "done"
+        and item.get("commit_status") == "committed"
+        and bool(item.get("commit_sha"))
+        and bool(item.get("finalize_passed") or item.get("finalize_id"))
+    )
+    status_display = (
+        "已提交（finalize 重驗通過）" if finalize_committed
+        else checksummary.format_check_failure_message(item) if check_failure
+        else status
+    )
     check_result = item.get("check_result")
     merge_rec = item.get("merge_record") or {}
     merge_progress = merge_rec.get("check_in_progress")
+    merge_interrupted = bool(merge_progress) and merge.integration_check_liveness(merge_progress) is False
     baseline_result = (item.get("baseline_comparison") or {}).get("verification")
     check_summary = checkqueue.interruption_summary(check_result)
-    merge_summary = (f"整合驗證進行中（{checkqueue.integration_progress_details(merge_progress)}）"
-                     if merge_progress else checkqueue.interruption_summary(merge_rec.get("check_result")))
+    if merge_interrupted:
+        merge_summary = f"整合驗證程序已中斷（未完成），請重跑：agora merge {item['thread']} --dispatch-id {identity}"
+    elif merge_progress:
+        merge_summary = f"整合驗證進行中（{checkqueue.integration_progress_details(merge_progress)}）"
+    else:
+        merge_summary = checkqueue.interruption_summary(merge_rec.get("check_result"))
     thread_arg = f'\"{item["thread"]}\" --dispatch-id {identity}'
     if check_summary or checkqueue.interruption_summary(baseline_result):
         next_step = f"重新執行 agora finalize {thread_arg}"
+    elif merge_interrupted:
+        next_step = f"重新執行 agora merge {thread_arg}"
     elif merge_progress:
         next_step = f'查看 agora status "{item["thread"]}"'
     elif merge_summary:
@@ -229,8 +251,15 @@ def describe(item):
     outcomes = "｜".join(summary for summary in (check_summary, merge_summary)
                         if summary and summary not in (error or ""))
     targeted_summary = (item.get("targeted_test") or {}).get("summary")
+    report_draft = item.get("report_draft") if isinstance(item.get("report_draft"), dict) else None
+    draft_note = (
+        f"已起草問題回報 {report_draft['id']}：agora report show {report_draft['id']}"
+        if report_draft and report_draft.get("id") else ""
+    )
+    baseline_text = baseline.describe(item) if (item.get("baseline_comparison") or item.get("baseline_classification")) else ""
     return one_line(f"{kind} {item['thread']} / {identity}｜{item.get('topic') or ''}｜{status_display}｜{details}"
                     + (f"｜{error}" if error else "") + (f"｜{outcomes}" if outcomes else "")
                     + (f"｜{targeted_summary}" if targeted_summary else "")
+                    + (f"｜{draft_note}" if draft_note else "")
                     + f"｜下一步：{next_step}"
-                    + ("｜" + baseline.describe(item) if item.get("baseline_comparison") else ""))
+                    + (f"｜{baseline_text}" if baseline_text else ""))

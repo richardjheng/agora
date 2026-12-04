@@ -38,8 +38,8 @@ RECORD_ENV = "AGORA_CHECK_RECORD"
 INTEGRATION_CHECK_ENV = "AGORA_INTEGRATION_CHECK"
 FIELDS = ("dispatch_id", "source_branch", "base_sha", "branch", "branch_naming_version", "initial_worker",
           "worktree", "control_root", "manifest", "commit_message", "check_result", "check_failure_summary",
-          "commit_sha", "commit_status", "environment_status", "baseline_comparison", "preexisting_approval",
-          "merge_record", "cleanup_record")
+          "commit_sha", "commit_status", "environment_status", "baseline_comparison", "baseline_classification",
+          "preexisting_approval", "merge_record", "cleanup_record", "report_draft")
 AI_BRANCH_PREFIX = {"claude": "claude", "codex": "codex", "antigravity": "agy", "agy": "agy"}
 BRANCH_PREFIXES = ("claude", "codex", "agy")
 BRANCH_NAMING_VERSION = 2
@@ -150,6 +150,8 @@ def extend_scope(meta, values, reason, by, at=""):
     meta.pop("check_failure_summary", None)
     meta.pop("preexisting_approval", None)
     meta.pop("baseline_comparison", None)
+    meta.pop("baseline_classification", None)
+    meta.pop("report_draft", None)
     meta["commit_status"] = "pending"
     return added
 
@@ -711,7 +713,9 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
     previous_comparison = meta.get("baseline_comparison")
     meta.pop("preexisting_approval", None)
     meta.pop("baseline_comparison", None)
+    meta.pop("baseline_classification", None)
     meta.pop("check_failure_summary", None)
+    meta.pop("report_draft", None)
     meta.update(commit_status="checking", checked_tree=tree)
     save(meta)
     result = run_check(meta)
@@ -727,9 +731,13 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         summary = checksummary.from_check_result(meta, result)
         if summary is not None:
             meta["check_failure_summary"] = summary
+        meta["baseline_classification"] = baseline.classification_summary(pending=True)
     save(meta)
     if result.get("exit_code") != 0:
         meta["baseline_comparison"] = baseline.compare(meta, result, can_commit)
+        meta["baseline_classification"] = baseline.classification_summary(meta["baseline_comparison"])
+        if meta["baseline_comparison"].get("report_draft"):
+            meta["report_draft"] = meta["baseline_comparison"]["report_draft"]
         all_preexisting = baseline.eligible(meta["baseline_comparison"])
         meta["commit_status"] = "check_failed_preexisting" if all_preexisting else "check_failed"
         save(meta)

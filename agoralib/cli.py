@@ -25,9 +25,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -36,7 +37,7 @@ try:
 except ImportError:  # Python 3.9 and 3.10
     tomllib = None
 
-from agoralib import __version__, checkqueue, checksummary, completions, config, jobs, merge, models, prune, quota, routing, sandbox, shares, snapshot, targeted, worktree
+from agoralib import __version__, checkqueue, checksummary, completions, config, consent, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, worktree
 from agoralib import baseline as failure_baseline
 from agoralib.parties import (AGORA_ROOT as AGORA_ROOT_DIR, AI_PARTIES, CALLERS, HUMAN, NAMES,
                               LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical,
@@ -360,6 +361,167 @@ def guard_network():
         sys.exit(str(exc))
 
 
+def is_agora_or_dispatch_env(ws: Optional["Workspace"] = None) -> bool:
+    """是否處於 Agora 呼叫（AGORA_INVOKED=1）或分派 worktree／背景環境。"""
+    if (
+        os.getenv(NESTED_ENV)
+        or os.getenv(worktree.DISPATCH_ENV)
+        or os.getenv(worktree.MANIFEST_ENV)
+        or os.getenv(worktree.WORK_ENV)
+        or os.getenv(jobs.JOB_ENV)
+    ):
+        return True
+    if ws is not None:
+        try:
+            if ws.root.resolve() != ws.control_root.resolve():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def guard_user_only(action: str, ws: Optional["Workspace"] = None):
+    """僅允許使用者本人於一般環境執行（AGORA_INVOKED=1 或分派環境一律拒絕）。"""
+    if is_agora_or_dispatch_env(ws):
+        sys.exit(f"只有使用者本人可以執行 {action}；AI 透過 Agora 或在分派環境執行時禁止操作。")
+
+
+def report_draft_summary(draft: Optional[dict]) -> Optional[dict]:
+    """將 report.create_draft 回傳結果轉為共用欄位 report_draft 格式。"""
+    if not isinstance(draft, dict) or not draft.get("id"):
+        return None
+    meta = draft.get("meta") if isinstance(draft.get("meta"), dict) else {}
+    draft_path = draft.get("draft_path") or (str(Path(draft["dir"]) / "draft.md") if draft.get("dir") else None)
+    if draft_path:
+        try:
+            draft_path = str(Path(draft_path).resolve())
+        except OSError:
+            draft_path = str(draft_path)
+    code = meta.get("code") or draft.get("code") or report.CODE_GENERIC_DEFECT
+    title = draft.get("title") or f"[{code}] {meta.get('operation') or 'unknown'} 問題回報"
+    return {
+        "id": str(draft["id"]),
+        "code": str(code),
+        "title": str(title),
+        "path": draft_path,
+    }
+
+
+def record_report_event(
+    workspace: Path,
+    event: dict,
+    *,
+    context: Optional[dict] = None,
+    thread: Optional[Path] = None,
+    topic: Optional[str] = None,
+) -> Optional[dict]:
+    """呼叫 report.process_event 起草或記錄事件；起草本身失敗時絕不影響原流程與結束碼。"""
+    try:
+        ws_path = Path(workspace)
+        control_root = config.resolve_control_root(ws_path)
+        extra_ctx = dict(context or {})
+        workspaces = [str(control_root)]
+        if str(ws_path) not in workspaces:
+            workspaces.append(str(ws_path))
+        if extra_ctx.get("workspaces"):
+            for item in extra_ctx["workspaces"]:
+                if str(item) not in workspaces:
+                    workspaces.append(str(item))
+        extra_ctx["workspaces"] = workspaces
+        if thread is not None:
+            extra_ctx.setdefault("thread_id", Path(thread).name)
+            if topic is None:
+                try:
+                    topic = load_state(Path(thread)).get("topic")
+                except Exception:
+                    topic = None
+        if topic:
+            extra_ctx.setdefault("thread_title", topic)
+        outcome = report.process_event(control_root, event, context=extra_ctx)
+        if outcome.get("action") == "draft":
+            summary = report_draft_summary(outcome.get("draft"))
+            if summary:
+                print(
+                    f"已起草問題回報 {summary['id']}：agora report show {summary['id']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return summary
+    except Exception as exc:
+        try:
+            print(f"⚠️ 問題回報起草失敗（不影響原錯誤處理）：{exc}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
+    return None
+
+
+def _call_error_event(ws: "Workspace", party: str, operation: str, err: BaseException, *, work: bool = False) -> dict:
+    if isinstance(err, CallError):
+        perms = _permissions_configured(ws, party, err, work=work)
+        kind = err.kind or ("denied" if err.denied else "unknown")
+        ev = {
+            "type": "call_error",
+            "operation": operation,
+            "error": err,
+            "permissions_configured": perms,
+            "summary": f"呼叫 {NAMES.get(party, party)} CLI 失敗（operation={operation}，kind={kind}）。",
+            "feature": f"call:{party}:{operation}:{kind}",
+            "evidence": {"party": party, "error": err},
+        }
+        if err.kind:
+            ev["kind"] = err.kind
+        return ev
+    if isinstance(err, subprocess.TimeoutExpired):
+        return {"type": "call_error", "kind": "timeout", "operation": operation, "error": err}
+    return {
+        "type": "call_error",
+        "kind": "unknown",
+        "operation": operation,
+        "error": err,
+        "summary": f"呼叫 {NAMES.get(party, party)} CLI 失敗（{type(err).__name__}）。",
+        "feature": f"call:{party}:{operation}:{type(err).__name__}",
+        "evidence": {"party": party, "error": err},
+    }
+
+
+def _finalize_failure_event(thread: Path, meta: Optional[dict], exc: BaseException) -> dict:
+    if stop_requested(thread):
+        return {"operation": "finalize", "kind": "cancelled", "status": "failed", "error": exc}
+    if isinstance(meta, dict) and meta.get("commit_status") in ("check_failed", "check_failed_preexisting"):
+        cr = meta.get("check_result")
+        if isinstance(cr, dict) and isinstance(cr.get("exit_code"), int) and not isinstance(cr.get("exit_code"), bool) and cr["exit_code"] != 0:
+            return {"operation": "finalize", "kind": "project_test_failed", "status": "failed", "error": exc}
+    return {
+        "type": "finalize_failed",
+        "operation": "finalize",
+        "status": "failed",
+        "error": exc,
+        "summary": f"finalize 收尾流程失敗（{type(exc).__name__}）。",
+        "feature": f"finalize:{type(exc).__name__}",
+        "evidence": {"error": str(exc)},
+    }
+
+
+def _permissions_configured(ws: "Workspace", party: str, err: CallError, *, work: bool = False) -> bool:
+    """判斷 denied / sandbox 錯誤是否屬於「權限已設定仍被拒」之疑似 Agora 缺陷。"""
+    diag = err.diagnostics if isinstance(getattr(err, "diagnostics", None), dict) else {}
+    if diag.get("permissions_configured") is not None:
+        return bool(diag["permissions_configured"])
+    if not work:
+        return False
+    denials = err.denials if isinstance(getattr(err, "denials", None), list) else []
+    external_only = {"read_url", "execute_url", "web_search", "mcp"}
+    if denials and all(denial_kind(d.get("action")) in external_only for d in denials if isinstance(d, dict)):
+        return False
+    if party == "antigravity":
+        return not missing_agy_commands(agora_cmd())
+    if party == "claude":
+        return True
+    if party == "codex":
+        return True
+    return False
+
+
 def remember_session(state: dict, party: str, session_id: Optional[str], external: bool = False,
                      opts: Optional[dict] = None):
     """記下 Agora 在各 CLI 開過的對話，清理討論串時一併刪除（external：使用者帶進來的對話，不刪）。
@@ -532,6 +694,7 @@ def invoke(ws: Workspace, thread: Path, party: str, upto: Optional[int] = None) 
                 continue
             add_system_note(thread, f"⚠️ 呼叫 {NAMES[party]} 失敗：{e}")
             save(lambda fresh: None)
+            record_report_event(ws.control_root, _call_error_event(ws, party, "send", e, work=False), thread=thread)
             raise CallFailed(f"呼叫 {NAMES[party]} 失敗：{e}")
     live.close()
     after = git_status(ws.root)
@@ -808,6 +971,7 @@ def cmd_summarize(ws: Workspace, args):
             state = load_state(thread)
             remember_session(state, party, getattr(e, "session_id", None), opts=opts)
             save_state(thread, state)
+        record_report_event(ws.control_root, _call_error_event(ws, party, "summarize", e, work=False), thread=thread)
         sys.exit(f"{NAMES[party]} 產出總結失敗：{e}")
     live.close()
     usage_entry = shares.record_call(ws.root, party, thread.name, "summary", opts["_stats"], True)
@@ -1293,7 +1457,9 @@ def _cmd_resume_locked(ws: Workspace, args):
                     meta.pop("error", None)
             meta.pop("preexisting_approval", None)
             meta.pop("baseline_comparison", None)
+            meta.pop("baseline_classification", None)
             meta.pop("check_failure_summary", None)
+            meta.pop("report_draft", None)
             meta["worker"] = worker
             cleared_stop = record_stop_clearance(meta, control, "resume")
             worktree.save(meta)  # Save scope_extensions & stop_clearances before clearing stop_requested.
@@ -1327,7 +1493,7 @@ def _cmd_resume_locked(ws: Workspace, args):
                 "session_continued": bool(resumed_session_id),
             }
             resumed_relay = {**relay}
-            for stale_key in ("finalize_id", "finalize_previous_pid", "finalize_previous_pid_started"):
+            for stale_key in ("finalize_id", "finalize_passed", "finalize_previous_pid", "finalize_previous_pid_started"):
                 resumed_relay.pop(stale_key, None)
             resumed_relay.update({
                 "from": owner,
@@ -1532,6 +1698,19 @@ def _cmd_assign_locked(ws: Workspace, args):
             build_outputs=cfg.get("build_outputs"),
         )
     except (worktree.WorktreeError, OSError, subprocess.SubprocessError) as exc:
+        record_report_event(
+            ws.control_root,
+            {
+                "type": "worktree_failed",
+                "operation": "worktree",
+                "status": "failed",
+                "error": exc,
+                "summary": f"建立隔離分派 worktree 失敗（{type(exc).__name__}）。",
+                "feature": f"worktree_prepare:{type(exc).__name__}",
+                "evidence": {"error": str(exc)},
+            },
+            thread=thread,
+        )
         sys.exit(f"無法建立隔離分派：{exc}；已建立的資源保留，不自動覆蓋或刪除。")
     task["commands"] = commands
     task.update(worker=worker, started=now_str())
@@ -1611,11 +1790,13 @@ def _cmd_assign_locked(ws: Workspace, args):
     print(f"查詢：{agora_cmd()} status {thread.name} --wait 540")
 
 
-def finish_finalize(thread: Path, relay: dict, meta: dict, error=None):
+def finish_finalize(thread: Path, relay: dict, meta: dict, error=None, *, finalize_passed: bool = False):
     """Update this dispatch without replacing a newer assignment's relay."""
     result = {**relay, **{k: meta.get(k) for k in worktree.FIELDS},
               "status": ("stopped" if stop_requested(thread) else "failed") if error else "done",
               "error": str(error) if error else None, "updated": now_str(), "waiting_until": None}
+    if finalize_passed and not error and meta.get("commit_status") == "committed" and meta.get("commit_sha"):
+        result["finalize_passed"] = True
     if "finalize_previous_pid" in relay:
         result.update(pid=relay["finalize_previous_pid"], pid_started=relay.get("finalize_previous_pid_started"))
     with thread_lock(thread, wait=WORKER_LOCK_WAIT):
@@ -1628,17 +1809,23 @@ def finish_finalize(thread: Path, relay: dict, meta: dict, error=None):
         archive_relay(thread, result)
         completions.archive(thread, "relay", result, state.get("topic", ""))
     detail = str(error) if error else f"branch：{meta['branch']}；commit：{meta.get('commit_sha') or meta.get('commit_status')}"
-    summary = failure_baseline.describe(meta)
+    summary = failure_baseline.describe({**meta, "thread": str(thread)})
     if summary and not error:
         detail += "\n" + summary
     append_progress(thread, "finalize", f"分派：{meta['dispatch_id']}；{detail}")
     if error:
         if checksummary.is_check_failure(result):
-            add_system_note(thread, f"⚠️ {checksummary.format_check_failure_message(result)}")
+            msg = f"⚠️ {checksummary.format_check_failure_message(result)}"
+            if failure_baseline.all_flaky(result):
+                msg += "\n" + failure_baseline.flaky_hint({**result, "thread": str(thread)})
+            add_system_note(thread, msg)
         elif isinstance(result.get("check_failure_summary"), dict):
             s = result["check_failure_summary"]
             log_part = f"（紀錄：{s['log']}）" if s.get("log") else ""
-            add_system_note(thread, f"⚠️ {s.get('text') or '完整驗證失敗'}{log_part}")
+            msg = f"⚠️ {s.get('text') or '完整驗證失敗'}{log_part}"
+            if failure_baseline.all_flaky(result):
+                msg += "\n" + failure_baseline.flaky_hint({**result, "thread": str(thread)})
+            add_system_note(thread, msg)
     tt = targeted.dispatch_test_summary(result)
     if tt and tt.get("summary"):
         add_system_note(thread, tt["summary"])
@@ -1655,7 +1842,9 @@ def cmd_finalize(ws: Workspace, args):
         sys.exit("--reason 必須搭配 --accept-preexisting")
     thread = ws.resolve_thread(args.thread)
     started = False
+    recovered_commit = False
     relay = None
+    meta = None
     try:
         # Serialize setup with assign, but release both locks throughout the check.
         # recall can then write a NEW stop request while checks run or queue.
@@ -1664,8 +1853,13 @@ def cmd_finalize(ws: Workspace, args):
             key, meta, relay, latest = load_recovery_target(ws, thread, state, getattr(args, "dispatch_id", None))
             # A recorded commit is already complete; do not rerun checks or Git.
             if meta.get("commit_status") == "committed" and meta.get("commit_sha"):
+                was_non_done = relay.get("status") != "done"
                 relay = {**meta, **relay, **{k: meta.get(k) for k in worktree.FIELDS}}
-                relay.setdefault("finalize_id", "committed-" + meta["commit_sha"])
+                if was_non_done:
+                    relay["finalize_id"] = "committed-" + meta["commit_sha"]
+                    recovered_commit = True
+                else:
+                    relay.setdefault("finalize_id", "committed-" + meta["commit_sha"])
             else:
                 try:
                     verify_recovery_inactive(state, relay, latest, meta)
@@ -1690,6 +1884,7 @@ def cmd_finalize(ws: Workspace, args):
                          "finalize_previous_pid_started": relay.get("pid_started"),
                          "pid": os.getpid(), "pid_started": jobs.pid_started(os.getpid()),
                          "updated": now_str(), "error": None}
+                relay.pop("finalize_passed", None)
                 state["finalizer"] = relay
                 if latest.get("dispatch_id") == key:
                     state["relay"] = relay
@@ -1700,8 +1895,21 @@ def cmd_finalize(ws: Workspace, args):
             meta = worktree.finalize(meta, run_task_check, lambda: not stop_requested(thread),
                                     accept_preexisting=accept, reason=reason,
                                     sender=getattr(args, "sender", None) or relay.get("from") or HUMAN)
-        finish_finalize(thread, relay, meta)
+        finish_finalize(thread, relay, meta, finalize_passed=started or recovered_commit)
     except (worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        draft_info = (meta or {}).get("report_draft") if isinstance(meta, dict) else None
+        if not draft_info:
+            draft_info = record_report_event(
+                ws.control_root,
+                _finalize_failure_event(thread, meta if isinstance(meta, dict) else None, exc),
+                thread=thread,
+            )
+            if draft_info and isinstance(meta, dict) and meta.get("manifest"):
+                try:
+                    meta["report_draft"] = draft_info
+                    worktree.save(meta)
+                except Exception:
+                    pass
         if started:
             finish_finalize(thread, relay, meta, exc)
         else:
@@ -2015,7 +2223,29 @@ def cmd_work(ws: Workspace, args):
             worktree.setup_environment(task)
             update_relay(thread, environment_status=task["environment_status"])
         except (worktree.WorktreeError, OSError, subprocess.SubprocessError) as exc:
-            update_relay(thread, status="failed", error=str(exc), environment_status="failed")
+            draft_info = record_report_event(
+                ws.control_root,
+                {
+                    "type": "worktree_failed",
+                    "operation": "worktree",
+                    "status": "failed",
+                    "error": exc,
+                    "summary": f"隔離環境建立或驗證失敗（{type(exc).__name__}）。",
+                    "feature": f"worktree_setup:{type(exc).__name__}",
+                    "evidence": {"error": str(exc)},
+                },
+                thread=thread,
+            )
+            extra_fields = {}
+            if draft_info:
+                extra_fields["report_draft"] = draft_info
+                if isinstance(task, dict) and task.get("manifest"):
+                    try:
+                        task["report_draft"] = draft_info
+                        worktree.save(task)
+                    except Exception:
+                        pass
+            update_relay(thread, status="failed", error=str(exc), environment_status="failed", **extra_fields)
             append_progress(thread, "隔離環境建立或驗證失敗", str(exc) + "；資源保留，不降級驗證。")
             return
 
@@ -2238,7 +2468,17 @@ def cmd_work(ws: Workspace, args):
                     denial_retries += 1
                     denial_note = denial_note_for(e.denials)
                     continue
-            update_relay(thread, status="failed", error=str(e)[:500])
+            draft_info = record_report_event(ws.control_root, _call_error_event(ws, worker, "work", e, work=True), thread=thread)
+            extra_fields = {}
+            if draft_info:
+                extra_fields["report_draft"] = draft_info
+                if isinstance(task, dict) and task.get("manifest"):
+                    try:
+                        task["report_draft"] = draft_info
+                        worktree.save(task)
+                    except Exception:
+                        pass
+            update_relay(thread, status="failed", error=str(e)[:500], **extra_fields)
             return
         live.close()
         guard_config(ws.control_root, config_before, thread, worker)
@@ -2297,16 +2537,26 @@ def cmd_work(ws: Workspace, args):
                     task.update(error=str(exc))
                     if task.get("commit_status") not in ("check_failed", "check_failed_preexisting"):
                         task["commit_status"] = "failed"
+                    if not task.get("report_draft"):
+                        draft_info = record_report_event(ws.control_root, _finalize_failure_event(thread, task, exc), thread=thread)
+                        if draft_info:
+                            task["report_draft"] = draft_info
                     worktree.save(task)
                     relay = update_relay(thread, status="stopped" if stop_requested(thread) else "failed", error=str(exc),
                                          **{k: task.get(k) for k in worktree.FIELDS})
                     append_progress(thread, "驗證或提交未完成，成果保留", str(exc))
                     if checksummary.is_check_failure(relay):
-                        add_system_note(thread, f"⚠️ {checksummary.format_check_failure_message(relay)}")
+                        msg = f"⚠️ {checksummary.format_check_failure_message(relay)}"
+                        if failure_baseline.all_flaky(relay):
+                            msg += "\n" + failure_baseline.flaky_hint({**relay, "thread": str(thread)})
+                        add_system_note(thread, msg)
                     elif isinstance(relay.get("check_failure_summary"), dict):
                         s = relay["check_failure_summary"]
                         log_part = f"（紀錄：{s['log']}）" if s.get("log") else ""
-                        add_system_note(thread, f"⚠️ {s.get('text') or '完整驗證失敗'}{log_part}")
+                        msg = f"⚠️ {s.get('text') or '完整驗證失敗'}{log_part}"
+                        if failure_baseline.all_flaky(relay):
+                            msg += "\n" + failure_baseline.flaky_hint({**relay, "thread": str(thread)})
+                        add_system_note(thread, msg)
                     if tt and tt.get("summary"):
                         add_system_note(thread, tt["summary"])
                     return
@@ -2415,6 +2665,19 @@ def cmd_status(ws: Workspace, args):
             environment_hint = f"{agora_cmd()} assign {thread.name} --resume {relay['dispatch_id']} --from {sender}"
     integration_checks = merge.integration_checks_in_progress(thread, relay)
     merge_in_progress = integration_checks.get(relay.get("dispatch_id"))
+    live_baseline_classification = relay.get("baseline_classification")
+    if live_baseline_classification is None and relay.get("baseline_comparison"):
+        live_baseline_classification = failure_baseline.classification_summary(relay["baseline_comparison"])
+    if relay.get("status") == "checking" and relay.get("manifest"):
+        try:
+            manifest_bc = completions.read_object(Path(relay["manifest"])).get("baseline_classification")
+            if isinstance(manifest_bc, dict):
+                live_baseline_classification = manifest_bc
+        except (OSError, ValueError):
+            pass
+    relay_view = {**relay, "thread": str(thread)}
+    if live_baseline_classification is not None:
+        relay_view["baseline_classification"] = live_baseline_classification
     check_results = {
         "check": relay.get("check_result"),
         "merge": None if merge_in_progress else (relay.get("merge_record") or {}).get("check_result"),
@@ -2438,7 +2701,7 @@ def cmd_status(ws: Workspace, args):
     )
     targeted_test = targeted.dispatch_test_summary(relay, dispatch_dir=targeted_dir)
     if args.json:
-        print(json.dumps({"status": relay.get("status"), "worker": relay.get("worker"), "alive": alive,
+        status_payload = {"status": relay.get("status"), "worker": relay.get("worker"), "alive": alive,
                           "rounds": relay.get("rounds", 0), "timed_out": timed_out, "timeout_message": timeout_message,
                           "waiting_until": relay.get("waiting_until"), "updated": relay.get("updated"),
                           "started": relay.get("started"), "error": relay.get("error"),
@@ -2451,8 +2714,11 @@ def cmd_status(ws: Workspace, args):
                           "active_verifications": verifications, "verification_results": check_results,
                           "integration_checks_in_progress": integration_checks,
                           "targeted_test": targeted_test,
-                          "failure_summary": failure_baseline.describe({**relay, "thread": str(thread)}),
-                          **relay_model_fields(relay), "exit_code": code}, ensure_ascii=False, indent=2))
+                          "failure_summary": failure_baseline.describe(relay_view),
+                          **relay_model_fields(relay), "exit_code": code}
+        if live_baseline_classification is not None:
+            status_payload["baseline_classification"] = live_baseline_classification
+        print(json.dumps(status_payload, ensure_ascii=False, indent=2))
     else:
         if timeout_message:
             print(timeout_message)
@@ -2467,8 +2733,11 @@ def cmd_status(ws: Workspace, args):
             if verification.get("batch_id") not in merge_batches:
                 print(checkqueue.activity_summary(verification))
         for dispatch_id, progress in integration_checks.items():
-            details = checkqueue.integration_progress_details(progress, queue_by_batch.get(progress["batch_id"]))
-            print(f"整合驗證進行中（分派 {dispatch_id}、{details}）")
+            if merge.integration_check_liveness(progress) is False:
+                print(f"整合驗證程序已中斷（未完成），請重跑：agora merge {thread.name} --dispatch-id {dispatch_id}")
+            else:
+                details = checkqueue.integration_progress_details(progress, queue_by_batch.get(progress["batch_id"]))
+                print(f"整合驗證進行中（分派 {dispatch_id}、{details}）")
         labels = {"check": "完整驗證", "merge": "整合驗證", "baseline": "基準重跑", "manual": "手動驗證"}
         for kind, result in check_results.items():
             summary = checkqueue.interruption_summary(result)
@@ -2487,11 +2756,18 @@ def cmd_status(ws: Workspace, args):
                 print(f"{m_part}{c_part}")
             if checksummary.is_check_failure(relay):
                 print(checksummary.format_check_failure_message(relay))
-            summary = failure_baseline.describe({**relay, "thread": str(thread)})
+            summary = failure_baseline.describe(relay_view)
             if summary:
                 print(summary)
         elif checksummary.is_check_failure(relay):
             print(checksummary.format_check_failure_message(relay))
+        elif live_baseline_classification is not None:
+            summary = failure_baseline.describe(relay_view)
+            if summary:
+                print(summary)
+        rd = relay.get("report_draft")
+        if isinstance(rd, dict) and rd.get("id"):
+            print(f"已起草問題回報 {rd['id']}：agora report show {rd['id']}")
         if targeted_test and targeted_test.get("summary"):
             if targeted_test.get("executed") or not alive or relay.get("status") == "checking":
                 print(targeted_test["summary"])
@@ -3401,6 +3677,293 @@ def cmd_show(ws: Workspace, args):
     print(text)
 
 
+# ───────────────────────── 問題回報與外送同意 ─────────────────────────
+
+def _resolve_report_draft(ws: Workspace, draft_id: str) -> dict:
+    try:
+        return report.load_draft(ws.control_root, draft_id)
+    except FileNotFoundError:
+        pass
+    except ValueError as exc:
+        sys.exit(str(exc))
+    drafts = report.list_drafts(ws.control_root)
+    matches = [d for d in drafts if d["id"].startswith(draft_id)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        sys.exit(f"找到多筆符合前綴「{draft_id}」的草稿：{[d['id'] for d in matches]}")
+    sys.exit(f"找不到問題回報草稿：{draft_id}")
+
+
+def _report_list_item(rec: dict) -> dict:
+    meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+    return {
+        "id": rec["id"],
+        "code": meta.get("code"),
+        "operation": meta.get("operation"),
+        "title": rec.get("title") or "",
+        "status": meta.get("status"),
+        "count": meta.get("count", 1),
+        "created_at": meta.get("created_at"),
+        "path": str(Path(rec["draft_path"]).resolve()),
+    }
+
+
+def cmd_report(ws: Workspace, args):
+    action = args.report_action
+    if action == "list":
+        drafts = report.list_drafts(ws.control_root)
+        items = [_report_list_item(d) for d in drafts]
+        if getattr(args, "json", False):
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+            return
+        if not items:
+            print("目前沒有問題回報草稿。")
+            return
+        for item in items:
+            print(
+                f"{item['id']} | {item['status']} | {item['code']} | {item['operation']}"
+                f" | ×{item['count']} | {item['created_at']} | {item['title']}"
+            )
+        return
+
+    if action == "show":
+        rec = _resolve_report_draft(ws, args.id)
+        meta = rec.get("meta") or {}
+        print(f"草稿 ID：{rec['id']}")
+        print(f"狀態：{meta.get('status')}｜錯誤碼：{meta.get('code')}｜操作：{meta.get('operation')}｜次數：{meta.get('count', 1)}")
+        print(f"建立時間：{meta.get('created_at')}｜路徑：{Path(rec['draft_path']).resolve()}")
+        if meta.get("issue_url"):
+            print(f"已送出網址：{meta['issue_url']}")
+        print("---")
+        print(rec["content"].rstrip("\n"))
+        return
+
+    if action == "edit":
+        rec = _resolve_report_draft(ws, args.id)
+        print(str(Path(rec["draft_path"]).resolve()))
+        return
+
+    if action == "dismiss":
+        rec = _resolve_report_draft(ws, args.id)
+        report.dismiss(ws.control_root, rec["id"])
+        print(f"已略過問題回報草稿：{rec['id']}")
+        return
+
+    if action == "submit":
+        guard_user_only("agora report submit", ws)
+        rec = _resolve_report_draft(ws, args.id)
+        meta = rec.get("meta") or {}
+        comment_target = getattr(args, "comment", None)
+        try:
+            mode, issue_number = report._parse_submit_target(comment_target if comment_target is not None else "new")
+        except ValueError as exc:
+            sys.exit(str(exc))
+
+        target_desc = (
+            f"在 {report.TARGET_REPO}#{issue_number} 補充留言"
+            if mode == "comment"
+            else f"在 {report.TARGET_REPO} 建立新 issue"
+        )
+        draft_path = Path(rec["draft_path"]).resolve()
+        content = draft_path.read_text(encoding="utf-8")
+        title, body = report.parse_draft_markdown(content, fallback_title=rec.get("title") or "")
+
+        print(f"目標：{target_desc}")
+        print(f"草稿：{rec['id']}（{draft_path}）")
+        print("---")
+        print(content.rstrip("\n"))
+        print("---")
+
+        allowed_hashes = [str(meta["build_hash"])] if meta.get("build_hash") else None
+        scan_ctx = report.build_context(ws.control_root, allowed_hashes=allowed_hashes)
+        findings = report.residual_findings(content, scan_ctx)
+        if not findings:
+            findings = report.residual_findings(f"{title}\n{body}", scan_ctx)
+        if findings:
+            print("⛔ 公開稿仍殘留敏感資訊，已拒絕送出：", file=sys.stderr)
+            for item in findings:
+                print(f"  - [{item.get('kind')}] {item.get('detail')}", file=sys.stderr)
+            sys.exit(1)
+
+        code = meta.get("code")
+        if isinstance(code, str) and code.strip():
+            try:
+                existing = report.find_existing(code)
+            except (ValueError, report.ReportSubmitError) as exc:
+                print(f"⚠️ 查詢既有 issue 失敗（略過查重）：{exc}", file=sys.stderr)
+                existing = []
+            if existing and mode == "new":
+                print(f"找到相同錯誤碼（{code}）的既有 issue：")
+                for issue in existing:
+                    num = issue.get("number")
+                    state_label = issue.get("state") or ""
+                    print(f"  - #{num} [{state_label}] {issue.get('title') or ''} ({issue.get('url') or ''})")
+                first_num = existing[0].get("number")
+                if first_num is not None:
+                    print(f"建議改用留言補充：agora report submit {rec['id']} --comment {first_num} --yes")
+
+        if not getattr(args, "yes", False):
+            cmd_hint = f"agora report submit {rec['id']}" + (f" --comment {issue_number}" if mode == "comment" else "") + " --yes"
+            print(f"尚未送出。確認以上全文與目標無誤後，請加上 --yes 送出：{cmd_hint}")
+            return
+
+        try:
+            res = report.submit(rec, target=issue_number if mode == "comment" else "new")
+        except report.ResidualSensitiveDataError as exc:
+            print(f"⛔ {exc}", file=sys.stderr)
+            for item in exc.findings:
+                print(f"  - [{item.get('kind')}] {item.get('detail')}", file=sys.stderr)
+            sys.exit(1)
+        except (report.ReportSubmitError, ValueError) as exc:
+            sys.exit(f"送出問題回報失敗：{exc}")
+
+        if res.get("submitted"):
+            print(f"已送出問題回報：{res.get('url') or ''}")
+        else:
+            reason = "未安裝 gh CLI" if res.get("reason") == "gh_not_found" else "gh 尚未登入"
+            print(f"⚠️ {reason}，草稿已保留。請改用以下預填網址手動送出：")
+            print(res.get("url") or "")
+        return
+
+    sys.exit(f"未知的 report 子指令：{action}")
+
+
+def _flatten_list_args(values, *, split_cjk_comma: bool = False) -> List[str]:
+    items: List[str] = []
+    pattern = r"[,、]" if split_cjk_comma else r","
+    for group in values or []:
+        parts = group if isinstance(group, (list, tuple)) else [group]
+        for raw in parts:
+            for piece in re.split(pattern, str(raw)):
+                text = piece.strip()
+                if text and text not in items:
+                    items.append(text)
+    return items
+
+
+def _parse_consent_expires(raw: str, *, now: Optional[datetime] = None) -> datetime:
+    current = now if now is not None else datetime.now(timezone.utc)
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("--expires 不能為空")
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(d|day|days|天|h|hr|hrs|hour|hours|小時|m|min|mins|minute|minutes|分鐘)?", text, re.I)
+    if m:
+        amount = float(m.group(1))
+        unit = (m.group(2) or "d").lower()
+        if amount <= 0:
+            raise ValueError("--expires 時間或天數必須大於 0")
+        if unit in ("d", "day", "days", "天"):
+            return current + timedelta(days=amount)
+        if unit in ("h", "hr", "hrs", "hour", "hours", "小時"):
+            return current + timedelta(hours=amount)
+        return current + timedelta(minutes=amount)
+    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError as exc:
+        raise ValueError(f"無效的 --expires 格式：{raw!r}（可用天數如 7d／7，或 ISO 8601 時間）") from exc
+    if dt.tzinfo is None:
+        local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            dt = dt.replace(hour=23, minute=59, second=59, tzinfo=local_tz)
+        else:
+            dt = dt.replace(tzinfo=local_tz)
+    dt_utc = dt.astimezone(timezone.utc)
+    if dt_utc <= current:
+        raise ValueError("--expires 必須晚於目前時間")
+    return dt_utc
+
+
+def _format_remaining_duration(expires_at: str, *, now: Optional[datetime] = None) -> str:
+    current = now if now is not None else datetime.now(timezone.utc)
+    iso = expires_at[:-1] + "+00:00" if expires_at.endswith("Z") else expires_at
+    delta = datetime.fromisoformat(iso).astimezone(timezone.utc) - current
+    total_seconds = max(0, int(delta.total_seconds()))
+    days, rem = divmod(total_seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    parts: List[str] = []
+    if days:
+        parts.append(f"{days} 天")
+    if hours:
+        parts.append(f"{hours} 小時")
+    if minutes or not parts:
+        parts.append(f"{minutes} 分鐘" if (minutes or total_seconds >= 60) else "不到 1 分鐘")
+    return " ".join(parts)
+
+
+def cmd_consent(ws: Workspace, args):
+    guard_user_only("agora consent", ws)
+    action = args.consent_action
+    if action == "grant":
+        recipients = [canonical(r) for r in _flatten_list_args(args.to, split_cjk_comma=True)]
+        data_classes = _flatten_list_args(args.data_classes, split_cjk_comma=True)
+        allow_paths = _flatten_list_args(args.allow, split_cjk_comma=False)
+        deny_paths = _flatten_list_args(args.deny, split_cjk_comma=False)
+        granted_by = (getattr(args, "by", None) or NAMES[HUMAN]).strip()
+        try:
+            now = datetime.now(timezone.utc)
+            expires_at = _parse_consent_expires(args.expires, now=now)
+            record = consent.grant(
+                ws.control_root,
+                recipients=recipients,
+                purpose=args.purpose,
+                data_classes=data_classes,
+                allow_paths=allow_paths,
+                deny_paths=deny_paths,
+                granted_by=granted_by,
+                expires_at=expires_at,
+                now=now,
+            )
+        except ValueError as exc:
+            sys.exit(f"建立外送同意紀錄失敗：{exc}")
+        print(f"已建立外送同意紀錄（工作區：{record['workspace']}）。")
+        print(f"效期至：{record['expires_at']}（剩餘 {_format_remaining_duration(record['expires_at'], now=now)}）")
+        summary_line = consent.summary(record, now=now)
+        if summary_line:
+            print(summary_line)
+        return
+
+    if action == "show":
+        record = consent.active(ws.control_root)
+        if getattr(args, "json", False):
+            print(json.dumps(record, ensure_ascii=False, indent=2))
+            return
+        if record is None:
+            print("目前沒有有效的外送同意紀錄。")
+            print(f"預設排除規則：{'、'.join(consent.DEFAULT_DENY_PATHS)}")
+            print("平台審核仍可能拒絕。")
+            return
+        default_set = set(consent.DEFAULT_DENY_PATHS)
+        extra_denies = [p for p in record["deny_paths"] if p not in default_set]
+        print(f"工作區：{record['workspace']}")
+        print(f"接收方：{'、'.join(record['recipients'])}")
+        print(f"用途：{record['purpose']}")
+        print(f"資料類別：{'、'.join(record['data_classes'])}")
+        print(f"允許範圍：{'、'.join(record['allow_paths'])}")
+        print(f"預設排除規則：{'、'.join(consent.DEFAULT_DENY_PATHS)}")
+        if extra_denies:
+            print(f"額外排除規則：{'、'.join(extra_denies)}")
+        print(f"授權人：{record['granted_by']}｜授權時間：{record['granted_at']}")
+        print(f"效期至：{record['expires_at']}（剩餘效期：{_format_remaining_duration(record['expires_at'])}）")
+        print("提醒：平台審核仍可能拒絕；超出範圍請另行取得使用者核准。")
+        return
+
+    if action == "revoke":
+        try:
+            changed = consent.revoke(ws.control_root)
+        except ValueError as exc:
+            sys.exit(f"撤銷外送同意紀錄失敗：{exc}")
+        if changed:
+            print("已撤銷此工作區的外送同意紀錄。")
+        else:
+            print("目前沒有可撤銷的外送同意紀錄。")
+        return
+
+    sys.exit(f"未知的 consent 子指令：{action}")
+
+
 def cmd_quota(ws: Workspace, args):
     if args.unblock:
         quota.main(["--unblock", canonical(args.unblock)])
@@ -3590,6 +4153,22 @@ def activity(ws: Workspace) -> List[dict]:
                               **relay_model_fields(relay)})
             else:
                 update_relay(thread, status="interrupted")
+        integration_checks = merge.integration_checks_in_progress(thread, state.get("relay") or {})
+        for dispatch_id, progress in integration_checks.items():
+            interrupted = merge.integration_check_liveness(progress) is False
+            items.append({
+                "thread": thread.name,
+                "topic": state["topic"],
+                "type": "merge_check",
+                "dispatch_id": dispatch_id,
+                "batch_id": progress.get("batch_id"),
+                "host": progress.get("host"),
+                "pid": progress.get("pid"),
+                "pid_started": progress.get("pid_started"),
+                "started_at": progress.get("started_at"),
+                "status": "interrupted" if interrupted else "checking",
+                "check_interrupted": interrupted,
+            })
     return items
 
 
@@ -3635,6 +4214,12 @@ def cmd_activity(ws: Workspace, args):
             who = f"等待 {NAMES[it['current']]} 回覆（{int((time.time() - it['since']) / 60)} 分鐘）" \
                 if it.get("current") and it.get("since") else "啟動中"
             print(f"💬 {it['thread']}｜{it['topic']}｜{it['kind']}｜{who}")
+        elif it["type"] == "merge_check":
+            if it.get("check_interrupted"):
+                print(f"⚠️ {it['thread']}｜{it['topic']}｜整合驗證程序已中斷（未完成），請重跑：agora merge {it['thread']} --dispatch-id {it['dispatch_id']}")
+            else:
+                details = checkqueue.integration_progress_details(it)
+                print(f"🔍 {it['thread']}｜{it['topic']}｜整合驗證進行中（分派 {it['dispatch_id']}、{details}）")
         else:
             wait = f"，等到 {quota.fmt_time(it['waiting_until'])}" if it.get("waiting_until") else ""
             print(f"🛠 {it['thread']}｜{it['topic']}｜{NAMES[it['worker']]} 接手 {it['status']}{wait}｜已跑 {it['rounds']} 輪"
@@ -4568,10 +5153,61 @@ def main(argv=None):
     p.add_argument("--last", type=int)
     p.set_defaults(func=cmd_show)
 
+    p = sub.add_parser("report", help="檢視、編輯、略過或由使用者確認送出問題回報草稿")
+    rsub = p.add_subparsers(dest="report_action", required=True)
+    rp = rsub.add_parser("list", help="列出本機問題回報草稿")
+    rp.add_argument("--json", action="store_true")
+    rp.set_defaults(func=cmd_report)
+    rp = rsub.add_parser("show", help="顯示草稿摘要與全文")
+    rp.add_argument("id")
+    rp.set_defaults(func=cmd_report)
+    rp = rsub.add_parser("edit", help="印出草稿 draft.md 路徑供使用者編輯")
+    rp.add_argument("id")
+    rp.set_defaults(func=cmd_report)
+    rp = rsub.add_parser("submit", help="預覽並由使用者確認（--yes）送出草稿至 GitHub")
+    rp.add_argument("id")
+    rp.add_argument("--comment", metavar="issue#", help="在既有 issue 編號補充留言，不開新 issue")
+    rp.add_argument("--yes", action="store_true", help="確認已檢視全文無敏感資訊並送出")
+    rp.set_defaults(func=cmd_report)
+    rp = rsub.add_parser("dismiss", help="將草稿標記為已略過")
+    rp.add_argument("id")
+    rp.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("consent", help="管理此工作區的外送同意紀錄（僅限使用者本人操作）")
+    csub = p.add_subparsers(dest="consent_action", required=True)
+    cp = csub.add_parser("grant", help="建立或更新工作區外送同意紀錄")
+    cp.add_argument("--to", nargs="+", action="append", required=True, help="接收方（claude / antigravity / codex，可重複或逗號分隔）")
+    cp.add_argument("--purpose", required=True, help="外送用途說明")
+    cp.add_argument("--data-classes", nargs="+", action="append", required=True, help="資料類別（可重複或逗號分隔）")
+    cp.add_argument("--allow", nargs="+", action="append", required=True, help="允許的工作區相對路徑 glob（可重複或逗號分隔）")
+    cp.add_argument("--deny", nargs="+", action="append", help="額外排除的工作區相對路徑 glob（預設排除規則一律強制附加）")
+    cp.add_argument("--expires", required=True, help="效期（天數／時間如 7d、24h，或 ISO 8601 時間）")
+    cp.add_argument("--by", help="授權人名稱（預設：目前使用者名稱）")
+    cp.set_defaults(func=cmd_consent)
+    cp = csub.add_parser("show", help="顯示目前有效的外送同意紀錄、預設排除規則與剩餘效期")
+    cp.add_argument("--json", action="store_true")
+    cp.set_defaults(func=cmd_consent)
+    cp = csub.add_parser("revoke", help="撤銷此工作區的外送同意紀錄")
+    cp.set_defaults(func=cmd_consent)
+
     args = parser.parse_args(argv)
     ws = Workspace(resolve_workspace(args.workspace))
     os.environ.setdefault("AGORA_WORKSPACE", str(ws.root))
     job_thread = os.getenv(jobs.JOB_ENV)
-    if job_thread and args.command in ("send", "reply", "auto", "summarize"):
-        jobs.run(Path(job_thread), lambda: args.func(ws, args))
-    args.func(ws, args)
+    try:
+        if job_thread and args.command in ("send", "reply", "auto", "summarize"):
+            jobs.run(Path(job_thread), lambda: args.func(ws, args))
+        args.func(ws, args)
+    except Exception as exc:
+        record_report_event(
+            ws.control_root,
+            {
+                "type": "internal_exception",
+                "operation": getattr(args, "command", "main"),
+                "exception": exc,
+                "summary": f"agora {getattr(args, 'command', 'main')} 發生未預期例外（{type(exc).__name__}）。",
+                "feature": f"{getattr(args, 'command', 'main')}:{type(exc).__name__}",
+                "evidence": {"exception": exc, "traceback": traceback.format_exc()},
+            },
+        )
+        raise

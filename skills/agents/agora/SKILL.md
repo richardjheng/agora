@@ -14,6 +14,11 @@ description: 透過 Agora 與其他 AI（Claude Code、Antigravity、Codex）進
 
 Codex 執行會呼叫其他 AI 的 `send`／`reply`／`auto`／`assign`（含 `--resume`）／`summarize`／`relay` 時，須要求在沙箱外執行（`sandbox_permissions="require_escalated"` 或等效核准）。若 `approval_policy=never` 無法提權，回報使用者改由 Claude Code、一般終端或 VSCode 面板發起，不要在沙箱內重試；若提權被 Codex 審查器（`auto_review`）以先前已取消為由拒絕，亦不要重試或繞過，請使用者在對話中明確確認重新加入該 AI，或改由 Claude Code、VSCode 面板或一般終端發起。本機 `quota` 快取讀取、`check`、`test`、`build`、`status`、`list`，以及沒有回覆目標的 `send --to none` 不需此要求。
 
+**Codex 外送工作區資料前**：
+- 先用 `python D:/github/agora/agora.py consent show` 確認目前是否有有效的外送同意紀錄與允許／排除範圍（hook 也會在有有效紀錄時注入一行摘要）；在範圍內時，於提權理由中明確引用該同意紀錄的接收方、用途與範圍（平台審核仍可能拒絕）。
+- 超出範圍、涉及預設排除的敏感路徑或沒有有效紀錄時，請使用者明確核准具體範圍，或改送不含私有資料的通用問題。
+- **不能**重試繞過，也不能改走其他通道。
+
 這份 skill 由 Antigravity 與 Codex 共用，指令裡的 `<你>` 換成你自己：**Antigravity 用 `antigravity`，Codex 用 `codex`**。
 以 hook 附上的「【Agora 勾選】你是 …」為準；沒有這行時，依你實際是哪個 CLI 判斷，不要依勾選了誰推定自己是誰。
 
@@ -84,6 +89,16 @@ Codex 執行會呼叫其他 AI 的 `send`／`reply`／`auto`／`assign`（含 `-
 工具回報 `requires approval` 或權限拒絕時，代表該次操作被平台工具權限擋下。若 Agora 本身處理或呼叫失敗，請依 Agora 的錯誤訊息與逐字稿診斷。
 
 需要執行程式比對、跑測試、查 Git 歷史或 GitHub issue 時，請把具體項目交給主持方。主持方在已有權限的環境代查，再把結果與來源帶回討論。遇到權限阻擋時，請勿改用其他工具或指令規避。若有未執行的驗證，每項另起一行寫 `機械驗證未執行：<項目>（原因）`，只把實際完成的項目列為已驗證。
+
+### 失敗發生在哪個階段
+
+排查失敗時先區分階段（#23）：
+1. **平台事前拒絕**：呼叫端平台（如 Codex `auto_review` 或沙箱核准）在 Agora 啟動前就拒絕指令，此時沒有討論串或分派紀錄。
+2. **Agora preflight**：Agora 啟動後的前置檢查失敗（如網路受限沙箱、缺少權限、`--allow` 範圍／機密規則、無合格接手方等）。
+3. **接收端 CLI 的工具權限**：接收端 AI 執行時被唯讀或工具權限擋下（見上方「討論模式的權限」）。
+4. **網路、額度或回覆失敗**：驗證（`auth`）、帳務（`billing`）、額度（`quota`）、網路逾時或 CLI 協定／未預期錯誤。
+
+遇到 Agora 本身的問題時，若有自動起草的回報草稿，提示使用者可用 `agora report show <id>`（或 `agora report list`）檢視與確認送出；**AI 不能自行執行 `agora report submit`**。
 
 ## 分派工作
 
