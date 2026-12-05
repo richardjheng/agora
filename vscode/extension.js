@@ -14,7 +14,7 @@ const quotaDisplay = require("./media/quota-display");
 const { relayModelLabel, tierLabel } = require("./modellabel");
 const {
   checkFailureDetails, finishedActivities, dispatchDirectory, finishedRelay, checkLogPath, consumeFinalizedCheck,
-  interruptedCheck, checkInterruptionDetails,
+  interruptedCheck, checkInterruptionDetails, isRunningActivity,
 } = require("./checkfailure");
 const { reportDraftAction, reportConfirmation, reportPrefillUrl, consentSummary } = require("./reportconsent");
 
@@ -300,7 +300,7 @@ class Activity {
   }
 
   discussion(threadId) {
-    return (this.items || []).find((x) => x.type === "discussion" && x.thread === threadId);
+    return (this.items || []).find((x) => isRunningActivity(x) && x.type === "discussion" && x.thread === threadId);
   }
 
   interruptedCheck(threadId) {
@@ -319,7 +319,7 @@ class Activity {
     const before = this.items || [];
     this.items = items;
     const goneItems = finishedActivities(before, items)
-      .filter((item) => ["discussion", "relay"].includes(item.type) && !item.check_interrupted);
+      .filter((item) => isRunningActivity(item) && ["discussion", "relay"].includes(item.type));
     if (goneItems.length || this.failedChecks.size) {
       const threads = new Map(loadThreads().map((thread) => [thread.id, thread]));
       const recovered = new Set();
@@ -1104,7 +1104,7 @@ class OneClickUpdate {
     this.busy = true;
     try {
       await this.activity.load();
-      const active = this.activity.items || [];
+      const active = (this.activity.items || []).filter(isRunningActivity);
       if (active.length) {
         const wait = "等它們結束後再更新";
         const choice = await vscode.window.showWarningMessage(
@@ -1186,7 +1186,7 @@ class OneClickUpdate {
   async onActivityChange() {
     const ws = workspaceRoot();
     const p = this.pending(ws);
-    if (!p || p.phase !== "waiting" || this.busy || !this.activity.items || this.activity.items.length) return;
+    if (!p || p.phase !== "waiting" || this.busy || !this.activity.items || this.activity.items.some(isRunningActivity)) return;
     this.busy = true;
     try {
       vscode.window.showInformationMessage("Agora：進行中的討論與分派都結束了，開始更新。");
@@ -1283,11 +1283,20 @@ function activate(context) {
       activityBar.hide();
       return;
     }
-    const active = items.filter((item) => !item.check_interrupted).length;
+    const active = items.filter(isRunningActivity).length;
     activityBar.text = active ? `$(sync~spin) Agora ${active} 進行中` : "$(warning) Agora 整合驗證已中斷";
     activityBar.tooltip = items.map((x) => {
       const interrupted = interruptedCheck(x);
       if (interrupted) return `⚠️ ${x.topic}：${interrupted.label}\n${interrupted.command}`;
+      if (x.type === "check_interrupted") {
+        const status = RELAY_LABELS[x.status] || x.status || "驗證已中斷";
+        const command = checkInterruptionDetails(x)?.command
+          || (typeof x.recovery_command === "string" && x.recovery_command.trim() ? x.recovery_command.trim() : "");
+        return `⚠️ ${x.topic}：${status}${command ? `\n${command}` : ""}`;
+      }
+      if (x.type === "merge_check") {
+        return `🔍 ${x.topic}：整合驗證進行中`;
+      }
       if (x.type === "discussion") {
         return `💬 ${x.topic}：${x.current ? `${NAMES[x.current]} 回覆中（${minutesSince(x.since)}）` : "啟動中"}`;
       }
