@@ -298,10 +298,16 @@ def add_system_note(thread: Path, text: str):
 
 
 def read_message(args) -> str:
-    if args.message is not None:
-        text = args.message
-    elif args.file:
-        text = Path(args.file).read_text(encoding="utf-8")
+    message = getattr(args, "message", None)
+    file = getattr(args, "file", None)
+    if message is not None and file is not None:
+        sys.exit("--file 與 --message 擇一。")
+    if message is not None:
+        text = message
+    elif file is not None:
+        if file == "":
+            sys.exit("--file 路徑不能是空字串。")
+        text = Path(file).read_text(encoding="utf-8")
     else:
         text = sys.stdin.read()
     if not text.strip():
@@ -311,15 +317,9 @@ def read_message(args) -> str:
 
 def read_optional_message(args) -> str:
     """讀取可選的補充說明（--message / --file）；兩者皆未提供時不讀 stdin，回傳空字串。"""
-    if getattr(args, "message", None) is not None:
-        text = args.message
-    elif getattr(args, "file", None):
-        text = Path(args.file).read_text(encoding="utf-8")
-    else:
-        return ""
-    if not text.strip():
-        sys.exit("訊息內容是空的。")
-    return text.strip()
+    if getattr(args, "message", None) is not None or getattr(args, "file", None) is not None:
+        return read_message(args).strip()
+    return ""
 
 
 def parse_tier_pairs(items: Optional[List[str]]) -> dict:
@@ -1711,7 +1711,7 @@ def _cmd_assign_locked(ws: Workspace, args):
     if jobs.pid_alive(finalizer.get("pid"), finalizer.get("pid_started")):
         sys.exit("此討論串正在 finalize，請等待收尾完成後再分派。")
     if args.from_summary:
-        if args.message is not None or args.file:
+        if args.message is not None or args.file is not None:
             sys.exit("--from-summary 不能和 --message / --file 一起使用。")
         text = summary_handoff(ws, thread, state, args.yes)
     else:
@@ -5247,8 +5247,9 @@ def git_exclude(root: Path, paths: List[str], remove: List[str] = ()):
 
 
 def add_message_args(p):
-    p.add_argument("--message")
-    p.add_argument("--file")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--message")
+    group.add_argument("--file")
 
 
 def main(argv=None):
