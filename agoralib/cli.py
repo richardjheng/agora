@@ -2483,7 +2483,7 @@ def cmd_work(ws: Workspace, args):
                 targets_file = targeted.targets_file_path(task)
                 fmt["test_cmd"] = f"`{agora} test`（跑相關測試）、"
                 fmt["check_note"] = (
-                    f"開發中用 `{agora} test` 跑相關測試，目標寫在 {targets_file}，沒寫時依變更自動挑；完整驗證交給 Agora 收尾。\n"
+                    f"開發中用 `{agora} test` 跑相關測試。先執行 {targets_file} 列出的目標，再補上依變更推導的有效候選；完整驗證交給 Agora 收尾。\n"
                     + fmt["check_note"]
                 )
             elif test_warning:
@@ -2513,6 +2513,8 @@ def cmd_work(ws: Workspace, args):
             if relay.get("resume_added_paths"):
                 prompt += (f"\n\n【本次續跑已擴大允許修改範圍】新增：{', '.join(relay['resume_added_paths'])}"
                            + (f"（理由：{relay['resume_reason']}）" if relay.get("resume_reason") else "") + "。")
+                if offered_targeted_test:
+                    prompt += f"請依擴大的範圍更新 `test-targets.txt`（{targets_file}）。"
             if relay.get("resume_note"):
                 prompt += f"\n\n【續跑補充說明（來自 {NAMES[owner]}）】\n{relay['resume_note']}"
         prompt += "\n\n" + routing.DISPATCH_GUIDE
@@ -5380,7 +5382,7 @@ def main(argv=None):
                    help="審查用：在該分派的 worktree 以它自己的 .venv 與分派時凍結的測試指令驗證（與 Agora 代做 commit 時相同）")
     p.set_defaults(func=cmd_check)
 
-    p = sub.add_parser("test", help="隔離分派內執行相關測試（讀 test-targets.txt 或依變更自動挑選；不作為提交依據）")
+    p = sub.add_parser("test", help="隔離分派內執行相關測試（合併 test-targets.txt 與依變更推導的候選；不作為提交依據）")
     p.set_defaults(func=cmd_test)
 
     p = sub.add_parser("quota", help="三方剩餘額度")

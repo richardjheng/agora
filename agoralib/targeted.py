@@ -2,8 +2,8 @@
 
 提供接手方在開發中快速驗證相關測試的能力：
 - 只在隔離分派的 worktree 內可用（不開放非隔離分派）。
-- 優先讀取分派控制目錄下的 `test-targets.txt`；無檔或為空時依 `git diff <base_sha>` 與未追蹤 `.py` 自動挑選。
-- 絕不退回執行完整測試；任何非法目標即整批拒絕。
+- 嚴格驗證分派控制目錄下的 `test-targets.txt`，再依 `git diff <base_sha>` 與未追蹤 `.py` 補上有效候選。
+- 絕不退回執行完整測試；略過不合格或超過上限的自動候選。
 - 使用獨立的 `.agora/test-slots/`（全域並行上限 2），同一分派同時只允許執行一次。
 - 單次硬逾時 300 秒，逾時以 `jobs.kill_tree` 終止整棵程序樹。
 - 結果僅寫入分派控制目錄的 `test-<時間>.log`，不寫 `meta["check_result"]`、不設 `RECORD_ENV`，不作為提交依據。
@@ -232,6 +232,37 @@ def validate_targets(
     if errors:
         raise TargetValidationError(errors)
     return validated
+
+
+def _merge_auto_targets(
+    explicit: Sequence[str], candidates: Sequence[str], worktree_root: Path,
+    framework: str, target_format: Optional[str],
+) -> Tuple[List[str], List[Dict[str, str]], List[str]]:
+    """保留清單順序，補上有效的整檔候選並記錄略過原因。"""
+    whole_files = {Path(target) for target in explicit if "::" not in target}
+    node_files = dict.fromkeys(target.split("::", 1)[0] for target in explicit if "::" in target)
+    partial_nodes = [path for path in node_files if Path(path) not in whole_files]
+    partial_files = {Path(path) for path in partial_nodes}
+    auto_added: List[str] = []
+    auto_skipped: List[Dict[str, str]] = []
+    for candidate in candidates:
+        try:
+            path, = validate_targets([candidate], worktree_root, framework, target_format=target_format)
+        except TargetValidationError as exc:
+            auto_skipped.append({"target": candidate, "reason": exc.errors[0][1]})
+            continue
+        file = Path(path)
+        if file in whole_files:
+            continue
+        if file in partial_files:
+            auto_skipped.append({"target": path, "reason": "目標檔已指定節點，僅跑指定節點"})
+            continue
+        if len(explicit) + len(auto_added) >= MAX_TARGETS:
+            auto_skipped.append({"target": path, "reason": f"超過上限 {MAX_TARGETS} 個"})
+            continue
+        whole_files.add(file)
+        auto_added.append(path)
+    return auto_added, auto_skipped, partial_nodes
 
 
 def resolve_runner(
@@ -547,19 +578,39 @@ def _write_last_result(dispatch_dir: Path, record: Dict[str, object]) -> Path:
     return path
 
 
+def _selection_notes(record: dict) -> List[str]:
+    notes = []
+    if "auto_added" in record:
+        skipped = record.get("auto_skipped") or []
+        if skipped:
+            details = "、".join(f"{item['target']}（{item['reason']}）" for item in skipped)
+            notes.append(f"依變更推導略過 {len(skipped)} 個：{details}")
+        else:
+            notes.append("本次依變更推導的候選均已納入")
+    if record.get("partial_nodes"):
+        notes.append(f"僅跑指定節點：{'、'.join(record['partial_nodes'])}")
+    return notes
+
+
 def format_test_result(record: Dict[str, object]) -> str:
     """將單筆局部測試紀錄格式化為人類可讀的一行摘要。"""
     passed = record.get("passed")
     if passed is True:
         count = record.get("tests_count")
+        status = "通過"
         if isinstance(count, int) and count > 0:
-            return f"最後一次 agora test：通過（{count} 項）"
-        return "最後一次 agora test：通過"
-    if passed is False:
-        if record.get("timed_out"):
-            return "最後一次 agora test：失敗（逾時）"
-        return "最後一次 agora test：失敗"
-    return "最後一次 agora test：已有紀錄"
+            status += f"（{count} 項）"
+    elif passed is False:
+        status = "失敗（逾時）" if record.get("timed_out") else "失敗"
+    else:
+        status = "已有紀錄"
+    details = []
+    if isinstance(record.get("targets_count"), int):
+        details.append(f"共 {record['targets_count']} 個目標")
+    if "auto_added" in record:
+        details.append(f"依變更補上 {len(record.get('auto_added') or [])} 個")
+    details.extend(_selection_notes(record))
+    return "｜".join([f"最後一次 agora test：{status}", *details])
 
 
 def latest_test_record(dispatch_dir: Path) -> Optional[Dict[str, object]]:
@@ -628,6 +679,9 @@ def dispatch_test_summary(
         "timed_out": bool(record.get("timed_out")),
         "tests_count": record.get("tests_count"),
         "targets_count": record.get("targets_count"),
+        "auto_added": record.get("auto_added", []),
+        "auto_skipped": record.get("auto_skipped", []),
+        "partial_nodes": record.get("partial_nodes", []),
         "time": record.get("time"),
         "log": record.get("log"),
         "summary": format_test_result(record),
@@ -663,13 +717,9 @@ def run_targeted_tests(
             sys.exit(f"{MISSING_TARGET_FORMAT}\n{unavailable_note}")
 
     raw_targets = parse_targets_file(targets_file)
-    if raw_targets:
-        source_label = "目標檔"
-    else:
-        raw_targets = auto_pick_targets(worktree_root, task["base_sha"])
-        source_label = "依變更自動挑選"
+    candidates = [] if raw_targets else auto_pick_targets(worktree_root, task["base_sha"])
 
-    if not raw_targets:
+    if not raw_targets and not candidates:
         sys.exit(
             f"找不到可執行的相關測試目標（沒有變更對應到測試檔，絕不退回完整測試）。\n"
             f"請將要執行的測試目標（每行一個）寫入：{targets_file}"
@@ -685,17 +735,34 @@ def run_targeted_tests(
                     runner = resolve_runner(worktree_root, check_spec, check_framework=check_framework)
                 except TargetedError as exc:
                     sys.exit(f"{exc}\n{unavailable_note}")
-                validated = validate_targets(
+                explicit = validate_targets(
                     raw_targets, worktree_root, runner["framework"],
                     target_format=runner.get("target_format"),
                 )
+                if raw_targets:
+                    candidates = auto_pick_targets(worktree_root, task["base_sha"])
+                auto_added, auto_skipped, partial_nodes = _merge_auto_targets(
+                    explicit, candidates, worktree_root, runner["framework"], runner.get("target_format"),
+                )
+                selection = dict(auto_added=auto_added, auto_skipped=auto_skipped, partial_nodes=partial_nodes)
+                notes = _selection_notes(selection)
+                validated = explicit + auto_added
+                if not validated:
+                    sys.exit("\n".join([
+                        "找不到可執行的相關測試目標。", *notes,
+                        f"請將要執行的測試目標（每行一個）寫入：{targets_file}",
+                    ]))
                 commands = build_commands(
                     runner["python"], runner["framework"], validated, worktree_root,
                     check_framework=check_framework,
                 )
 
-                first_line = f"測試目標（{source_label}，共 {len(validated)} 個）：{', '.join(validated)}"
-                print(first_line, flush=True)
+                first_line = (
+                    f"測試目標（目標檔 {len(explicit)} 個＋依變更補上 {len(auto_added)} 個，"
+                    f"共 {len(validated)} 個）：{', '.join(validated)}"
+                )
+                selection_output = "\n".join([first_line, *notes])
+                print(selection_output, flush=True)
 
                 control_root, task_thread, slot_label = cli.check_slot_context(ws)
                 stop_check = (lambda: cli.stop_requested(task_thread)) if task_thread else None
@@ -724,7 +791,7 @@ def run_targeted_tests(
 
     log_path = _next_log_path(dispatch_dir)
     header = (
-        f"{first_line}\n"
+        f"{selection_output}\n"
         f"框架：{runner['framework']}｜Python：{runner['python']}\n\n"
     )
     full_output = header + result["output"]
@@ -736,6 +803,7 @@ def run_targeted_tests(
         "tests_count": _parse_tests_count(str(runner["framework"]), str(result["output"])),
         "targets_count": len(validated),
         "targets": list(validated),
+        **selection,
         "framework": str(runner["framework"]),
         "elapsed": result["elapsed"],
         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
