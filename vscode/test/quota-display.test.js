@@ -34,3 +34,22 @@ test("Claude time windows and Codex single weekly window preserve backend values
   assert.equal(r[0].active, false);
   assert.deepEqual(rows(null), []);
 });
+
+test("Antigravity shows both windows for each pool and marks only the active window", () => {
+  const u = { pool: "gemini", window: "weekly", pools: {
+    "3p": { short_label: "Claude / GPT", windows: {
+      weekly: { label: "每週", remaining_pct: 100, resets_at: null },
+      "5h": { label: "5 小時", remaining_pct: 93, resets_at: 300 },
+    } },
+    gemini: { short_label: "Gemini", windows: {
+      weekly: { label: "每週", remaining_pct: 75.27, resets_at: 700 },
+      "5h": { label: "5 小時", remaining_pct: 96.99, resets_at: 500 },
+    } },
+  } };
+  assert.deepEqual(rows(u).map(r => [r.key, r.label, r.remaining_pct, r.resets_at, r.active]), [
+    ["gemini:weekly", "Gemini 每週", 75.27, 700, true],
+    ["gemini:5h", "Gemini 5 小時", 96.99, 500, false],
+    ["3p:weekly", "Claude / GPT 每週", 100, null, false],
+    ["3p:5h", "Claude / GPT 5 小時", 93, 300, false],
+  ]);
+});

@@ -214,14 +214,14 @@ class OperationTests(unittest.TestCase):
     def test_quota_skips_all_network_probes_without_mutation(self):
         with patch.object(quota, "REFRESH_LOCK", self.root / "refresh.lock"), \
                 patch.object(quota.subprocess, "run") as run, patch.object(quota.subprocess, "Popen") as popen, \
-                patch.object(quota, "_candidates") as candidates, patch.object(quota, "_request") as request, \
+                patch.object(quota, "find_agy") as find_agy, \
                 patch.object(quota, "_write_json") as write:
             before = self.files()
             self.assertFalse(quota.probe_claude())
             self.assertIsNone(quota.query_antigravity())
             quota.refresh(force=True)
             quota.refresh_in_background()
-            for action in (run, popen, candidates, request, write):
+            for action in (run, popen, find_agy, write):
                 action.assert_not_called()
             self.assertEqual(self.files(), before)
 

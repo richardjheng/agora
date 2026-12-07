@@ -4,8 +4,7 @@ Claude Code、Antigravity、Codex 剩餘額度查詢
 - Claude：快照 ~/.claude/usage_snapshot.json。來源有三個：
   status line（tools/usage/statusline.py）、Agora 呼叫背景 Claude 時的 rate_limit_event、
   以及 refresh 時用 Haiku 發一個極短請求取得的 rate_limit_event。
-- Antigravity：仿照 Quota Deck，找出執行中的 agy hub / language server，
-  呼叫本機 loopback 的 GetUserStatus 取得各模型 quotaInfo；結果快取在 ~/.agora/antigravity_quota.json。
+- Antigravity：用 agy usage --json 取得每週與 5 小時額度，快取在 ~/.agora/antigravity_quota.json。
 - Codex：Codex 每次執行都把 rate_limits 寫進 ~/.codex/sessions/**/rollout-*.jsonl，讀最近一筆即可，不需額外請求。
 
 用法（透過 agora.py）：
@@ -18,12 +17,10 @@ import json
 import os
 import re
 import shutil
-import ssl
 import subprocess
 import sys
 import time
-import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 # quota.py is also launched directly by refresh_in_background.
@@ -42,15 +39,10 @@ AGORA_HOME = Path.home() / ".agora"
 CLAUDE_SNAPSHOT = Path.home() / ".claude" / "usage_snapshot.json"
 AGY_CACHE = AGORA_HOME / "antigravity_quota.json"
 REFRESH_LOCK = AGORA_HOME / "refresh.lock"
-GEMINI_DIR = Path.home() / ".gemini"
-LS_SERVICE = "/exa.language_server_pb.LanguageServerService"
-PROCESS_NAMES = ("agy.exe", "language_server_windows_x64.exe", "language_server.exe")
 
 THRESHOLD_PCT = float(os.getenv("AGORA_QUOTA_THRESHOLD", "5"))
 STALE_AFTER = int(os.getenv("AGORA_QUOTA_STALE", "7200"))   # 額度資料超過這麼久沒更新就標示可能過期（秒）
 BLOCKED_FILE = AGORA_HOME / "blocked.json"   # 呼叫失敗判定為帳務或權限問題的一方：{party: {reason, message, at}}
-# Antigravity 內 Claude 系列與 Gemini 系列是獨立額度池；agy 預設用 Gemini
-AGY_POOL = os.getenv("AGORA_AGY_POOL", "gemini")
 PROBE_ENV = "AGORA_PROBE"
 
 
@@ -313,199 +305,104 @@ def codex_usage() -> dict | None:
 
 # ───────────────────────── Antigravity ─────────────────────────
 
-MAX_DISCOVERY_FILES = 6   # 未對應執行中程序的探索檔最多取最新幾份
-MAX_CANDIDATES = 8        # 最多嘗試幾個候選端點（避免大量舊檔逐一逾時）
+AGY_SCHEMA = 3
+AGY_WINDOW_LABELS = {"weekly": "每週", "5h": "5 小時"}
+AGY_POOL_LABELS = {"gemini": "Gemini", "3p": "Claude / GPT"}
+AGY_FAMILY_POOLS = {"gemini": "gemini", "orchestrator": "gemini", "claude": "3p", "gpt": "3p"}
+_AGY_DESCRIPTION_PREFIX = "Models within this group:"
+_AGY_EFFORT_SUFFIX = re.compile(
+    r"(?:\s*\((?:low|medium|high|minimal|max|xhigh|thinking)\)|"
+    r"[-\s]+(?:low|medium|high|minimal|max|xhigh|thinking))\s*$", re.I
+)
 _LAST_AGY_ERROR: str | None = None
 
 
-def _int_or_none(val) -> int | None:
-    try:
-        return int(val) if val is not None and str(val).strip() != "" else None
-    except (TypeError, ValueError):
+def _agy_model_name(value: str) -> str:
+    base = _AGY_EFFORT_SUFFIX.sub("", value.strip())
+    return " ".join(re.findall(r"[^\W_]+", base.casefold()))
+
+
+def _match_agy_pool(pools: dict, target: str) -> str | None:
+    name = _agy_model_name(target)
+    if not name:
         return None
+    names = {name}
+
+    def matches():
+        return [key for key, pool in pools.items()
+                if names.intersection(_agy_model_name(label) for label in pool.get("models", []))]
+
+    matched = matches()
+    if not matched:
+        from agoralib import models
+        catalog = (models.read_cache() or {}).get("antigravity") or {}
+        for entry in catalog.get("models") or []:
+            if _agy_model_name(entry["id"]) == name:
+                names.add(_agy_model_name(entry["label"]))
+        matched = matches()
+    if matched:
+        return matched[0] if len(matched) == 1 else None
+    aliases = {AGY_FAMILY_POOLS.get(candidate.split()[0]) for candidate in names if candidate}
+    aliases.discard(None)
+    if len(aliases) == 1:
+        key = aliases.pop()
+        return key if key in pools else None
+    return None
 
 
-def _file_mtime(path: Path) -> float:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0.0
+def _tightest_agy_window(windows) -> dict:
+    return min(windows, key=lambda w: (w["remaining_pct"], -(w["resets_at"] or 0)))
 
 
-def _list_processes() -> list[dict]:
-    global _LAST_AGY_ERROR
-    _LAST_AGY_ERROR = None
-    names = " OR ".join(f"Name='{n}'" for n in PROCESS_NAMES)
-    cmd = (
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
-        f'Get-CimInstance Win32_Process -Filter "{names}" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress'
-    )
-    try:
-        out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
-                             **NO_WINDOW).stdout.lstrip("\ufeff").strip()
-    except Exception as exc:
-        _LAST_AGY_ERROR = f"列出 Antigravity 程序失敗：{type(exc).__name__}: {exc}"
-        return []
-    if not out:
-        return []
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError as exc:
-        _LAST_AGY_ERROR = f"解析 Antigravity 程序清單 JSON 失敗：{exc}（前段：{out[:120]!r}）"
-        return []
-    return data if isinstance(data, list) else [data]
+def _agy_bucket_window(bucket: dict) -> dict:
+    window = bucket["window"]
+    fraction = bucket["remaining_fraction"]
+    if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+        raise ValueError("invalid remaining_fraction")
+    reset_time = bucket.get("reset_time")
+    reset = None
+    if reset_time is not None:
+        dt = datetime.fromisoformat(reset_time.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        reset = int(ts) if ts > 0 else None
+    return {"window": window, "label": AGY_WINDOW_LABELS[window],
+            "remaining_pct": fraction * 100, "resets_at": reset}
 
 
-def _arg(cmdline: str, name: str) -> str | None:
-    m = re.search(rf"--?{name}[= ]+\"?([^\s\"]+)", cmdline or "")
-    return m.group(1) if m else None
-
-
-def _candidates() -> list[dict]:
-    """(protocol, port, csrf) 候選：
-    開著目前工作區的執行中程序優先，其次其他執行中程序；
-    有 pid 與 --hub-port 皆相符的 hub_*.json 時優先帶上其 csrfToken，
-    其餘探索檔依修改時間取較新的幾份，並保留舊格式 ls_*.json 相容。"""
-    found, by_key = [], {}
-
-    def add(proto: str, port, csrf: str | None, priority: tuple):
-        pnum = _int_or_none(port)
-        if not pnum:
-            return
-        key = (proto, pnum)
-        existing = by_key.get(key)
-        if existing is not None:
-            if not existing["csrf"] and csrf:
-                existing["csrf"] = csrf
-            if priority < existing["priority"]:
-                existing["priority"] = priority
-            return
-        entry = {"protocol": proto, "port": pnum, "csrf": csrf or None, "priority": priority}
-        by_key[key] = entry
-        found.append(entry)
-
-    # Antigravity 有多個 hub 時，優先選開著目前工作區的那個；查詢時才讀（cli 解析 --workspace 後才設定 AGORA_WORKSPACE）
-    ws = str(Path(os.getenv("AGORA_WORKSPACE") or os.getcwd())).lower().replace("/", "\\")
-    live_hubs: dict[tuple[int, int], int] = {}
-    for p in _list_processes():
-        cl = p.get("CommandLine") or ""
-        ws_tier = 0 if ws in cl.lower().replace("/", "\\") else 1
-        pid = _int_or_none(p.get("ProcessId"))
-        hub_port = _int_or_none(_arg(cl, "hub-port"))
-        if pid is not None and hub_port is not None:
-            prev = live_hubs.get((pid, hub_port))
-            if prev is None or ws_tier < prev:
-                live_hubs[(pid, hub_port)] = ws_tier
-        if hub_port is not None:
-            add("http", hub_port, None, (ws_tier, 2, 0, 0.0))
-        csrf = _arg(cl, "csrf_token")
-        add("http", _arg(cl, "http_server_port"), csrf, (ws_tier, 1, 0, 0.0))
-        add("https", _arg(cl, "https_server_port"), csrf, (ws_tier, 1, 1, 0.0))
-
-    hub_files = sorted(GEMINI_DIR.glob("*/daemon/hub_*.json"), key=_file_mtime, reverse=True)
-    recent_hubs = 0
-    for f in hub_files:
-        if not live_hubs and recent_hubs >= MAX_DISCOVERY_FILES:
-            break
-        d = _read_json(f)
-        if not isinstance(d, dict):
-            continue
-        mtime = _file_mtime(f)
-        pid = _int_or_none(d.get("pid"))
-        http_port = _int_or_none(d.get("httpPort"))
-        https_port = _int_or_none(d.get("httpsPort"))
-        csrf = d.get("csrfToken") or None
-        ws_tier = live_hubs.get((pid, http_port)) if (pid is not None and http_port is not None) else None
-        if ws_tier is not None:
-            add("http", http_port, csrf, (ws_tier, 0, 0, -mtime))
-            add("https", https_port, csrf, (ws_tier, 0, 1, -mtime))
-        elif recent_hubs < MAX_DISCOVERY_FILES and (http_port or https_port):
-            recent_hubs += 1
-            add("http", http_port, csrf, (2, 0, 0, -mtime))
-            add("https", https_port, csrf, (2, 0, 1, -mtime))
-
-    ls_files = sorted(GEMINI_DIR.glob("*/daemon/ls_*.json"), key=_file_mtime, reverse=True)
-    recent_ls = 0
-    for f in ls_files:
-        if recent_ls >= MAX_DISCOVERY_FILES:
-            break
-        d = _read_json(f)
-        if not isinstance(d, dict):
-            continue
-        http_port = _int_or_none(d.get("httpPort"))
-        https_port = _int_or_none(d.get("httpsPort"))
-        if not (http_port or https_port):
-            continue
-        recent_ls += 1
-        mtime = _file_mtime(f)
-        csrf = d.get("csrfToken") or None
-        add("http", http_port, csrf, (3, 0, 0, -mtime))
-        add("https", https_port, csrf, (3, 0, 1, -mtime))
-
-    found.sort(key=lambda c: c["priority"])
-    return found[:MAX_CANDIDATES]
-
-
-def _request(c: dict, path: str, body: bytes | None = None, headers: dict | None = None, timeout: float = 4) -> str:
-    req = urllib.request.Request(f"{c['protocol']}://127.0.0.1:{c['port']}{path}", data=body,
-                                 method="POST" if body is not None else "GET",
-                                 headers={"Content-Type": "application/json", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context()) as r:
-        return r.read().decode("utf-8", errors="replace")
-
-
-_EFFORT_SUFFIX_RE = re.compile(r"\s*\((?:Low|Medium|High|Minimal|Max|XHigh|Thinking)\)\s*$", re.I)
-_ID_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|minimal|max|xhigh|thinking)$", re.I)
-
-
-def _family_label(label: str) -> str:
-    """去掉模型顯示名稱尾端的推理強度括號，例如 'Gemini 4 Argon (High)' -> 'Gemini 4 Argon'"""
-    return _EFFORT_SUFFIX_RE.sub("", label or "").strip()
-
-
-def _short_pool_label(family: str) -> str:
-    """窄進度條與摘要用的簡短名稱：例如 'Gemini 4 Argon' -> 'Argon'、'Gemini 3.8 Flash' -> 'Flash 3.8'"""
-    m = re.match(r"^Gemini\s+(\d+(?:\.\d+)?)\s+(.+)$", family or "", re.I)
-    if m:
-        ver, name = m.group(1), m.group(2).strip()
-        return f"{name} {ver}" if "." in ver else name
-    return re.sub(r"^Gemini\s+", "", family or "", flags=re.I).strip() or family
-
-
-def _pool_of(label: str, model_id: str = "") -> str:
-    """模型所屬的額度池代號：
-    - Claude 系列（Opus / Sonnet）共用 'claude'
-    - Gemini 各系列（如 gemini-4-argon、gemini-3.8-flash）各自獨立成池
-    - 其他模型依去強度後的代號分池（無代號時歸入 'other'）"""
-    low = f"{label or ''} {model_id or ''}".lower()
-    if "claude" in low:
-        return "claude"
-    base_id = _ID_EFFORT_SUFFIX_RE.sub("", (model_id or "").strip().lower())
-    if base_id:
-        return base_id
-    fam = _family_label(label).lower()
-    slug = re.sub(r"[^a-z0-9.]+", "-", fam).strip("-")
-    if "gemini" in low:
-        return slug or "gemini"
-    return slug or "other"
-
-
-def _match_agy_pool(pools: dict, target: str | None) -> str | None:
-    """把設定的模型名稱或額度池名稱對應到 pools 的鍵值"""
-    if not target or not pools:
-        return None
-    t = target.strip().lower()
-    if t in pools:
-        return t
-    pk = _pool_of(t, t)
-    if pk in pools:
-        return pk
-    if t != "gemini":
-        for k, v in pools.items():
-            if t in k.lower() or t in (v.get("label") or "").lower() or t in (v.get("short_label") or "").lower():
-                return k
-    return "gemini" if "gemini" in pools else None
+def _parse_agy_pools(payload: dict) -> dict:
+    groups = payload["command"]["data"]["groups"]
+    if not isinstance(groups, list) or not groups:
+        raise ValueError("missing groups")
+    pools = {}
+    for group in groups:
+        buckets = group["buckets"]
+        if not isinstance(buckets, list):
+            raise ValueError("invalid buckets")
+        windows = {}
+        keys = set()
+        for bucket in buckets:
+            window = bucket["window"]
+            key, sep, suffix = bucket["id"].rpartition("-")
+            if not key or not sep or suffix != window or window in windows:
+                raise ValueError("invalid bucket id")
+            keys.add(key)
+            windows[window] = _agy_bucket_window(bucket)
+        if len(keys) != 1 or windows.keys() != AGY_WINDOW_LABELS.keys():
+            raise ValueError("expected weekly and five-hour buckets for one pool")
+        key = keys.pop()
+        if key in pools:
+            raise ValueError("duplicate quota pool")
+        label = group.get("name") or key
+        description = group.get("description") or ""
+        models = []
+        if description.startswith(_AGY_DESCRIPTION_PREFIX):
+            models = [name.strip() for name in description[len(_AGY_DESCRIPTION_PREFIX):].split(",") if name.strip()]
+        tightest = _tightest_agy_window(windows.values())
+        pools[key] = {**tightest, "label": label, "short_label": AGY_POOL_LABELS.get(key, label),
+                      "models": models, "windows": windows}
+    return pools
 
 
 def _configured_agy_model() -> str | None:
@@ -522,116 +419,74 @@ def _configured_agy_model() -> str | None:
 
 
 def query_antigravity() -> dict | None:
-    """即時查詢；找不到執行中的 Antigravity 時回傳 None"""
+    """以 agy usage 查詢雙視窗額度。"""
     global _LAST_AGY_ERROR
-    if sandbox.network_restricted():
-        return None
     _LAST_AGY_ERROR = None
-    candidates = _candidates()
-    proc_err = _LAST_AGY_ERROR
-    last_err = None
-    for c in candidates:
-        try:
-            csrf = c["csrf"]
-            if not csrf:
-                m = re.search(r'"csrfToken"\s*:\s*"([^"]+)"', _request(c, "/"))
-                csrf = m.group(1) if m else None
-            if not csrf:
-                last_err = f"127.0.0.1:{c['port']} 首頁未提供 csrfToken"
-                continue
-            status = json.loads(_request(c, f"{LS_SERVICE}/GetUserStatus", b"{}", {"x-codeium-csrf-token": csrf}))
-        except Exception as exc:
-            last_err = f"127.0.0.1:{c['port']} 查詢失敗：{type(exc).__name__}: {exc}"
-            continue
-        cmcd = (status.get("userStatus") or {}).get("cascadeModelConfigData") or {}
-        configs = cmcd.get("clientModelConfigs") or []
-        sorts = cmcd.get("clientModelSorts") or []
-        order_labels = (((sorts[0].get("groups") or [{}])[0].get("modelLabels")) or []) if sorts else []
-        order_index = {lbl: i for i, lbl in enumerate(order_labels)}
-        ordered = sorted(configs, key=lambda m: order_index.get(m.get("label"), 999))
-        default_alias = ((cmcd.get("defaultOverrideModelConfig") or {}).get("modelOrAlias") or {}).get("model")
-        default_model = None
-        if default_alias:
-            default_model = next((m.get("modelId") or m.get("label") for m in ordered
-                                  if (m.get("modelOrAlias") or {}).get("model") == default_alias), None)
-        if not default_model and ordered:
-            default_model = ordered[0].get("modelId") or ordered[0].get("label")
-        pools = {}
-        for m in ordered:
-            q = m.get("quotaInfo") or {}
-            if q.get("remainingFraction") is None and not q.get("resetTime"):
-                continue
-            try:
-                reset = int(datetime.fromisoformat(q["resetTime"].replace("Z", "+00:00")).timestamp()) if q.get("resetTime") else None
-            except ValueError:
-                reset = None
-            pool = _pool_of(m.get("label") or "", m.get("modelId") or "")
-            fam = "Claude" if pool == "claude" else (_family_label(m.get("label") or "") or pool)
-            entry = {"label": fam, "short_label": _short_pool_label(fam),
-                     "remaining_pct": round(float(q.get("remainingFraction") or 0) * 100, 1),
-                     "resets_at": reset}
-            if pool not in pools or entry["remaining_pct"] < pools[pool]["remaining_pct"]:
-                pools[pool] = entry
-        if pools:
-            _LAST_AGY_ERROR = None
-            return {"schema": 2, "updated_at": int(time.time()), "default_model": default_model, "pools": pools}
-    errs = [e for e in (proc_err, last_err) if e]
-    _LAST_AGY_ERROR = "；".join(errs) if errs else "找不到可用的 Antigravity hub / language server"
+    if sandbox.network_restricted() or os.getenv("AGORA_INVOKED"):
+        return None
+    try:
+        proc = subprocess.run([find_agy(), "usage", "--json"], capture_output=True, text=True,
+                              encoding="utf-8", timeout=20, stdin=subprocess.DEVNULL, **NO_WINDOW)
+        if proc.returncode:
+            _LAST_AGY_ERROR = f"agy usage 失敗（exit {proc.returncode}）"
+            return None
+        pools = _parse_agy_pools(json.loads(proc.stdout))
+    except subprocess.TimeoutExpired:
+        _LAST_AGY_ERROR = "agy usage 逾時"
+    except OSError:
+        _LAST_AGY_ERROR = "無法執行 agy usage"
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        _LAST_AGY_ERROR = "agy usage 的 JSON 格式不符預期"
+    else:
+        return {"schema": AGY_SCHEMA, "source": "agy-usage", "updated_at": int(time.time()), "pools": pools}
     return None
 
 
+def find_agy() -> str:
+    if os.getenv("AGY_PATH"):
+        return os.environ["AGY_PATH"]
+    name = "agy.exe" if sys.platform.startswith("win") else "agy"
+    default = Path.home() / ".gemini" / "bin" / name
+    if default.exists():
+        return str(default)
+    return shutil.which("agy") or str(default)
+
+
+def _agy_pool_usage(usage: dict, key: str, *, for_dispatch: bool = False) -> dict:
+    pool = usage["pools"][key]
+    windows = pool.get("windows", {})
+    tightest = pool
+    if for_dispatch and windows:
+        now = time.time()
+        unexpired = [w for w in windows.values() if not w["resets_at"] or w["resets_at"] > now]
+        if unexpired:
+            tightest = _tightest_agy_window(unexpired)
+    window = tightest.get("window")
+    label = pool.get("short_label") or pool.get("label") or key
+    return {**usage, "pool": key, "remaining_pct": tightest["remaining_pct"], "resets_at": tightest.get("resets_at"),
+            "window": window, "window_label": f"{label} {windows[window]['label']}" if window else label,
+            "windows": windows}
+
+
 def antigravity_usage(model: str | None = None) -> dict | None:
-    """讀快取，依目前專案選用的模型（或 CLI 預設模型）回傳對應額度池，並附上各 Gemini 系列視窗明細"""
+    """讀取快取並選出顯示用額度池。"""
     cache = _read_json(AGY_CACHE)
-    if not cache or not cache.get("pools"):
+    if not isinstance(cache, dict) or not isinstance(cache.get("pools"), dict):
         return None
-    now = time.time()
-    pools = {}
-    for k, p in cache["pools"].items():
-        if not isinstance(p, dict):
-            continue
-        fam = "Claude" if k == "claude" else (_family_label(p.get("label") or "") or k)
-        entry = {**p, "label": fam, "short_label": p.get("short_label") or _short_pool_label(fam)}
-        if entry.get("resets_at") and entry["resets_at"] < now:
-            entry = {**entry, "remaining_pct": 100.0, "resets_at": None}
-        pools[k] = entry
+    pools = {key: pool for key, pool in cache["pools"].items()
+             if isinstance(pool, dict) and isinstance(pool.get("remaining_pct"), (int, float))}
     if not pools:
         return None
-    cfg_model = model or _configured_agy_model()
-    env_pool = os.getenv("AGORA_AGY_POOL")
-    pool_key = (_match_agy_pool(pools, cfg_model)
-                or (_match_agy_pool(pools, env_pool) if env_pool else None)
-                or _match_agy_pool(pools, cache.get("default_model"))
-                or _match_agy_pool(pools, AGY_POOL))
-    if not pool_key:
-        gemini_keys = [k for k in pools if "gemini" in k]
-        pool_key = min(gemini_keys or list(pools), key=lambda k: pools[k]["remaining_pct"])
-    pool = pools[pool_key]
-    win_keys = [k for k in pools if "gemini" in k]
-    if pool_key not in win_keys:
-        win_keys.insert(0, pool_key)
-    windows = {
-        k: {
-            "window": k,
-            "label": pools[k]["short_label"],
-            "full_label": pools[k]["label"],
-            "remaining_pct": pools[k]["remaining_pct"],
-            "resets_at": pools[k].get("resets_at"),
-            "active": k == pool_key,
-        }
-        for k in win_keys
-    }
-    return {
-        **pool,
-        "window": pool_key,
-        "window_label": pool["short_label"],
-        "windows": windows,
-        "pools": pools,
-        "default_model": cache.get("default_model"),
-        "configured_model": cfg_model,
-        "schema": cache.get("schema"),
-        "updated_at": cache.get("updated_at"),
-    }
+    configured = model or _configured_agy_model()
+    key = _match_agy_pool(pools, configured) if configured and cache.get("schema") == AGY_SCHEMA else None
+    if model and not key:
+        return None
+    if not key:
+        preferred = os.getenv("AGORA_AGY_POOL") or "gemini"
+        key = (preferred if preferred in pools else _match_agy_pool(pools, preferred))
+        key = key or min(pools, key=lambda k: pools[k]["remaining_pct"])
+    meta = {name: cache.get(name) for name in ("schema", "source", "updated_at", "last_error", "last_error_at")}
+    return _agy_pool_usage({**meta, "pools": pools, "configured_model": configured}, key)
 
 
 # ───────────────────────── 更新與摘要 ─────────────────────────
@@ -673,7 +528,7 @@ def refresh(force: bool = False, min_interval: int = 60) -> None:
 def is_stale(usage: dict | None, max_age: int) -> bool:
     if not usage or time.time() - (usage.get("updated_at") or 0) > max_age:
         return True
-    return "pools" in usage and usage.get("schema") != 2
+    return "pools" in usage and usage.get("schema") != AGY_SCHEMA
 
 
 def wanted_max_age(*usages) -> int:
@@ -684,7 +539,7 @@ def wanted_max_age(*usages) -> int:
 
 def refresh_in_background():
     """丟到背景執行 refresh，不阻塞呼叫者（hook 用）"""
-    if sandbox.network_restricted():
+    if sandbox.network_restricted() or os.getenv("AGORA_INVOKED"):
         return
     if REFRESH_LOCK.exists() and time.time() - REFRESH_LOCK.stat().st_mtime < 120:
         return
@@ -731,7 +586,7 @@ def describe(name: str, usage: dict | None) -> str:
         return f"{name}：無資料"
     now = time.time()
     updated_at = usage.get("updated_at")
-    stale = (now - (updated_at or 0)) > STALE_AFTER or bool(usage.get("resets_at") and usage["resets_at"] <= now)
+    stale = is_stale(usage, STALE_AFTER) or bool(usage.get("resets_at") and usage["resets_at"] <= now)
     if stale:
         return f"{name}：額度未知（上次 {usage['remaining_pct']:.0f}%，{_age_duration(updated_at)}）"
     win_tag = f"{usage['window_label']}，" if usage.get("window_label") and usage.get("window") else ""
@@ -819,22 +674,20 @@ def usage(party: str) -> dict | None:
 
 
 def usage_for(party: str, model: str | None = None) -> dict | None:
-    """這一方用 model 時的額度：Antigravity 各模型系列是獨立額度池（例如 Argon 與 Flash），回傳該池的剩餘與重置時間；
-    Claude、Codex 各模型共用同一份額度，或沒指定模型時，回傳整體額度。
-    Antigravity 指定了模型卻對不到它的額度池（例如快取裡沒有 Argon 池）時回傳 None（未知），
-    不能拿其他池（例如 Flash）的剩餘冒充，否則可能錯派"""
+    """回傳指定模型的額度，Antigravity 無法確認額度池時維持未知。"""
     u = usage(party)
-    if party != "antigravity" or not u or not model:
+    if party != "antigravity" or not u:
         return u
     pools = u.get("pools") or {}
-    key = _match_agy_pool(pools, model) if pools else None
-    if key and key == "gemini" and _pool_of(model, model) != "gemini":
-        key = None   # _match_agy_pool 對不到時退回通用的 gemini 池，不能當成這個模型的池
-    pool = pools.get(key) if key else None
-    if not pool:
-        return {**u, "remaining_pct": 0.0, "window": None, "window_label": None} if u.get("blocked") else None
-    return {**u, "remaining_pct": pool["remaining_pct"], "resets_at": pool.get("resets_at"), "window": key,
-            "window_label": pool.get("short_label") or pool.get("label")}
+    target = model or u.get("configured_model")
+    if u.get("schema") == AGY_SCHEMA:
+        key = _match_agy_pool(pools, target) if target else u.get("pool")
+        if key in pools:
+            return _agy_pool_usage(u, key, for_dispatch=True)
+    if u.get("blocked"):
+        return {**u, "remaining_pct": 0.0, "resets_at": None, "pool": None,
+                "window": None, "window_label": None, "windows": {}}
+    return None
 
 
 def all_usage() -> dict:
@@ -867,14 +720,13 @@ def main(argv=None):
         print(describe(LABELS[party], u))
         if party == "antigravity" and refreshed and _LAST_AGY_ERROR:
             print(f"  （更新失敗：{_LAST_AGY_ERROR}）")
-        if u and u.get("windows") and len(u["windows"]) > 1:
+        if party != "antigravity" and u and u.get("windows") and len(u["windows"]) > 1:
             details = "、".join(f"{w.get('full_label') or w['label']} 剩 {w['remaining_pct']:.0f}%（{fmt_time(w.get('resets_at'))} 重置）"
                                for w in u["windows"].values())
             print(f"  各視窗明細：{details}")
         if party == "antigravity" and u and u.get("pools"):
-            shown = set(u.get("windows") or {}) | {u.get("window")}
             others = "、".join(f"{v.get('label') or k} {v['remaining_pct']:.0f}%"
-                               for k, v in u["pools"].items() if k not in shown)
+                               for k, v in u["pools"].items() if k != u.get("pool"))
             if others:
                 print(f"  其他額度池：{others}")
     for party, u in usages.items():

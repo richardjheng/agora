@@ -8,6 +8,17 @@
   function rows(usage) {
     if (!usage) return [];
     const pools = Object.entries(usage.pools || {});
+    if (pools.length && usage.pool) {
+      return pools.sort(([a], [b]) => Number(b === usage.pool) - Number(a === usage.pool))
+        .flatMap(([pool, value]) => {
+          const entries = Object.entries(value.windows || {});
+          const label = value.short_label || value.label || pool;
+          if (!entries.length) return [{ ...value, key: pool, label, active: pool === usage.pool }];
+          return entries.map(([window, detail]) => ({ ...detail, key: `${pool}:${window}`,
+            label: `${label} ${detail.label || window}`, active: pool === usage.pool && window === usage.window,
+          }));
+        });
+    }
     const windows = Object.entries(usage.windows || {});
     const entries = pools.length ? pools : windows;
     if (!entries.length) return [{ ...usage, label: usage.window_label || "剩餘額度" }];
