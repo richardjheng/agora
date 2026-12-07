@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agoralib import baseline, checksummary, cli, completions, config, worktree  # noqa: E402
+from agoralib import baseline, checkqueue, checksummary, cli, completions, config, worktree  # noqa: E402
 
 try:
     from . import test_worktree as fixtures
@@ -202,6 +202,44 @@ class TestExtractEdgeCases(unittest.TestCase):
             Path(checksummary.resolve_log_path(meta, {})),
             Path("/repo/.agora/threads/t1/dispatches/d1/check.log"),
         )
+
+    def test_extract_and_from_check_result_preserve_errors_with_many_queue_lines(self):
+        queue_spam = "".join(
+            f"等待驗證中（第 1 位，前面：job-{i:02d} (PID {3000 + i})）\n"
+            for i in range(80)
+        )
+        unittest_failure = (
+            f"{SEP}\n"
+            "FAIL: test_broken (pkg.Suite.test_broken)\n"
+            f"{DASH}\n"
+            "AssertionError: boom\n\n"
+            f"{DASH}\n"
+            "Ran 18 tests in 0.55s\n\n"
+            "FAILED (failures=1)\n"
+        )
+        # Even if queue lines appear before or after test output, extract() still finds the settlement
+        raw_with_spam = (
+            queue_spam
+            + "已取得驗證槽位，開始驗證（2026-12-07 07:45:00；槽位 1/1）\n"
+            + unittest_failure
+            + queue_spam
+        )
+        summary = checksummary.extract(raw_with_spam, 1, log="/abs/check.log")
+        self.assertEqual(summary["framework"], "unittest")
+        self.assertEqual(summary["ran"], 18)
+        self.assertEqual(summary["counts"], {"failures": 1, "errors": 0, "skipped": 0})
+        self.assertEqual(summary["ids"], ["pkg.Suite.test_broken"])
+
+        # Fallback path in from_check_result using cleaned output_tail also preserves failure summary
+        tail = checkqueue.output_tail(
+            queue_spam
+            + "已取得驗證槽位，開始驗證（2026-12-07 07:45:00；槽位 1/1）\n"
+            + unittest_failure
+        )
+        fallback_summary = checksummary.from_check_result({}, {"exit_code": 1, "output_tail": tail})
+        self.assertEqual(fallback_summary["framework"], "unittest")
+        self.assertEqual(fallback_summary["ran"], 18)
+        self.assertEqual(fallback_summary["ids"], ["pkg.Suite.test_broken"])
 
 
 class TestDisplayAndBaseline(unittest.TestCase):

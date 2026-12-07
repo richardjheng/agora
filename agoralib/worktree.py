@@ -1139,13 +1139,18 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         save(meta)
         return meta
     check_hash = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
-    body = (message + f"\n\nAgora-Dispatch: {meta['dispatch_id']}\nAgora-Base: {meta['base_sha']}"
-            + f"\nAgora-Check: exit={result['exit_code']}; record-sha256={check_hash}\n"
-            + "\n" + result.get("output_tail", ""))
+    trailers = [
+        f"Agora-Dispatch: {meta['dispatch_id']}",
+        f"Agora-Base: {meta['base_sha']}",
+        f"Agora-Check: exit={result['exit_code']}; record-sha256={check_hash}",
+    ]
     if result.get("exit_code") != 0:
         approval = meta["preexisting_approval"]
-        body += ("\n\nAgora-Preexisting-Failures: " + ", ".join(approval["ids"])
-                 + f"\nAgora-Approval: by={approval['by']} reason={approval['reason']}\n")
+        trailers.extend([
+            "Agora-Preexisting-Failures: " + ", ".join(approval["ids"]),
+            f"Agora-Approval: by={approval['by']} reason={approval['reason']}",
+        ])
+    body = message + "\n\n" + "\n".join(trailers) + "\n"
     with tempfile.TemporaryDirectory(prefix="agora-commit-") as tmp:
         msg = Path(tmp) / "message.txt"
         msg.write_text(body, encoding="utf-8")

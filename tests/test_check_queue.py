@@ -577,5 +577,68 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         self.assertEqual(list(slots.glob("slot-*.json")), [])
 
 
+class TestQueueLineStripping(unittest.TestCase):
+    def test_strip_queue_lines_removes_checkqueue_messages_only(self):
+        raw = (
+            "驗證指令：pytest（Python：python；來源：.agora/config.json）\n"
+            "語法檢查：10 個檔案，0 個錯誤\n"
+            "等待驗證中（第 1 位，前面：task-a (PID 100)）\n"
+            "等待驗證中（急件，第 2 位，前面：[急件]task-b (PID 200)、PID 201）\n"
+            "已取得驗證槽位，開始驗證（2026-12-07 07:30:00；槽位 1/1）\n"
+            "開始驗證（急件；2026-12-07 07:30:01；槽位 1/2）\n"
+            "test log mentions 等待驗證中 without queue format\n"
+            "test log mentions 開始驗證 without slot format\n"
+            "Ran 10 tests in 0.50s\n"
+            "OK\n"
+        )
+        cleaned = checkqueue.strip_queue_lines(raw)
+        self.assertNotIn("等待驗證中（", cleaned)
+        self.assertNotIn("已取得驗證槽位，開始驗證（", cleaned)
+        self.assertNotIn("開始驗證（急件；", cleaned)
+        self.assertIn("test log mentions 等待驗證中 without queue format\n", cleaned)
+        self.assertIn("test log mentions 開始驗證 without slot format\n", cleaned)
+        self.assertIn("語法檢查：10 個檔案，0 個錯誤\n", cleaned)
+        self.assertIn("Ran 10 tests in 0.50s\nOK\n", cleaned)
+
+    def test_output_tail_strips_many_queue_lines_and_aligns_to_line_start(self):
+        queue_spam = "".join(
+            f"等待驗證中（第 1 位，前面：other-dispatch-{i:02d} (PID {1000 + i})）\n"
+            for i in range(80)
+        )
+        diagnostic = (
+            "======================================================================\n"
+            "FAIL: test_demo (tests.test_app.AppTests.test_demo)\n"
+            "----------------------------------------------------------------------\n"
+            "AssertionError: 1 != 2\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 12 tests in 0.42s\n\n"
+            "FAILED (failures=1)\n"
+        )
+        raw = (
+            "驗證指令：unittest\n"
+            "語法檢查：5 個檔案，0 個錯誤\n"
+            + queue_spam
+            + "已取得驗證槽位，開始驗證（2026-12-07 07:35:00；槽位 1/1）\n"
+            + diagnostic
+        )
+        tail = checkqueue.output_tail(raw, max_chars=3000)
+        self.assertNotIn("等待驗證中", tail)
+        self.assertNotIn("已取得驗證槽位", tail)
+        self.assertIn("FAIL: test_demo (tests.test_app.AppTests.test_demo)", tail)
+        self.assertIn("Ran 12 tests in 0.42s", tail)
+        self.assertIn("FAILED (failures=1)", tail)
+
+        # Truncation aligns to line start rather than cutting mid-line
+        lines = "".join(f"line-{i:04d}-payload-abcdef\n" for i in range(30))
+        aligned = checkqueue.output_tail(lines, max_chars=100)
+        self.assertLessEqual(len(aligned), 100)
+        self.assertTrue(aligned.startswith("line-"), f"unexpected mid-line cut: {aligned!r}")
+        self.assertTrue(aligned.endswith("line-0029-payload-abcdef\n"))
+
+        # Single line longer than max_chars still returns non-empty tail
+        single = "z" * 200
+        self.assertEqual(checkqueue.output_tail(single, max_chars=50), "z" * 50)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@
 import hashlib
 import json
 import os
+import re
 import statistics
 import subprocess
 import time
@@ -32,6 +33,40 @@ INTERRUPTED = ("timeout", "aborted")
 RELAY_INTERRUPTED_STATUSES = ("check_aborted", "check_timeout")
 PRIORITIES = ("normal", "urgent")
 PRIORITY_RANK = {"normal": 0, "urgent": 1}
+DEFAULT_OUTPUT_TAIL_CHARS = 3000
+_QUEUE_LINE_PATTERNS = (
+    re.compile(r"^等待驗證中（(?:急件，)?第 \d+ 位，前面：.+）$"),
+    re.compile(r"^(?:已取得驗證槽位，)?開始驗證（(?:急件；)?[^；]+；槽位 \d+/\d+）$"),
+)
+
+
+def strip_queue_lines(text: Optional[str]) -> str:
+    """濾掉 checkqueue emit 的排隊與取得槽位訊息，保留其餘輸出。"""
+    if not text:
+        return ""
+    kept: List[str] = []
+    for line in text.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if any(pattern.match(stripped) for pattern in _QUEUE_LINE_PATTERNS):
+            continue
+        kept.append(line)
+    return "".join(kept)
+
+
+def output_tail(text: Optional[str], max_chars: int = DEFAULT_OUTPUT_TAIL_CHARS) -> str:
+    """排除排隊行後截取結尾最多 max_chars 字，盡量對齊到行首避免從字中間截斷。"""
+    if max_chars <= 0:
+        return ""
+    cleaned = strip_queue_lines(text)
+    if len(cleaned) <= max_chars:
+        return cleaned
+    start = len(cleaned) - max_chars
+    if cleaned[start - 1] == "\n":
+        return cleaned[start:]
+    newline = cleaned.find("\n", start)
+    if newline != -1 and newline + 1 < len(cleaned):
+        return cleaned[newline + 1:]
+    return cleaned[start:]
 
 
 def normalize_priority(value: Optional[str]) -> str:

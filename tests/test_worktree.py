@@ -558,6 +558,95 @@ class WorktreeTests(unittest.TestCase):
                 Path(meta["worktree"]), None, 5, extra_env=worktree.environment(meta))
         self.assertEqual(events[-1], {"invoked": "1", "path": None})
 
+    def test_commit_message_trailers_parse_cleanly_on_success_and_accept_preexisting(self):
+        def parse_trailers(commit_body: str) -> list[str]:
+            proc = subprocess.run(
+                ["git", "interpret-trailers", "--parse"],
+                input=commit_body,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            return [line for line in proc.stdout.splitlines() if line.strip()]
+
+        # 1. Success path: output_tail is omitted from commit message and trailers parse cleanly
+        meta_ok = self.task("ok-trailers")
+        self.modify(meta_ok)
+        self.message(meta_ok)
+        check_res = {
+            "exit_code": 0,
+            "output_tail": "等待驗證中（第 1 位，前面：other (PID 1)）\nRan 3 tests in 0.10s\nOK\n",
+        }
+        worktree.finalize(meta_ok, lambda m: check_res)
+        body_ok = worktree.git(Path(meta_ok["worktree"]), "show", "-s", "--format=%B")
+        self.assertNotIn("等待驗證中", body_ok)
+        self.assertNotIn("Ran 3 tests", body_ok)
+        trailers_ok = parse_trailers(body_ok)
+        keys_ok = [t.split(":", 1)[0] for t in trailers_ok]
+        self.assertEqual(keys_ok, ["Agora-Dispatch", "Agora-Base", "Agora-Check"])
+
+        # 2. --accept-preexisting path: all 5 Agora-* trailers are contiguous and parse cleanly
+        meta_pre = self.task("pre-trailers")
+        self.modify(meta_pre)
+        self.message(meta_pre)
+        fake_comparison = {
+            "commands": meta_pre.get("commands"),
+            "classifications": {"tests.test_old.OldTest.test_known": "preexisting"},
+            "base": {"exit_code": 1},
+            "dispatch": {"exit_code": 1},
+        }
+        fail_res = {
+            "exit_code": 1,
+            "output_tail": "等待驗證中（第 2 位，前面：other (PID 2)）\nFAILED (failures=1)\n",
+        }
+        with patch("agoralib.baseline.compare", return_value=fake_comparison), \
+                patch("agoralib.baseline.eligible", return_value=True), \
+                patch("agoralib.baseline.classification_summary", return_value={"preexisting": 1}):
+            worktree.finalize(
+                meta_pre,
+                lambda m: fail_res,
+                accept_preexisting=True,
+                reason="known baseline failure",
+                sender="richard",
+            )
+        body_pre = worktree.git(Path(meta_pre["worktree"]), "show", "-s", "--format=%B")
+        self.assertNotIn("等待驗證中", body_pre)
+        self.assertNotIn("FAILED (failures=1)", body_pre)
+        trailers_pre = parse_trailers(body_pre)
+        keys_pre = [t.split(":", 1)[0] for t in trailers_pre]
+        self.assertEqual(
+            keys_pre,
+            ["Agora-Dispatch", "Agora-Base", "Agora-Check", "Agora-Preexisting-Failures", "Agora-Approval"],
+        )
+
+    def test_run_task_check_strips_queue_lines_from_output_tail_but_keeps_raw_log(self):
+        meta = self.task("queue-tail")
+        meta["commands"] = {}
+        worktree.save(meta)
+        queue_lines = "".join(
+            f"等待驗證中（第 1 位，前面：busy-{i:02d} (PID {2000 + i})）\n"
+            for i in range(80)
+        )
+        fake_stdout = (
+            "驗證指令：unittest\n"
+            "語法檢查：3 個檔案，0 個錯誤\n"
+            + queue_lines
+            + "已取得驗證槽位，開始驗證（2026-12-07 07:40:00；槽位 1/1）\n"
+            + "驗證結果：exit=1\n"
+            + "Ran 5 tests in 0.20s\n\n"
+            + "FAILED (failures=1)\n"
+        )
+        fake_proc = subprocess.CompletedProcess(["python", "agora.py", "check"], 1, fake_stdout, "")
+        with patch.object(cli.subprocess, "run", return_value=fake_proc):
+            result = cli.run_task_check(meta)
+        self.assertNotIn("等待驗證中", result["output_tail"])
+        self.assertNotIn("已取得驗證槽位", result["output_tail"])
+        self.assertIn("Ran 5 tests in 0.20s", result["output_tail"])
+        self.assertIn("FAILED (failures=1)", result["output_tail"])
+        raw_log = Path(result["log"]).read_text(encoding="utf-8")
+        self.assertIn("等待驗證中（第 1 位，前面：busy-00 (PID 2000)）", raw_log)
+
 
 if __name__ == "__main__":
     unittest.main()
