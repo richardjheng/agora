@@ -355,10 +355,12 @@ class TestIsolatedWorkflowAndSlots(unittest.TestCase):
                         patch.dict(os.environ, worktree.environment(meta)), \
                         patch.dict(os.environ, {parties.LOCKED_ENV: json.dumps({"check": check})}), \
                         patch.object(cli, "checked_task_environment", lambda ws, refresh=False: _noop_ctx()), \
+                        patch.object(targeted, "auto_pick_targets") as auto_pick, \
                         patch.object(worktree, "python_path", return_value=Path(sys.executable)):
                     with self.assertRaises(SystemExit) as caught:
                         targeted.run_targeted_tests(cli.Workspace(wt))
                     message = str(caught.exception.code)
+                    auto_pick.assert_not_called()
                     if "-c" in check:
                         self.assertIn("無法推導測試框架", message)
                         self.assertTrue(message.endswith(targeted.UNAVAILABLE_GUIDANCE))
@@ -373,7 +375,13 @@ class TestIsolatedWorkflowAndSlots(unittest.TestCase):
             _, meta = _make_isolated_dispatch(root)
             wt = Path(meta["worktree"])
             targets_file = targeted.targets_file_path(meta)
-            targets_file.write_text("# comment\ntests/test_alpha.py\n", encoding="utf-8")
+            (wt / "pkg" / "alpha.py").write_text("VALUE = 1  # changed\n", encoding="utf-8")
+            with (wt / "tests" / "test_beta.py").open("a", encoding="utf-8") as stream:
+                stream.write("# changed\n")
+            (wt / "tests" / "test_first.py").write_text(
+                (wt / "tests" / "test_beta.py").read_text(encoding="utf-8"), encoding="utf-8",
+            )
+            targets_file.write_text("# comment\ntests/test_first.py\ntests/test_beta.py\n", encoding="utf-8")
             env = worktree.environment(meta)
             env[parties.LOCKED_ENV] = json.dumps(meta["commands"], ensure_ascii=False)
             out = io.StringIO()
@@ -385,25 +393,81 @@ class TestIsolatedWorkflowAndSlots(unittest.TestCase):
                 code = targeted.run_targeted_tests(ws, timeout=30)
             self.assertEqual(code, 0, out.getvalue())
             lines = [line for line in out.getvalue().splitlines() if line.strip()]
-            self.assertIn("目標檔", lines[0])
-            self.assertIn("tests/test_alpha.py", lines[0])
+            self.assertEqual(lines[0], "測試目標（目標檔 2 個＋依變更補上 1 個，共 3 個）："
+                                       "tests/test_first.py, tests/test_beta.py, tests/test_alpha.py")
+            self.assertIn("本次依變更推導的候選均已納入", lines[1])
             self.assertIn("局部測試，不作為提交依據", lines[-1])
             self.assertIn("exit=0", lines[-1])
             logs = list(Path(meta["manifest"]).parent.glob("test-*.log"))
             self.assertEqual(len(logs), 1)
-            self.assertIn("Ran 1 test", logs[0].read_text(encoding="utf-8"))
+            self.assertEqual(logs[0].read_text(encoding="utf-8").count("Ran 1 test"), 3)
             # 寫入小型 test-last.json 供 status／結案摘要輕量讀取
             last_json = Path(meta["manifest"]).parent / targeted.LAST_RESULT_FILENAME
             self.assertTrue(last_json.is_file())
             last_data = json.loads(last_json.read_text(encoding="utf-8"))
             self.assertEqual(last_data["exit_code"], 0)
             self.assertTrue(last_data["passed"])
-            self.assertEqual(last_data["tests_count"], 1)
-            self.assertEqual(last_data["targets_count"], 1)
+            self.assertEqual(last_data["tests_count"], 3)
+            self.assertEqual(last_data["targets_count"], 3)
+            self.assertEqual(last_data["auto_added"], ["tests/test_alpha.py"])
+            self.assertEqual(last_data["auto_skipped"], [])
+            self.assertEqual(last_data["partial_nodes"], [])
             self.assertEqual(last_data["log"], logs[0].name)
             # 不寫 meta.check_result
             fresh_meta = json.loads(Path(meta["manifest"]).read_text(encoding="utf-8"))
             self.assertIsNone(fresh_meta.get("check_result"))
+
+    def test_auto_candidates_respect_limit_module_format_and_pytest_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            paths = [f"tests/test_{i}.py" for i in range(21)]
+            invalid_module = "tests/test_bad-name.py"
+            for path in [*paths, invalid_module]:
+                (root / path).touch()
+
+            explicit = targeted.validate_targets(paths[:18], root, "unittest")
+            added, skipped, partial = targeted._merge_auto_targets(explicit, paths[18:], root, "unittest", None)
+            self.assertEqual(added, paths[18:20])
+            self.assertEqual(skipped, [{"target": paths[20], "reason": "超過上限 20 個"}])
+            self.assertEqual(partial, [])
+
+            explicit = targeted.validate_targets(paths[:1], root, "unittest", target_format="module")
+            added, skipped, _ = targeted._merge_auto_targets(
+                explicit, [invalid_module, paths[1]], root, "unittest", "module",
+            )
+            self.assertEqual(added, [paths[1]])
+            self.assertEqual(skipped[0]["target"], invalid_module)
+            self.assertIn("有效 Python 模組名", skipped[0]["reason"])
+
+            node = f"{paths[0]}::test_a"
+            explicit = targeted.validate_targets([node], root, "pytest")
+            added, skipped, partial = targeted._merge_auto_targets(explicit, paths[:2], root, "pytest", None)
+            self.assertEqual(added, [paths[1]])
+            self.assertEqual(partial, [paths[0]])
+            self.assertEqual(skipped, [{"target": paths[0], "reason": "目標檔已指定節點，僅跑指定節點"}])
+            self.assertEqual(targeted.build_commands("python", "pytest", explicit + added, root)[0][-2:],
+                             [node, paths[1]])
+
+    def test_empty_targets_file_runs_discovered_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_repo(tmp)
+            _, meta = _make_isolated_dispatch(root)
+            wt = Path(meta["worktree"])
+            (wt / "pkg" / "alpha.py").write_text("VALUE = 1  # changed\n", encoding="utf-8")
+            targeted.targets_file_path(meta).write_text("# no explicit targets\n", encoding="utf-8")
+            env = worktree.environment(meta)
+            env[parties.LOCKED_ENV] = json.dumps(meta["commands"])
+            out = io.StringIO()
+            with patch.dict(os.environ, env), \
+                    patch.object(cli, "checked_task_environment", lambda ws, refresh=False: _noop_ctx()), \
+                    patch.object(worktree, "python_path", return_value=Path(sys.executable)), \
+                    patch("sys.stdout", out):
+                self.assertEqual(targeted.run_targeted_tests(cli.Workspace(wt), timeout=30), 0, out.getvalue())
+            self.assertIn("目標檔 0 個＋依變更補上 1 個，共 1 個", out.getvalue().splitlines()[0])
+            record = targeted.latest_test_record(Path(meta["manifest"]).parent)
+            self.assertEqual(record["targets"], ["tests/test_alpha.py"])
+            self.assertEqual(record["tests_count"], 1)
 
     def test_test_slots_and_check_slots_do_not_block_each_other(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -611,7 +675,7 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
         return json.loads(out.getvalue()) if as_json else out.getvalue()
 
     def _run_work_once(self, root, thread, meta, *, worker="codex", reply="完成\n【工作完成】",
-                       missing_agy_cmds=(), resume_count=0, prompts=None):
+                       missing_agy_cmds=(), resume_count=0, resume_added_paths=(), prompts=None):
         ws = cli.Workspace(root)
         did = meta["dispatch_id"]
         python = worktree.python_path(Path(meta["worktree"]))
@@ -626,6 +690,7 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
                 "worker": worker, "from": "claude", "handoff": "工作單", "rounds": 0,
                 "status": "starting", "dispatch_created": True,
                 "resume_count": resume_count,
+                "resume_added_paths": resume_added_paths,
                 **{k: meta.get(k) for k in worktree.FIELDS},
                 "allowed_paths": meta["allowed_paths"],
             },
@@ -659,6 +724,49 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
                 patch("sys.stdout", io.StringIO()):
             cli.cmd_work(ws, argparse.Namespace(thread=thread.name, dispatch_id=did, run_id=None))
         return ws, cli.load_state(thread)["relay"]
+
+    def test_resume_scope_reminder_requires_targeted_test_offered(self):
+        for added_paths, missing_test in ((["pkg/alpha.py"], False), (["pkg/alpha.py"], True), ([], False)):
+            with self.subTest(added_paths=added_paths, missing_test=missing_test), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = _make_repo(tmp)
+                thread, meta = _make_isolated_dispatch(root)
+                prompts = []
+                _, relay = self._run_work_once(
+                    root, thread, meta, worker="antigravity", resume_count=1,
+                    resume_added_paths=added_paths, missing_agy_cmds=("test",) if missing_test else (),
+                    prompts=prompts,
+                )
+                self.assertEqual(relay["targeted_test_offered"], not missing_test)
+                self.assertEqual("再補上依變更推導的有效候選" in prompts[0], not missing_test)
+                self.assertEqual("請依擴大的範圍更新 `test-targets.txt`" in prompts[0],
+                                 bool(added_paths) and not missing_test)
+
+    def test_test_summary_includes_selection_and_accepts_legacy_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dispatch_dir = Path(tmp)
+            relay = {"targeted_test_offered": True}
+            legacy = {"passed": True, "tests_count": 4, "targets_count": 2}
+            targeted._write_last_result(dispatch_dir, legacy)
+            summary = targeted.dispatch_test_summary(relay, dispatch_dir=dispatch_dir)
+            self.assertEqual(summary["summary"], "最後一次 agora test：通過（4 項）｜共 2 個目標")
+            self.assertEqual(summary["auto_added"], [])
+            self.assertEqual(summary["auto_skipped"], [])
+            self.assertEqual(summary["partial_nodes"], [])
+
+            record = dict(legacy, auto_added=["tests/test_alpha.py"], auto_skipped=[], partial_nodes=[])
+            self.assertIn("本次依變更推導的候選均已納入", targeted.format_test_result(record))
+            record["partial_nodes"] = ["tests/test_beta.py"]
+            record["auto_skipped"] = [{"target": "tests/test_beta.py", "reason": "目標檔已指定節點，僅跑指定節點"}]
+            targeted._write_last_result(dispatch_dir, record)
+            summary = targeted.dispatch_test_summary(relay, dispatch_dir=dispatch_dir)
+            self.assertEqual(summary["summary"], targeted.format_test_result(record))
+            self.assertIn("共 2 個目標｜依變更補上 1 個", summary["summary"])
+            self.assertIn("依變更推導略過 1 個：tests/test_beta.py（目標檔已指定節點，僅跑指定節點）", summary["summary"])
+            self.assertIn("僅跑指定節點：tests/test_beta.py", summary["summary"])
+            self.assertEqual(summary["auto_added"], record["auto_added"])
+            self.assertEqual(summary["auto_skipped"], record["auto_skipped"])
+            self.assertEqual(summary["partial_nodes"], record["partial_nodes"])
 
     def test_offered_without_record_warns_in_status_completions_and_system_note(self):
         with tempfile.TemporaryDirectory() as tmp:
