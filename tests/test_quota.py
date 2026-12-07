@@ -11,7 +11,7 @@ import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -41,6 +41,110 @@ SAMPLE_USAGE = {"command": {"data": {"groups": [
         ],
     },
 ]}}}
+
+
+class TestAtomicQuotaWrite(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "cache" / "usage_snapshot.json"
+        quota._write_json(self.path, {"old": True})
+
+    @staticmethod
+    def windows_error(code):
+        error = PermissionError("replace failed")
+        error.winerror = code
+        return error
+
+    def assert_snapshot(self, contents):
+        self.assertEqual(quota._read_json(self.path), contents)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_retry_transient_windows_errors(self):
+        replace = os.replace
+        for code in (5, 32, 33):
+            with self.subTest(code=code):
+                contents = {"source": "測試", "code": code}
+                with patch.object(os, "replace") as mock_replace, patch.object(time, "sleep") as sleep:
+                    def fail_then_replace(src, dst):
+                        if mock_replace.call_count < 3:
+                            raise self.windows_error(code)
+                        replace(src, dst)
+
+                    mock_replace.side_effect = fail_then_replace
+                    quota._write_json(self.path, contents)
+                self.assertEqual(mock_replace.call_count, 3)
+                self.assertEqual(sleep.call_args_list, [call(0.05), call(0.1)])
+                self.assert_snapshot(contents)
+
+    def test_replace_failure_preserves_snapshot_and_cleans_temp_file(self):
+        for error, attempts in ((self.windows_error(5), 6), (self.windows_error(2), 1),
+                                (PermissionError("denied"), 1), (OSError("disk error"), 1)):
+            with self.subTest(error=error, attempts=attempts):
+                with patch.object(os, "replace", side_effect=error) as replace, \
+                        patch.object(time, "sleep") as sleep:
+                    with self.assertRaises(OSError) as caught:
+                        quota._write_json(self.path, {"new": True})
+                self.assertIs(caught.exception, error)
+                self.assertEqual(replace.call_count, attempts)
+                self.assertEqual(sleep.call_args_list, [call(0.05 * n) for n in range(1, attempts)])
+                self.assert_snapshot({"old": True})
+
+    def test_overlapping_writers_use_distinct_temp_files(self):
+        replace = os.replace
+        sources = []
+
+        def overlap(src, dst):
+            sources.append(src)
+            if len(sources) == 1:
+                quota._write_json(self.path, {"writer": "second"})
+                self.assertEqual(quota._read_json(self.path), {"writer": "second"})
+            replace(src, dst)
+
+        with patch.object(os, "replace", side_effect=overlap):
+            quota._write_json(self.path, {"writer": "first"})
+        self.assertEqual(len(set(sources)), 2)
+        self.assertTrue(all(source.parent == self.path.parent for source in sources))
+        self.assert_snapshot({"writer": "first"})
+
+
+class TestSnapshotWriteFailures(unittest.TestCase):
+    def setUp(self):
+        self.stderr = io.StringIO()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch("sys.stderr", self.stderr))
+        stack.enter_context(patch.object(quota, "_write_json", side_effect=PermissionError("file busy")))
+
+    def assert_warning(self, cache):
+        lines = self.stderr.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(cache.name, lines[0])
+        self.assertIn("file busy", lines[0])
+
+    def test_probe_returns_false_when_snapshot_write_fails(self):
+        event = {"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "five_hour", "utilization": 0.4}}
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(event), stderr="")
+        with patch.object(sandbox, "network_restricted", return_value=False), \
+                patch.object(quota, "find_claude", return_value="mock-claude"), \
+                patch.object(quota.subprocess, "run", return_value=result):
+            self.assertFalse(quota.probe_claude())
+        self.assert_warning(quota.CLAUDE_SNAPSHOT)
+
+    def test_codex_update_returns_false_when_snapshot_write_fails(self):
+        with patch.object(quota, "_codex_snapshot_from_session", return_value={"updated_at": 1}):
+            self.assertFalse(quota.update_codex_snapshot_from_session("mock-thread"))
+        self.assert_warning(quota.CODEX_SNAPSHOT)
+
+    def test_mark_blocked_preserves_return_value_when_write_fails(self):
+        with patch.object(quota, "blocked_all", return_value={}):
+            self.assertEqual(quota.mark_blocked("claude", "limit", reason="quota")["reason"], "quota")
+        self.assert_warning(quota.BLOCKED_FILE)
+
+    def test_clear_blocked_returns_false_when_write_fails(self):
+        with patch.object(quota, "blocked_all", return_value={"claude": {"reason": "quota"}}):
+            self.assertFalse(quota.clear_blocked("claude"))
+        self.assert_warning(quota.BLOCKED_FILE)
 
 
 class TestAgyUsage(unittest.TestCase):
@@ -90,6 +194,20 @@ class TestAgyUsage(unittest.TestCase):
         self.assertIn("Gemini 每週", text)
         self.assertIn("5 小時 剩 97%", text)
         self.assertEqual(text.count("75%"), 1)
+
+    def test_refresh_continues_when_agy_cache_write_fails(self):
+        for payload in (SAMPLE_USAGE, {}):
+            with self.subTest(query_succeeded=bool(payload)), \
+                    patch.object(quota, "_write_json", side_effect=PermissionError("file busy")) as write, \
+                    patch("sys.stderr", io.StringIO()) as stderr:
+                self.assertIsNone(self._refresh(payload))
+                self.assertEqual(write.call_args.args[0], self.cache)
+                quota.update_codex_snapshot_from_session.assert_called_once_with()
+                quota.probe_claude.assert_called_once_with()
+                quota.update_codex_snapshot_from_session.reset_mock()
+                quota.probe_claude.reset_mock()
+                self.assertIn(self.cache.name, stderr.getvalue())
+                self.assertIn("file busy", stderr.getvalue())
 
     def test_equal_remaining_uses_later_reset_and_epoch_is_absent(self):
         payload = copy.deepcopy(SAMPLE_USAGE)
