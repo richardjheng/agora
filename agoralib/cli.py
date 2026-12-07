@@ -3718,7 +3718,7 @@ def run_task_check(meta, *, manual=False):
     return {"exit_code": proc.returncode, "command": command, "log": str(log), "time": now_str(),
             **{key: evidence.get(key) for key in ("status", "batch_id", "timeout_seconds", "timing")},
             "test_log": str(test_log),
-            "output_tail": output[-3000:], "complete": evidence.get("complete", False),
+            "output_tail": checkqueue.output_tail(output), "complete": evidence.get("complete", False),
             "syntax_errors": evidence.get("syntax_errors"), "test_exit_code": evidence.get("exit_code")}
 
 

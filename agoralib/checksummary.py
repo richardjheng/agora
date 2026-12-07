@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from agoralib import checkqueue
+
 MAX_IDS = 10
 TAIL_LINES = 50
 
@@ -157,7 +159,7 @@ def extract(
     if not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code == 0:
         return None
 
-    clean = strip_ansi(output or "")
+    clean = checkqueue.strip_queue_lines(strip_ansi(output or ""))
     lines = clean.splitlines()
 
     if syntax_errors is None:

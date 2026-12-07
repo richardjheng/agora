@@ -1362,6 +1362,30 @@ class TestIntegrationCheckEvidence(MergeTestBase):
         self.assertTrue(complete)
         self.assertEqual(fw, "pytest")
 
+    def test_run_main_check_strips_queue_lines_from_output_tail_and_keeps_raw_log(self):
+        queue_lines = "".join(
+            f"等待驗證中（第 1 位，前面：merge-wait-{i:02d} (PID {4000 + i})）\n"
+            for i in range(80)
+        )
+        fake_stdout = (
+            "驗證指令：pytest\n"
+            "語法檢查：4 個檔案，0 個錯誤\n"
+            + queue_lines
+            + "已取得驗證槽位，開始驗證（2026-12-07 07:50:00；槽位 1/1）\n"
+            + "驗證結果：exit=1\n"
+            + "FAILED tests/test_a.py::test_one - AssertionError: boom\n"
+            + "1 failed, 2 passed in 0.15s\n"
+        )
+        fake_proc = subprocess.CompletedProcess(["python", "agora.py", "check"], 1, fake_stdout, "")
+        with patch.object(merge.subprocess, "run", return_value=fake_proc):
+            result = merge.run_main_check(self.root)
+        self.assertNotIn("等待驗證中", result["output_tail"])
+        self.assertNotIn("已取得驗證槽位", result["output_tail"])
+        self.assertIn("FAILED tests/test_a.py::test_one", result["output_tail"])
+        self.assertIn("1 failed, 2 passed in 0.15s", result["output_tail"])
+        raw_log = Path(result["log"]).read_text(encoding="utf-8")
+        self.assertIn("等待驗證中（第 1 位，前面：merge-wait-00 (PID 4000)）", raw_log)
+
 
 if __name__ == "__main__":
     unittest.main()

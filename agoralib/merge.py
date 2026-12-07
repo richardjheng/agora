@@ -770,7 +770,7 @@ def run_main_check(
         "log": str(log),
         "test_log": str(test_log),
         "record": str(record) if record.is_file() else None,
-        "output_tail": output[-3000:],
+        "output_tail": checkqueue.output_tail(output),
         "complete": evidence.get("complete", False),
         "syntax_errors": evidence.get("syntax_errors"),
         "test_exit_code": test_exit_code,
