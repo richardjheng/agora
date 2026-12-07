@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
 
 from agoralib import quota, sandbox
+from agoralib.quota import find_agy
 
 AGORA_ROOT = Path(__file__).resolve().parents[1]
 
@@ -867,16 +868,6 @@ class _CallStats:
 
 
 # ───────────────────────── Antigravity ─────────────────────────
-
-def find_agy() -> str:
-    if os.getenv("AGY_PATH"):
-        return os.environ["AGY_PATH"]
-    name = "agy.exe" if sys.platform.startswith("win") else "agy"
-    default = Path.home() / ".gemini" / "bin" / name
-    if default.exists():
-        return str(default)
-    return shutil.which("agy") or str(default)
-
 
 def antigravity_event(live: Live, e: dict):
     if e.get("event") != "step_update":

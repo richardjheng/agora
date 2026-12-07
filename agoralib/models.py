@@ -50,8 +50,7 @@ def antigravity_catalog() -> dict:
         error = str(e)
     if not models and not error:
         error = "agy models 沒有回傳任何模型"
-    default_model = (quota._read_json(quota.AGY_CACHE) or {}).get("default_model") or (models[0]["id"] if models else None)
-    return {"models": models, "efforts": [], "default": {"model": default_model, "effort": None},
+    return {"models": models, "efforts": [], "default": {"model": None, "effort": None},
             **({"error": error} if error else {})}
 
 
@@ -93,8 +92,19 @@ def codex_catalog() -> dict:
 CATALOGS = {"claude": claude_catalog, "antigravity": antigravity_catalog, "codex": codex_catalog}
 
 
-def catalog(refresh: bool = False) -> dict:
+def read_cache() -> Optional[dict]:
+    """讀取模型目錄，清除舊版推測的 Antigravity 預設值。"""
     cached = quota._read_json(CACHE)
+    if not isinstance(cached, dict):
+        return None
+    antigravity = cached.get("antigravity")
+    if isinstance(antigravity, dict):
+        return {**cached, "antigravity": {**antigravity, "default": {"model": None, "effort": None}}}
+    return cached
+
+
+def catalog(refresh: bool = False) -> dict:
+    cached = read_cache()
     if cached and not refresh and time.time() - cached.get("fetched_at", 0) < CACHE_TTL:
         return cached
     data = {p: f() for p, f in CATALOGS.items()}

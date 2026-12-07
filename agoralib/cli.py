@@ -1208,7 +1208,7 @@ def resolve_default(party: str, plan: dict) -> dict:
     查不到時維持 None，並標記 model_known=False（不能宣稱已凍結）。只讀快取，不另外執行 CLI"""
     if plan.get("model"):
         return {**plan, "model_known": True}
-    default = ((quota._read_json(models.CACHE) or {}).get(party) or {}).get("default") or {}
+    default = ((models.read_cache() or {}).get(party) or {}).get("default") or {}
     if default.get("model"):
         return {**plan, "model": default["model"], "effort": plan.get("effort") or default.get("effort"),
                 "model_known": True, "source": plan["source"] + "（CLI 預設）"}
@@ -4598,7 +4598,7 @@ def cmd_models(ws: Workspace, args):
     if sandbox.network_restricted():
         if args.refresh:
             guard_network()
-        data = quota._read_json(models.CACHE)
+        data = models.read_cache()
         if not data:
             guard_network()
     else:

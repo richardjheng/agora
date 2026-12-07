@@ -1158,6 +1158,24 @@ class TestTiers(unittest.TestCase):
             plan = cli.plan_model(ws, state_with(["codex"]), "codex", None, None, None)
             self.assertEqual((plan["model"], plan["effort"], plan["model_known"]), ("gpt-6-astra", "high", True))
 
+    def test_antigravity_guessed_default_is_ignored_by_cli(self):
+        old_catalog = {"antigravity": {
+            "default": {"model": "gemini-4-neon-high", "effort": None},
+            "models": [{"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"}],
+        }}
+        cli.models.CACHE.write_text(json.dumps(old_catalog), encoding="utf-8")
+        before = cli.models.CACHE.read_bytes()
+        plan = cli.resolve_default("antigravity", {"model": None, "source": "CLI 預設"})
+        self.assertEqual((plan["model"], plan["model_known"]), (None, False))
+        with patch.object(sandbox, "network_restricted", return_value=True), \
+                patch.object(cli.models, "_run") as run, patch("sys.stdout", io.StringIO()) as out:
+            cli.cmd_models(None, argparse.Namespace(refresh=False, json=True))
+        run.assert_not_called()
+        catalog = json.loads(out.getvalue())["antigravity"]
+        self.assertEqual(catalog["models"], old_catalog["antigravity"]["models"])
+        self.assertIsNone(catalog["default"]["model"])
+        self.assertEqual(cli.models.CACHE.read_bytes(), before)
+
     def test_session_keeps_its_original_settings(self):
         """延續對話沿用那段對話原本的模型；專案設定之後改了也不換；查不到原設定時不指定模型，不拿目前設定冒充"""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1222,10 +1240,10 @@ class TestTiers(unittest.TestCase):
             self.assertTrue(cli.load_state(thread)["relay"]["model_known"])
 
     def test_missing_pool_is_unknown_not_another_pool(self):
-        u = {"remaining_pct": 97.0, "resets_at": 1, "pools": {
-            "gemini-3.8-flash": {"label": "Gemini 3.8 Flash", "short_label": "Flash 3.8", "remaining_pct": 97.0, "resets_at": 1}}}
+        u = {"schema": 3, "pool": "gemini", "remaining_pct": 97.0,
+             "pools": {"gemini": {"label": "Gemini Models", "models": ["Gemini 4 Neon"], "remaining_pct": 97.0}}}
         with patch.object(quota, "usage", return_value=u):
-            self.assertIsNone(quota.usage_for("antigravity", "gemini-4-argon-high"))
+            self.assertIsNone(quota.usage_for("antigravity", "claude-opus-5-5-high"))
         with patch.object(quota, "usage", return_value={"remaining_pct": 97.0}):   # 沒有任何池的資料
             self.assertIsNone(quota.usage_for("antigravity", "gemini-4-argon-high"))
 
@@ -1251,12 +1269,15 @@ class TestTiers(unittest.TestCase):
         self.assertIsNone(shares.call_tokens({"input_tokens": 100}))
 
     def test_usage_for_antigravity_pool(self):
-        u = {"remaining_pct": 97.0, "resets_at": 1, "pools": {
-            "gemini-4-argon": {"label": "Gemini 4 Argon", "short_label": "Argon", "remaining_pct": 30.0, "resets_at": 2},
-            "gemini-3.8-flash": {"label": "Gemini 3.8 Flash", "short_label": "Flash 3.8", "remaining_pct": 97.0, "resets_at": 1}}}
+        u = {"schema": 3, "pool": "gemini", "remaining_pct": 97.0, "pools": {
+            "gemini": {"short_label": "Gemini", "remaining_pct": 97.0, "window": "5h", "windows": {
+                "5h": {"window": "5h", "label": "5 小時", "remaining_pct": 97.0, "resets_at": None}}},
+            "3p": {"short_label": "Claude / GPT", "remaining_pct": 30.0, "window": "weekly", "windows": {
+                "weekly": {"window": "weekly", "label": "每週", "remaining_pct": 30.0, "resets_at": None}}},
+        }}
         with patch.object(quota, "usage", return_value=u):
-            self.assertEqual(quota.usage_for("antigravity", "gemini-4-argon-high")["remaining_pct"], 30.0)
-            self.assertEqual(quota.usage_for("antigravity", "gemini-4-argon-high")["window_label"], "Argon")
+            self.assertEqual(quota.usage_for("antigravity", "claude-opus-5-5-high")["remaining_pct"], 30.0)
+            self.assertEqual(quota.usage_for("antigravity", "claude-opus-5-5-high")["window_label"], "Claude / GPT 每週")
             self.assertEqual(quota.usage_for("antigravity", None)["remaining_pct"], 97.0)
         with patch.object(quota, "usage", return_value={"remaining_pct": 60.0}):
             self.assertEqual(quota.usage_for("claude", "opus")["remaining_pct"], 60.0)
@@ -2318,94 +2339,38 @@ class TestQuotaWindows(unittest.TestCase):
         self.assertNotIn("，重置", quota.describe("Antigravity", u2))
         self.assertIn("100%", quota.describe("Antigravity", u2))
 
-    def test_antigravity_argon_and_flash_separate_pools(self):
-        status_payload = {
-            "userStatus": {
-                "cascadeModelConfigData": {
-                    "defaultOverrideModelConfig": {"modelOrAlias": {"model": "M418"}},
-                    "clientModelSorts": [{
-                        "groups": [{
-                            "modelLabels": [
-                                "Gemini 4 Argon (Medium)",
-                                "Gemini 4 Argon (High)",
-                                "Gemini 3.8 Flash (High)",
-                                "Claude Sonnet 5.5 (High)",
-                            ]
-                        }]
-                    }],
-                    "clientModelConfigs": [
-                        {
-                            "label": "Gemini 3.8 Flash (High)",
-                            "modelId": "gemini-3.8-flash-high",
-                            "modelOrAlias": {"model": "M318"},
-                            "quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-10-16T19:35:22Z"},
-                        },
-                        {
-                            "label": "Gemini 4 Argon (Medium)",
-                            "modelId": "gemini-4-argon-medium",
-                            "modelOrAlias": {"model": "M418"},
-                            "quotaInfo": {"remainingFraction": 0.412, "resetTime": "2026-10-22T22:48:43Z"},
-                        },
-                        {
-                            "label": "Gemini 4 Argon (High)",
-                            "modelId": "gemini-4-argon-high",
-                            "modelOrAlias": {"model": "M417"},
-                            "quotaInfo": {"remainingFraction": 0.412, "resetTime": "2026-10-22T22:48:43Z"},
-                        },
-                        {
-                            "label": "Claude Sonnet 5.5 (High)",
-                            "modelId": "claude-sonnet-5-5-high",
-                            "modelOrAlias": {"model": "M405"},
-                            "quotaInfo": {"remainingFraction": 0.85, "resetTime": "2026-10-16T19:35:22Z"},
-                        },
-                    ],
-                }
-            }
-        }
-        with patch.object(quota, "_candidates", return_value=[{"protocol": "http", "port": 1234, "csrf": "tok"}]), \
-                patch.object(quota, "_request", return_value=json.dumps(status_payload)):
+    def test_antigravity_usage_shared_pools_follow_configured_model(self):
+        groups = [
+            {"name": "Gemini Models", "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+             "buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.412},
+                         {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1.0}]},
+            {"name": "Claude and GPT models", "description": "Models within this group: Claude Sonnet 5.5",
+             "buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.9},
+                         {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.85}]},
+        ]
+        stdout = json.dumps({"command": {"data": {"groups": groups}}})
+        with patch.dict(os.environ, {"AGORA_INVOKED": "", "AGORA_AGY_POOL": ""}), \
+                patch.object(sandbox, "network_restricted", return_value=False), \
+                patch.object(quota, "find_agy", return_value="agy"), \
+                patch.object(quota.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout, "")):
             queried = quota.query_antigravity()
-        self.assertIsNotNone(queried)
-        self.assertEqual(queried["default_model"], "gemini-4-argon-medium")
-        self.assertIn("gemini-4-argon", queried["pools"])
-        self.assertIn("gemini-3.8-flash", queried["pools"])
-        self.assertIn("claude", queried["pools"])
-        self.assertEqual(queried["pools"]["gemini-4-argon"]["remaining_pct"], 41.2)
-        self.assertEqual(queried["pools"]["gemini-4-argon"]["short_label"], "Argon")
-        self.assertEqual(queried["pools"]["gemini-3.8-flash"]["remaining_pct"], 100.0)
-        self.assertEqual(queried["pools"]["gemini-3.8-flash"]["short_label"], "Flash 3.8")
-
-        future = int(time.time()) + 36000
-        for p in queried["pools"].values():
-            p["resets_at"] = future
+            self.assertEqual((queried["source"], queried["schema"]), ("agy-usage", 3))
+        self.assertNotIn("default_model", queried)
+        self.assertEqual(set(queried["pools"]), {"gemini", "3p"})
 
         with patch.object(quota, "_read_json", return_value=queried):
-            # 未指定模型時，使用 default_model（gemini-4-argon-medium → Argon 41.2%）
-            with patch.object(quota, "_configured_agy_model", return_value=None):
-                u_def = quota.antigravity_usage()
-                self.assertEqual(u_def["window"], "gemini-4-argon")
-                self.assertEqual(u_def["window_label"], "Argon")
-                self.assertEqual(u_def["remaining_pct"], 41.2)
-                self.assertIn("gemini-4-argon", u_def["windows"])
-                self.assertIn("gemini-3.8-flash", u_def["windows"])
-                self.assertTrue(u_def["windows"]["gemini-4-argon"]["active"])
-                self.assertFalse(u_def["windows"]["gemini-3.8-flash"]["active"])
+            for model in (None, "gemini-4-neon-medium", "gemini-4-carbon-high"):
+                with self.subTest(model=model), patch.object(quota, "_configured_agy_model", return_value=model):
+                    usage = quota.antigravity_usage()
+                    self.assertEqual((usage["pool"], usage["window"]), ("gemini", "weekly"))
+                    self.assertEqual(usage["window_label"], "Gemini 每週")
+                    self.assertAlmostEqual(usage["remaining_pct"], 41.2)
+                    self.assertEqual(usage["windows"]["5h"]["remaining_pct"], 100)
 
-            # 專案選用 gemini-3.8-flash-high 時，主額度對應 Flash 3.8（100%）
-            with patch.object(quota, "_configured_agy_model", return_value="gemini-3.8-flash-high"):
-                u_flash = quota.antigravity_usage()
-                self.assertEqual(u_flash["window"], "gemini-3.8-flash")
-                self.assertEqual(u_flash["window_label"], "Flash 3.8")
-                self.assertEqual(u_flash["remaining_pct"], 100.0)
-                self.assertTrue(u_flash["windows"]["gemini-3.8-flash"]["active"])
-                self.assertFalse(u_flash["windows"]["gemini-4-argon"]["active"])
-
-            # 專案選用 claude-sonnet-5-5-high 時，主額度對應 Claude（85%）
             with patch.object(quota, "_configured_agy_model", return_value="claude-sonnet-5-5-high"):
-                u_claude = quota.antigravity_usage()
-                self.assertEqual(u_claude["window"], "claude")
-                self.assertEqual(u_claude["remaining_pct"], 85.0)
-                self.assertIn("claude", u_claude["windows"])
+                usage = quota.antigravity_usage()
+                self.assertEqual((usage["pool"], usage["window"], usage["remaining_pct"]), ("3p", "5h", 85))
+                self.assertEqual(usage["windows"]["weekly"]["remaining_pct"], 90)
 
 
 class TestBuildAndSandbox(unittest.TestCase):
