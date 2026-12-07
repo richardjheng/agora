@@ -11,12 +11,40 @@ Claude Code status line：顯示用量，並把 rate_limits 寫入快照檔供 h
 """
 
 import json
+import os
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 
 SNAPSHOT = Path.home() / ".claude" / "usage_snapshot.json"
+
+
+def _write_snapshot(path: Path, snapshot: dict) -> None:
+    # Keep the standalone hook free of quota's startup work and side effects.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            json.dump(snapshot, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(6):
+            try:
+                os.replace(temp_path, path)
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def main():
@@ -30,9 +58,10 @@ def main():
 
     if windows:
         snapshot = {"updated_at": int(time.time()), "session_id": data.get("session_id"), **windows}
-        tmp = SNAPSHOT.with_suffix(".tmp")
-        tmp.write_text(json.dumps(snapshot), encoding="utf-8")
-        tmp.replace(SNAPSHOT)
+        try:
+            _write_snapshot(SNAPSHOT, snapshot)
+        except OSError:
+            pass
 
     parts = []
     model = (data.get("model") or {}).get("display_name")

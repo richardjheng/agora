@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,10 +70,39 @@ except OSError:  # 沙箱內的接手方可能無權建立
     pass
 
 
-def _write_json(path: Path, data: dict):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            json.dump(data, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(6):
+            try:
+                os.replace(temp_path, path)
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def _try_write_json(path: Path, data: dict) -> bool:
+    try:
+        _write_json(path, data)
+    except OSError as exc:
+        summary = " ".join(str(exc).splitlines())
+        print(f"警告：無法寫入快取 {path.name}（{summary}）", file=sys.stderr)
+        return False
+    return True
 
 
 def _read_json(path: Path) -> dict | None:
@@ -112,9 +142,10 @@ def windows_from_rate_limit_info(info: dict) -> dict:
     return windows
 
 
-def write_claude_snapshot(windows: dict, source: str):
+def write_claude_snapshot(windows: dict, source: str) -> bool:
     if windows:
-        _write_json(CLAUDE_SNAPSHOT, {"updated_at": int(time.time()), "source": source, **windows})
+        return _try_write_json(CLAUDE_SNAPSHOT, {"updated_at": int(time.time()), "source": source, **windows})
+    return True
 
 
 def probe_claude(timeout: int = 90) -> bool:
@@ -134,8 +165,7 @@ def probe_claude(timeout: int = 90) -> bool:
         except json.JSONDecodeError:
             continue
         if event.get("type") == "rate_limit_event":
-            write_claude_snapshot(windows_from_rate_limit_info(event.get("rate_limit_info") or {}), "probe")
-            return True
+            return write_claude_snapshot(windows_from_rate_limit_info(event.get("rate_limit_info") or {}), "probe")
     return False
 
 
@@ -246,8 +276,7 @@ def update_codex_snapshot_from_session(thread_id: str | None = None) -> bool:
     snapshot = _codex_snapshot_from_session(thread_id)
     if snapshot is None:
         return False
-    _write_json(CODEX_SNAPSHOT, snapshot)
-    return True
+    return _try_write_json(CODEX_SNAPSHOT, snapshot)
 
 
 def codex_window_label(key: str, minutes: int | None) -> str:
@@ -498,10 +527,7 @@ def _record_agy_error(error: str) -> None:
         cache = {}
     cache["last_error"] = error
     cache["last_error_at"] = int(time.time())
-    try:
-        _write_json(AGY_CACHE, cache)
-    except OSError:
-        pass
+    _try_write_json(AGY_CACHE, cache)
 
 
 def refresh(force: bool = False, min_interval: int = 60) -> None:
@@ -518,7 +544,7 @@ def refresh(force: bool = False, min_interval: int = 60) -> None:
         return
     agy = query_antigravity()
     if agy:
-        _write_json(AGY_CACHE, agy)
+        _try_write_json(AGY_CACHE, agy)
     elif _LAST_AGY_ERROR:
         _record_agy_error(_LAST_AGY_ERROR)
     update_codex_snapshot_from_session()
@@ -640,10 +666,7 @@ def mark_blocked(party: str, message: str, reason: str | None = None) -> dict:
     """記下這一方暫時不能用（直到下一次成功呼叫，或 agora quota --unblock）"""
     data = blocked_all()
     data[party] = {"reason": reason or billing_reason(message), "message": (message or "")[:500], "at": int(time.time())}
-    try:
-        _write_json(BLOCKED_FILE, data)
-    except OSError:
-        pass
+    _try_write_json(BLOCKED_FILE, data)
     return data[party]
 
 
@@ -652,11 +675,7 @@ def clear_blocked(party: str) -> bool:
     if party not in data:
         return False
     data.pop(party)
-    try:
-        _write_json(BLOCKED_FILE, data)
-    except OSError:
-        return False
-    return True
+    return _try_write_json(BLOCKED_FILE, data)
 
 
 USAGE = {"claude": claude_usage, "antigravity": antigravity_usage, "codex": codex_usage}

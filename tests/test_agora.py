@@ -534,6 +534,40 @@ class TestLive(unittest.TestCase):
             self.assertNotIn("半則回覆", (thread / "transcript.md").read_text(encoding="utf-8"))
 
 
+class TestDiscussionCacheFailures(unittest.TestCase):
+    def test_call_claude_keeps_reply_when_quota_cache_write_fails(self):
+        events = [
+            {"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "five_hour", "utilization": 0.4}},
+            {"type": "result", "result": "Claude reply", "session_id": "mock-session"},
+        ]
+        with patch.object(quota, "find_claude", return_value="mock-claude"), \
+                patch.object(parties, "_run", return_value=(events, "")), \
+                patch.object(quota, "_write_json", side_effect=PermissionError("file busy")) as write, \
+                patch("sys.stderr", io.StringIO()) as stderr:
+            reply, session_id, _ = parties.call_claude("prompt", None, {}, False, Path("."), 30, Path("."))
+        self.assertEqual((reply, session_id), ("Claude reply", "mock-session"))
+        self.assertEqual(write.call_args.args[0], quota.CLAUDE_SNAPSHOT)
+        self.assertIn(quota.CLAUDE_SNAPSHOT.name, stderr.getvalue())
+        self.assertIn("file busy", stderr.getvalue())
+
+    def test_call_codex_keeps_reply_when_quota_cache_write_fails(self):
+        events = [
+            {"type": "thread.started", "thread_id": "mock-thread"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Codex reply"}},
+        ]
+        with patch.object(quota, "find_codex", return_value="mock-codex"), \
+                patch.object(parties, "_run", return_value=(events, "")), \
+                patch.object(quota, "_codex_snapshot_from_session", return_value={"updated_at": 1}) as snapshot, \
+                patch.object(quota, "_write_json", side_effect=PermissionError("file busy")) as write, \
+                patch("sys.stderr", io.StringIO()) as stderr:
+            reply, thread_id, _ = parties.call_codex("prompt", None, {}, False, Path("."), 30, Path("."))
+        self.assertEqual((reply, thread_id), ("Codex reply", "mock-thread"))
+        snapshot.assert_called_once_with("mock-thread")
+        self.assertEqual(write.call_args.args[0], quota.CODEX_SNAPSHOT)
+        self.assertIn(quota.CODEX_SNAPSHOT.name, stderr.getvalue())
+        self.assertIn("file busy", stderr.getvalue())
+
+
 class TestDiscussionFailures(unittest.TestCase):
     def setup_thread(self, tmp):
         ws = cli.Workspace(Path(tmp))
