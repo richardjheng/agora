@@ -869,7 +869,6 @@ def invoke(ws: Workspace, thread: Path, party: str, upto: Optional[int] = None) 
     def record(fresh):
         info = fresh["parties"].setdefault(party, new_party())
         info["session_id"] = session_id
-        fresh.setdefault("absences", [])
         add_message(thread, fresh, party, reply, via_cli=True, meta=call_meta(opts, usage_entry, meta),
                     stats=usage_entry, requested=opts)
         info["seen"] = seen   # 它自己的回覆在 build_prompt 會略過；呼叫期間別人加的訊息下次才轉給它
@@ -895,6 +894,7 @@ def cmd_new(ws: Workspace, args):
         "parties_fixed": bool(args.parties),   # 明確指定參與者：之後在專案勾選的 AI 不自動加入
         "messages": [],
         "absences": [],
+        "absences_complete": True,
     }
     save_state(thread, state)
     (thread / "transcript.md").write_text(
@@ -1101,13 +1101,14 @@ def suggest_other(ws: Workspace, party: str) -> Optional[str]:
 
 
 def _format_absences_for_summary(state: dict) -> str:
-    """組裝討論總結用的各輪最終缺席區塊；舊討論串無此欄位時標示未知，不推定。"""
-    if "absences" not in state or not isinstance(state.get("absences"), list):
-        return "【各輪缺席紀錄】\n舊討論串未記錄各輪最終缺席（狀態未知，請勿推定各方是否完成所有輪次）。"
-    absences = state["absences"]
-    if not absences:
-        return ""
-    lines = ["【各輪缺席紀錄】（下列輪次最終未完成，該輪不構成多方共識）"]
+    """列出已記錄的最終缺席，並標示舊討論串的未知狀態。"""
+    absences = state.get("absences")
+    lines = ["【各輪缺席紀錄】"]
+    if state.get("absences_complete") is not True or not isinstance(absences, list):
+        lines.append("舊討論串升級前的輪次缺席狀態未知，請勿推定各方是否完成所有輪次。")
+    if not isinstance(absences, list):
+        return "\n".join(lines)
+    entries = []
     for item in absences:
         if not isinstance(item, dict):
             continue
@@ -1118,7 +1119,10 @@ def _format_absences_for_summary(state: dict) -> str:
         reason = item.get("reason") or ""
         when = item.get("time") or ""
         detail = "；".join(x for x in (kind, reason, when) if x)
-        lines.append(f"- {pos}：{who} 缺席／本輪未完成（{detail}）")
+        entries.append(f"- {pos}：{who} 缺席／本輪未完成（{detail}）")
+    if entries:
+        lines[0] += "（下列輪次最終未完成，該輪不構成多方共識）"
+        lines.extend(entries)
     return "\n".join(lines) if len(lines) > 1 else ""
 
 

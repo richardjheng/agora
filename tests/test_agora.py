@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -2975,8 +2975,23 @@ class TestContextLimitAndAbsences(unittest.TestCase):
         state = state_with(["claude", "antigravity"], messages or [("claude", "請看這份設計", False)])
         if include_absences:
             state["absences"] = []
+            state["absences_complete"] = True
         cli.save_state(thread, state)
         return ws, thread
+
+    def test_new_thread_starts_with_complete_absence_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = cli.Workspace(Path(tmp))
+            args = argparse.Namespace(topic="新討論", parties=None, model=None, effort=None)
+            with patch.object(cli, "guard_nested"), \
+                    patch.object(cli.Workspace, "enabled", return_value=["claude", "antigravity"]), \
+                    patch("sys.stdout", io.StringIO()):
+                cli.cmd_new(ws, args)
+            thread, = ws.threads.iterdir()
+            state = cli.load_state(thread)
+            self.assertIs(state["absences_complete"], True)
+            self.assertEqual(state["absences"], [])
+            self.assertEqual(cli._format_absences_for_summary(state), "")
 
     def test_first_prompt_warns_not_to_read_large_files_or_pdf_whole(self):
         ws = cli.Workspace(Path(tempfile.gettempdir()))
@@ -3103,29 +3118,51 @@ class TestContextLimitAndAbsences(unittest.TestCase):
             self.assertIn("Antigravity", summary_note)
             self.assertIn("缺席", summary_note)
             self.assertIn("不構成多方共識", summary_note)
+            self.assertNotIn("舊討論串", summary_note)
 
     def test_summarize_prompt_marks_old_thread_absences_unknown(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ws, thread = self._make_thread(tmp, include_absences=False)
-            captured = []
+        for fails in (False, True):
+            with self.subTest(fails=fails), tempfile.TemporaryDirectory() as tmp:
+                self._assert_old_thread_summary(tmp, fails)
 
-            def fake_call_party(party, prompt, *args, **kwargs):
-                captured.append(prompt)
-                return "## 共識\n無\n## 工作單\n無", "s1", "1s"
+    def _assert_old_thread_summary(self, tmp, fails):
+        ws, thread = self._make_thread(tmp, include_absences=False)
+        caller = Mock(return_value=("成功回覆", "s1", "1s"))
+        if fails:
+            caller.side_effect = parties.CallError("context limit", kind="context_limit")
+        with patch.dict(cli.CALLERS, {"antigravity": caller}), \
+                patch.object(cli, "call_opts", return_value={}), \
+                patch.object(cli, "git_status", return_value=""), \
+                patch.object(cli.jobs, "set_current"), \
+                patch.object(cli.shares, "record_call", return_value={}), \
+                patch("sys.stderr", io.StringIO()):
+            if fails:
+                with self.assertRaises(cli.CallFailed):
+                    cli.invoke(ws, thread, "antigravity")
+            else:
+                cli.invoke(ws, thread, "antigravity")
+                self.assertNotIn("absences", cli.load_state(thread))
+        captured = []
 
-            args = argparse.Namespace(thread="t1", by="claude")
-            with patch.dict(os.environ, {jobs.JOB_ENV: str(thread)}), \
-                    patch.object(cli.quota, "usage", return_value={"remaining_pct": 80}), \
-                    patch.object(cli.quota, "low", return_value=False), \
-                    patch.object(cli, "call_party", side_effect=fake_call_party), \
-                    patch.object(cli.jobs, "set_current"), \
-                    patch.object(cli.shares, "record_call", return_value={}), \
-                    patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
-                cli.cmd_summarize(ws, args)
+        def fake_call_party(party, prompt, *args, **kwargs):
+            captured.append(prompt)
+            return "## 共識\n無\n## 工作單\n無", "s1", "1s"
 
-            self.assertEqual(len(captured), 1)
-            self.assertIn("舊討論串", captured[0])
-            self.assertIn("未知", captured[0])
+        args = argparse.Namespace(thread="t1", by="claude")
+        with patch.dict(os.environ, {jobs.JOB_ENV: str(thread)}), \
+                patch.object(cli.quota, "usage", return_value={"remaining_pct": 80}), \
+                patch.object(cli.quota, "low", return_value=False), \
+                patch.object(cli, "call_party", side_effect=fake_call_party), \
+                patch.object(cli.jobs, "set_current"), \
+                patch.object(cli.shares, "record_call", return_value={}), \
+                patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            cli.cmd_summarize(ws, args)
+
+        self.assertEqual(len(captured), 1)
+        self.assertIn("舊討論串", captured[0])
+        self.assertIn("未知", captured[0])
+        if fails:
+            self.assertIn("- 第 1 則訊息後：Antigravity 缺席／本輪未完成", captured[0])
 
     def test_work_mode_context_limit_zero_retries_even_with_denial_and_low_quota(self):
         with tempfile.TemporaryDirectory() as tmp:
