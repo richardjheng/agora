@@ -54,6 +54,8 @@ class TestClassify(unittest.TestCase):
             {"error": parties.CallError("rate limit", quota_exhausted=True, kind="quota")},
             {"type": "call_error", "kind": "billing"},
             {"type": "call_error", "kind": "auth"},
+            {"type": "call_error", "kind": "context_limit"},
+            {"error": parties.CallError("prompt is too long", kind="context_limit")},
             {"type": "call_error", "kind": "network"},
             {"type": "network", "operation": "send"},
             {"type": "user_cancelled", "operation": "assign"},
@@ -71,6 +73,22 @@ class TestClassify(unittest.TestCase):
         for event in (None, {}, "not-a-dict", {"type": "info"}, {"operation": "merge", "status": "ok"}, {"ok": True, "type": "merge_failed"}):
             with self.subTest(event=event):
                 self.assertIsNone(report.classify(event))
+
+    def test_context_limit_error_code_and_record_only(self):
+        events = [
+            {"type": "call_error", "kind": "context_limit", "operation": "send"},
+            {"error": parties.CallError("input token count exceeds the maximum", kind="context_limit"), "operation": "send"},
+        ]
+        for event in events:
+            with self.subTest(event=event):
+                self.assertEqual(report.classify(event), "record")
+                self.assertEqual(report.error_code(event), report.CODE_CALL_CONTEXT_LIMIT)
+                self.assertEqual(report.error_code(event), "AGORA-CALL-CONTEXT-LIMIT")
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = report.process_event(Path(tmp), events[0], history_file=Path(tmp) / "history.json")
+            self.assertEqual(outcome["action"], "record")
+            self.assertEqual(report.list_drafts(Path(tmp)), [])
+            self.assertIn(report.CODE_CALL_CONTEXT_LIMIT, report._DEFAULT_SUMMARIES)
 
 
 class TestSanitize(unittest.TestCase):

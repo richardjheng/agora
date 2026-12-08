@@ -69,6 +69,15 @@ AUTH_ERROR = re.compile(r"\bauth(?:entication|orization)?\s+(?:failed|failure|ti
                         r"\bstatus(?:[\s_-]?code)?(?:\\?[\"'])?\s*[:=]?\s*401\b|"
                         r"\b401\s+unauthorized\b|"
                         r"\\?[\"']code\\?[\"']\s*:\s*401\b", re.I)
+CONTEXT_LIMIT_ERROR = re.compile(
+    r"\bcontext_length_exceeded\b|"
+    r"\bprompt\s+is\s+too\s+long\b|"
+    r"\binput\s+token\s+count\s+exceeds\s+the\s+maximum\b|"
+    r"\bexceeds\s+the\s+maximum\s+number\s+of\s+tokens\b|"
+    r"\b(?:exceed(?:s|ed|ing)?|limit|too\s+long)\b[^\n]{0,80}\b(?:context\s+window|maximum\s+context(?:\s+length)?)\b|"
+    r"\b(?:context\s+window|maximum\s+context(?:\s+length)?)\b[^\n]{0,80}\b(?:exceed(?:s|ed|ing)?|limit|too\s+long)\b",
+    re.I,
+)
 NETWORK_ERROR = re.compile(r"connection (?:refused|reset|timed out)|connect(?:ion)? timeout|"
                            r"failed to (?:connect|resolve)|could not resolve|name resolution|"
                            r"no such host|dns (?:error|failure)|getaddrinfo|econnrefused|enotfound|"
@@ -153,7 +162,7 @@ def canonical(name: str) -> str:
 
 
 def error_kind(result, *texts: str) -> Optional[str]:
-    """失敗的種類：auth、billing、quota、network 或 None（原因未明）。
+    """失敗的種類：auth、billing、context_limit、quota、network 或 None（原因未明）。
     只比對錯誤訊息，略過 result 裡的 ID、用量、耗時等欄位（UUID 與數字常剛好含 429）"""
     def strip(x):
         if isinstance(x, dict):
@@ -170,6 +179,8 @@ def error_kind(result, *texts: str) -> Optional[str]:
         return "auth"
     if BILLING_ERROR.search(text):
         return "billing"
+    if CONTEXT_LIMIT_ERROR.search(text):
+        return "context_limit"
     if QUOTA_ERROR.search(text):
         return "quota"
     if NETWORK_ERROR.search(text):
@@ -912,6 +923,7 @@ AGY_ADVICE = {
     "unknown": "原因未明；請依下列診斷在一般終端查證，勿重複送出等價請求。",
     "quota": "請等額度重置或改用其他可用的 AI。",
     "billing": "請檢查帳務或訂閱權限，處理後再解除無法使用標記。",
+    "context_limit": "輸入超過模型上限（多半是讀入大檔／PDF 或重試累積），請縮小範圍、PDF 指定頁碼／章節後開新對話再試，勿接續同一 session 重送。",
 }
 
 
