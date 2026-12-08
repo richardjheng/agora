@@ -130,6 +130,18 @@ $A consent revoke                                   # 撤銷此工作區的外�
 `--allow` 多路徑可寫成 `--allow "src/**" --allow "tests/*"` 或 `--allow "src/**,tests/*"`，兩種可混用，也可用換行分隔。
 命中機密規則的檔案，只有在 `--allow` 明列完整字面路徑（不含 `*?[`），且檔名以 `.example`、`.sample`、`.template`、`.dist` 結尾時才例外允許提交（例如 `--allow ".env.example"`）；glob 不解除機密限制，其他機密字面路徑會在分派前拒絕，`.git`／`.agora`／`.venv`／`venv` 仍禁止。
 
+### Windows／PowerShell 訊息編碼
+
+Windows PowerShell 5.1 將 here-string 透過管線交給 Python 等外部程式時，預設的 `$OutputEncoding` 可能先把中文等非 ASCII 字元換成 `?`。使用管線前先執行下列設定，或用編輯器或檔案工具直接以 UTF-8 寫檔，再用 `--file` 送出。
+
+```powershell
+$OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+```
+
+送出前，先用 `Get-Content -Raw -Encoding UTF8 -LiteralPath .\msg.md` 核對檔案內容。
+
+Agora 會檢查 `--file`、`--message` 與 stdin 的訊息內容，略過 Markdown 的三反引號程式碼區塊。若其餘內容有至少 10 個 `?`、占非空白字元至少 30%，且有連續的 `??`，Agora 會拒送。未達拒送門檻但出現 Unicode 取代字元 `U+FFFD` 時，Agora 會在 stderr 顯示警告並繼續。確認問號是刻意保留的內容後，可以加上 `--allow-lossy` 原樣送出。
+
 ## 等待分派結果
 
 `status <id> --wait N` 等到接手結束或超過 N 秒。加 `--wait` 時以 exit code 區分結果，腳本不必再解析 `state.json`：

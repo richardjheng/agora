@@ -56,6 +56,7 @@ Codex 執行會呼叫其他 AI 的 `send`／`reply`／`auto`／`assign`（含 `-
      T=$(python D:/github/agora/agora.py new "主題")
      python D:/github/agora/agora.py send "$T" --from claude --blind --file 開場.md
      ```
+     Windows PowerShell 5.1 請用 UTF-8 寫檔並在 `--file` 送出前核對文字。管線設定見 `D:/github/agora/README.md` 的「Windows／PowerShell 訊息編碼」。
      `--blind` 讓各方看不到同一輪其他人的答案，避免被先回覆的人帶著走。
    - **查 bug、驗證事實類**：開場附上你的查證結果與立場（引用 檔案:行號），照常 `send`（不加 `--blind`）。
 3. 獨立作答之後送出互評（你有被勾選時，把你的獨立答案放在最前面）：

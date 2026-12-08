@@ -297,6 +297,35 @@ def add_system_note(thread: Path, text: str):
     append_transcript(thread, "\n> " + text.replace("\n", "\n> ") + "\n")
 
 
+def check_message_encoding(text: str, allow_lossy: bool) -> None:
+    prose_lines = []
+    fence_length = 0
+    for line in text.splitlines():
+        fence = re.fullmatch(r" {0,3}(`{3,})([^`]*)", line)
+        if fence_length:
+            if fence and len(fence[1]) >= fence_length and not fence[2].strip(" \t"):
+                fence_length = 0
+        elif fence:
+            fence_length = len(fence[1])
+        else:
+            prose_lines.append(line)
+
+    prose = "\n".join(prose_lines)
+    question_marks = prose.count("?")
+    non_whitespace = sum(not char.isspace() for char in prose)
+    if question_marks >= 10 and question_marks * 10 >= non_whitespace * 3 and "??" in prose:
+        if not allow_lossy:
+            sys.exit(
+                "訊息疑似編碼損壞（大量問號）。\n"
+                "請在 PowerShell 使用管線前設定 "
+                "$OutputEncoding = New-Object System.Text.UTF8Encoding($false)，"
+                "或用編輯器／檔案工具以 UTF-8 寫檔後使用 --file。\n"
+                "確認要原樣送出時，可加上 --allow-lossy。"
+            )
+    elif "\ufffd" in prose:
+        print("警告：訊息含有 Unicode 取代字元 U+FFFD，請核對原始編碼。", file=sys.stderr)
+
+
 def read_message(args) -> str:
     message = getattr(args, "message", None)
     file = getattr(args, "file", None)
@@ -312,6 +341,9 @@ def read_message(args) -> str:
         text = sys.stdin.read()
     if not text.strip():
         sys.exit("訊息內容是空的。")
+    # 背景程序讀取前景已檢查或明確允許的 job_input.md。
+    if not os.getenv(jobs.JOB_ENV):
+        check_message_encoding(text, getattr(args, "allow_lossy", False))
     return text
 
 
@@ -5252,6 +5284,7 @@ def add_message_args(p):
     group = p.add_mutually_exclusive_group()
     group.add_argument("--message")
     group.add_argument("--file")
+    p.add_argument("--allow-lossy", action="store_true", help="允許原樣送出含大量問號、疑似編碼損壞的訊息")
 
 
 def main(argv=None):
