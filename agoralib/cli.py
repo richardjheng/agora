@@ -40,7 +40,7 @@ except ImportError:  # Python 3.9 and 3.10
 from agoralib import __version__, checkqueue, checksummary, completions, config, consent, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, worktree
 from agoralib import baseline as failure_baseline
 from agoralib.parties import (AGORA_ROOT as AGORA_ROOT_DIR, AI_PARTIES, CALLERS, HUMAN, NAMES,
-                              LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical,
+                              LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical, redact,
                               STREAM_INTERRUPTED, no_space_path, quote_path, AGY_SUBAGENT_TOOLS)
 
 TIMEOUT = int(os.getenv("AGORA_TIMEOUT", "600"))
@@ -64,7 +64,7 @@ PREAMBLE = """\
 工作區：{workspace}
 
 討論規則：
-1. 這是唯讀討論。請用讀檔與搜尋工具查證，不要建立、修改、刪除檔案或執行會改變狀態的指令。
+1. 這是唯讀討論。請用讀檔與搜尋工具查證，不要建立、修改、刪除檔案或執行會改變狀態的指令；大檔／PDF 請分頁或搜尋定位，不要整份讀入。
 2. 不要自行執行 agora.py 的討論或分派指令；你的回覆會由工具自動轉給其他人。
 3. 用繁體中文、一般技術文風回覆。
 4. 直接表達立場：同意就說同意並補充，不同意就說明理由；引用程式碼時標出 檔案:行號。對方的論點要先查證再接受。
@@ -754,6 +754,50 @@ class CallFailed(SystemExit):
     """某一方沒有回覆（已寫進逐字稿）；send 會繼續請其他人回覆，其他指令照常結束"""
 
 
+def _denial_action_label(action: Optional[str]) -> str:
+    raw = str(action or "").strip()
+    kind = denial_kind(raw)
+    if kind != "other":
+        return kind
+    return redact(raw) if raw else "unknown"
+
+
+def _denial_reason(e: CallError) -> Optional[str]:
+    diag = e.diagnostics if isinstance(e.diagnostics, dict) else {}
+    candidates = []
+    if isinstance(diag.get("result_error"), str) and diag["result_error"].strip():
+        candidates.append(diag["result_error"])
+    for item in diag.get("denied_actions") or []:
+        if isinstance(item, dict):
+            for key in ("reason", "detail", "message", "error"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val)
+    for raw in candidates:
+        cleaned = " ".join(redact(raw).split())
+        if cleaned:
+            return cleaned[:200] + ("…" if len(cleaned) > 200 else "")
+    return None
+
+
+def _denial_transcript_summary(e: CallError) -> str:
+    actions = list(dict.fromkeys(_denial_action_label(d.get("action")) for d in (e.denials or [])))
+    if not actions:
+        actions = ["unknown"]
+    parts = [f"工具類別：{'、'.join(actions)}"]
+    reason = _denial_reason(e)
+    if reason:
+        parts.append(f"理由：{reason}")
+    return "；".join(parts)
+
+
+def _transcript_failure_summary(e: BaseException) -> str:
+    if isinstance(e, CallError) and e.denied and e.kind != "context_limit":
+        return f"工具被拒（{_denial_transcript_summary(e)}）"
+    head = str(e).split("\n診斷：", 1)[0].strip()
+    return redact(head) if head else type(e).__name__
+
+
 def invoke(ws: Workspace, thread: Path, party: str, upto: Optional[int] = None) -> str:
     """請 party 讀取未讀訊息並回覆；upto 見 build_prompt（獨立作答時只讀到這一則，之後的下次再轉給它）。
     呼叫 CLI 期間不持有 thread_lock，讓同一串的接手程序照常寫入：回覆回來後重新讀取 state 再寫入，
@@ -789,8 +833,9 @@ def invoke(ws: Workspace, thread: Path, party: str, upto: Optional[int] = None) 
             live.close()
             remember_failed_call(thread, shares.record_call(ws.root, party, thread.name, "discussion", opts["_stats"], False))
             sessions.append(getattr(e, "session_id", None))
-            if attempt == 1 and isinstance(e, CallError) and e.denied:
-                note = f"⚠️ {NAMES[party]} 用了不被允許的工具或終端指令，整輪被中斷；已提醒改用讀檔工具，重試一次。"
+            if attempt == 1 and isinstance(e, CallError) and e.kind != "context_limit" and e.denied:
+                summary = _denial_transcript_summary(e)
+                note = f"⚠️ {NAMES[party]} 用了不被允許的工具或終端指令（{summary}），整輪被中斷；已提醒改用讀檔工具，重試一次。"
                 add_system_note(thread, note)
                 print(note, file=sys.stderr, flush=True)
                 if e.session_id:   # 接續被中斷的那段對話（它已經讀過訊息），只送提醒
@@ -798,8 +843,22 @@ def invoke(ws: Workspace, thread: Path, party: str, upto: Optional[int] = None) 
                 else:
                     prompt += "\n\n" + DENIED_RETRY
                 continue
-            add_system_note(thread, f"⚠️ 呼叫 {NAMES[party]} 失敗：{e}")
-            save(lambda fresh: None)
+            detail = _transcript_failure_summary(e)
+            add_system_note(thread, f"⚠️ 呼叫 {NAMES[party]} 失敗：{detail}\n{NAMES[party]} 本輪未完成，本輪不構成多方共識。")
+            kind = e.kind if isinstance(e, CallError) and e.kind else (
+                "timeout" if isinstance(e, subprocess.TimeoutExpired) else "unknown"
+            )
+
+            def record_absence(fresh):
+                fresh.setdefault("absences", []).append({
+                    "party": party,
+                    "time": now_str(),
+                    "after_message": len(fresh.get("messages") or []),
+                    "kind": kind,
+                    "reason": detail,
+                })
+
+            save(record_absence)
             record_report_event(ws.control_root, _call_error_event(ws, party, "send", e, work=False), thread=thread)
             raise CallFailed(f"呼叫 {NAMES[party]} 失敗：{e}")
     live.close()
@@ -810,6 +869,7 @@ def invoke(ws: Workspace, thread: Path, party: str, upto: Optional[int] = None) 
     def record(fresh):
         info = fresh["parties"].setdefault(party, new_party())
         info["session_id"] = session_id
+        fresh.setdefault("absences", [])
         add_message(thread, fresh, party, reply, via_cli=True, meta=call_meta(opts, usage_entry, meta),
                     stats=usage_entry, requested=opts)
         info["seen"] = seen   # 它自己的回覆在 build_prompt 會略過；呼叫期間別人加的訊息下次才轉給它
@@ -834,6 +894,7 @@ def cmd_new(ws: Workspace, args):
         "parties": {p: new_party(models.get(p), efforts.get(p)) for p in parties},
         "parties_fixed": bool(args.parties),   # 明確指定參與者：之後在專案勾選的 AI 不自動加入
         "messages": [],
+        "absences": [],
     }
     save_state(thread, state)
     (thread / "transcript.md").write_text(
@@ -1039,6 +1100,28 @@ def suggest_other(ws: Workspace, party: str) -> Optional[str]:
     return max(others, key=lambda p: (quota.usage(p) or {}).get("remaining_pct", 0)) if others else None
 
 
+def _format_absences_for_summary(state: dict) -> str:
+    """組裝討論總結用的各輪最終缺席區塊；舊討論串無此欄位時標示未知，不推定。"""
+    if "absences" not in state or not isinstance(state.get("absences"), list):
+        return "【各輪缺席紀錄】\n舊討論串未記錄各輪最終缺席（狀態未知，請勿推定各方是否完成所有輪次）。"
+    absences = state["absences"]
+    if not absences:
+        return ""
+    lines = ["【各輪缺席紀錄】（下列輪次最終未完成，該輪不構成多方共識）"]
+    for item in absences:
+        if not isinstance(item, dict):
+            continue
+        who = NAMES.get(item.get("party"), item.get("party") or "未知")
+        after = item.get("after_message")
+        pos = f"第 {after} 則訊息後" if isinstance(after, int) else "輪次未知"
+        kind = item.get("kind") or "unknown"
+        reason = item.get("reason") or ""
+        when = item.get("time") or ""
+        detail = "；".join(x for x in (kind, reason, when) if x)
+        lines.append(f"- {pos}：{who} 缺席／本輪未完成（{detail}）")
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
 def cmd_summarize(ws: Workspace, args):
     """請指定的一方用新的對話讀完整逐字稿，產出共識、取捨、異議與工作單（存成 summary.md）"""
     guard_network()
@@ -1060,6 +1143,9 @@ def cmd_summarize(ws: Workspace, args):
         sys.exit("此討論串還沒有任何發言。")
     transcript = "\n\n".join(f"【{NAMES.get(m['speaker'], m['speaker'])} · {m['time']}】\n{m['text']}"
                              for m in messages)
+    absence_note = _format_absences_for_summary(state)
+    if absence_note:
+        transcript += "\n\n" + absence_note
     prompt = SUMMARY_PROMPT.format(me=NAMES[party], topic=state["topic"], count=len(messages),
                                    workspace=ws.root) + "\n" + transcript
     opts = call_opts(ws, state, party)
@@ -2617,40 +2703,43 @@ def cmd_work(ws: Workspace, args):
                 append_progress(thread, msg, str(e)[:500])
                 log(msg)
                 return
-            if exhausted or quota.low(party_usage(worker, relay.get("model"))):
-                if relay.get("dispatch_id"):
-                    update_relay(thread, status="stopped", waiting_until=None, error="接手方額度不足，已退出，不等待重置。")
-                    append_progress(thread, "接手方額度不足", "已退出，不等待重置；呼叫重試不計為新派工。")
-                    return
-                quota.refresh(force=True)
-                if not quota.low(party_usage(worker, relay.get("model"))):
-                    # 判定額度用盡，但查到的額度看不出不足（快取過舊或查不到）：先等一段時間，不要立刻重試；有次數上限
-                    quota_retries += 1
-                    if quota_retries > QUOTA_RETRIES:
-                        msg = f"{NAMES[worker]} 回報額度用盡 {quota_retries} 次，仍查不到重置時間，停止重試"
-                        update_relay(thread, status="failed", waiting_until=None, error=f"{msg}：{str(e)[:400]}")
-                        add_system_note(thread, f"⚠️ {msg}。請確認它的帳號狀態後重新分派，或改派給其他 AI。")
-                        append_progress(thread, msg, str(e)[:500])
-                        log(msg)
+            if isinstance(e, CallError) and e.kind == "context_limit":
+                append_progress(thread, "輸入超過模型 context 上限，停止重試", _transcript_failure_summary(e))
+            else:
+                if exhausted or quota.low(party_usage(worker, relay.get("model"))):
+                    if relay.get("dispatch_id"):
+                        update_relay(thread, status="stopped", waiting_until=None, error="接手方額度不足，已退出，不等待重置。")
+                        append_progress(thread, "接手方額度不足", "已退出，不等待重置；呼叫重試不計為新派工。")
                         return
-                    wake = time.time() + QUOTA_BACKOFF
-                    update_relay(thread, status="waiting", waiting_until=wake)
-                    add_system_note(thread, f"⏸ {NAMES[worker]} 回報額度用盡，但查不到確切的重置時間，"
-                                            f"等到 {quota.fmt_time(wake)} 再試（第 {quota_retries}/{QUOTA_RETRIES} 次）。")
-                    sleep_until(thread, wake)
-                continue
-            if isinstance(e, CallError) and e.denied:
-                n = relay["rounds"] + 1
-                entries = [{"round": n, "time": now_str(), **d} for d in e.denials]
-                relay = update_relay(thread, denied=(load_state(thread).get("relay") or {}).get("denied", []) + entries,
-                                     **({"session_id": e.session_id} if e.session_id else {}))
-                lines = "\n".join(f"- {d['action']}" + (f"：{d['target']}" if d.get("target") else "") for d in e.denials)
-                append_progress(thread, f"第 {n} 輪工具被拒，整輪中斷（{denial_summary(relay)}）", lines)
-                add_system_note(thread, f"⚠️ {NAMES[worker]} 接手第 {n} 輪有工具被拒：\n{lines}\n（{denial_summary(relay)}）")
-                if denial_retries < 3:
-                    denial_retries += 1
-                    denial_note = denial_note_for(e.denials)
+                    quota.refresh(force=True)
+                    if not quota.low(party_usage(worker, relay.get("model"))):
+                        # 判定額度用盡，但查到的額度看不出不足（快取過舊或查不到）：先等一段時間，不要立刻重試；有次數上限
+                        quota_retries += 1
+                        if quota_retries > QUOTA_RETRIES:
+                            msg = f"{NAMES[worker]} 回報額度用盡 {quota_retries} 次，仍查不到重置時間，停止重試"
+                            update_relay(thread, status="failed", waiting_until=None, error=f"{msg}：{str(e)[:400]}")
+                            add_system_note(thread, f"⚠️ {msg}。請確認它的帳號狀態後重新分派，或改派給其他 AI。")
+                            append_progress(thread, msg, str(e)[:500])
+                            log(msg)
+                            return
+                        wake = time.time() + QUOTA_BACKOFF
+                        update_relay(thread, status="waiting", waiting_until=wake)
+                        add_system_note(thread, f"⏸ {NAMES[worker]} 回報額度用盡，但查不到確切的重置時間，"
+                                                f"等到 {quota.fmt_time(wake)} 再試（第 {quota_retries}/{QUOTA_RETRIES} 次）。")
+                        sleep_until(thread, wake)
                     continue
+                if isinstance(e, CallError) and e.denied:
+                    n = relay["rounds"] + 1
+                    entries = [{"round": n, "time": now_str(), **d} for d in e.denials]
+                    relay = update_relay(thread, denied=(load_state(thread).get("relay") or {}).get("denied", []) + entries,
+                                         **({"session_id": e.session_id} if e.session_id else {}))
+                    lines = "\n".join(f"- {d['action']}" + (f"：{d['target']}" if d.get("target") else "") for d in e.denials)
+                    append_progress(thread, f"第 {n} 輪工具被拒，整輪中斷（{denial_summary(relay)}）", lines)
+                    add_system_note(thread, f"⚠️ {NAMES[worker]} 接手第 {n} 輪有工具被拒：\n{lines}\n（{denial_summary(relay)}）")
+                    if denial_retries < 3:
+                        denial_retries += 1
+                        denial_note = denial_note_for(e.denials)
+                        continue
             draft_info = record_report_event(ws.control_root, _call_error_event(ws, worker, "work", e, work=True), thread=thread)
             extra_fields = {}
             if draft_info:

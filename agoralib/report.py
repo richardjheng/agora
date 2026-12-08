@@ -23,10 +23,10 @@
     "merge_failed"、"finalize_failed"、"worktree_failed"、
     "check_framework_crash"、"permission_denied"、"sandbox_blocked"
   - record 類：
-    "quota"、"billing"、"auth"、"network"、"user_cancelled"、"cancelled"、
+    "quota"、"billing"、"auth"、"context_limit"、"network"、"user_cancelled"、"cancelled"、
     "project_test_failed"、"test_failed"
 - kind (str, 選填): 細分原因，對應 CallError.kind 或錯誤種類，例如：
-  "unknown"、"protocol"、"denied"、"sandbox"、"quota"、"billing"、"auth"、"network"、
+  "unknown"、"protocol"、"denied"、"sandbox"、"quota"、"billing"、"auth"、"context_limit"、"network"、
   "cancelled"、"project_test_failed"、"parse_crash"
 - operation (str, 選填): 執行中的操作，例如 "send"、"reply"、"assign"、"merge"、
   "finalize"、"worktree"、"check"、"check_framework"
@@ -71,6 +71,7 @@ DRAFT_STATUSES = ("draft", "sent", "dismissed")
 PUBLIC_FIELDS = ("code", "operation", "agora_version", "build", "os", "cli_versions", "summary")
 
 CODE_CALL_UNKNOWN = "AGORA-CALL-UNKNOWN"
+CODE_CALL_CONTEXT_LIMIT = "AGORA-CALL-CONTEXT-LIMIT"
 CODE_CLI_PROTOCOL = "AGORA-CLI-PROTOCOL"
 CODE_INTERNAL_ERROR = "AGORA-INTERNAL-ERROR"
 CODE_MERGE_FAILED = "AGORA-MERGE-FAILED"
@@ -86,12 +87,12 @@ _SAFE_OP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 _SAFE_DRAFT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _RECORD_TYPES = frozenset({
-    "quota", "billing", "auth", "network", "transient_network",
+    "quota", "billing", "auth", "context_limit", "network", "transient_network",
     "cancelled", "canceled", "user_cancelled", "user_canceled",
     "project_test_failed", "test_failed", "tests_failed",
 })
 _RECORD_KINDS = frozenset({
-    "quota", "billing", "auth", "network", "transient_network",
+    "quota", "billing", "auth", "context_limit", "network", "transient_network",
     "cancelled", "canceled", "user_cancelled", "user_canceled",
     "project_test_failed", "test_failed", "tests_failed",
 })
@@ -107,6 +108,7 @@ _OK_STATUSES = frozenset({"ok", "done", "success", "succeeded", "passed"})
 
 _DEFAULT_SUMMARIES = {
     CODE_CALL_UNKNOWN: "CLI 呼叫失敗且原因未明（kind=unknown）。",
+    CODE_CALL_CONTEXT_LIMIT: "輸入內容超過模型 context 上限（kind=context_limit）。",
     CODE_CLI_PROTOCOL: "三方 CLI 協定或輸出解析發生異常。",
     CODE_INTERNAL_ERROR: "Agora 內部發生未預期例外。",
     CODE_MERGE_FAILED: "merge 流程執行失敗。",
@@ -443,6 +445,8 @@ def error_code(event: dict) -> str:
             return CODE_FINALIZE_FAILED
         if ev_type == "worktree_failed" or (operation == "worktree" and ev_type not in ("call_error", "internal_exception")):
             return CODE_WORKTREE_FAILED
+        if ev_type == "context_limit" or kind == "context_limit":
+            return CODE_CALL_CONTEXT_LIMIT
         if ev_type in ("call_error", "call") or isinstance(err, parties.CallError):
             return CODE_CALL_UNKNOWN
         if ev_type in ("internal_exception", "unexpected_exception", "exception", "internal_error") or isinstance(err, Exception):

@@ -2967,5 +2967,208 @@ class TestCoreInfo(unittest.TestCase):
             self.assertIn("build", data["core"])
 
 
+class TestContextLimitAndAbsences(unittest.TestCase):
+    def _make_thread(self, tmp, *, include_absences=True, messages=None):
+        ws = cli.Workspace(Path(tmp))
+        thread = ws.threads / "t1"
+        thread.mkdir(parents=True)
+        state = state_with(["claude", "antigravity"], messages or [("claude", "請看這份設計", False)])
+        if include_absences:
+            state["absences"] = []
+        cli.save_state(thread, state)
+        return ws, thread
+
+    def test_first_prompt_warns_not_to_read_large_files_or_pdf_whole(self):
+        ws = cli.Workspace(Path(tempfile.gettempdir()))
+        state = state_with(["claude", "antigravity", "codex"], [("claude", "開場", False)])
+        for party in ("claude", "antigravity", "codex"):
+            with self.subTest(party=party):
+                prompt = cli.build_prompt(ws, state, party)
+                self.assertIn("大檔／PDF 請分頁或搜尋定位，不要整份讀入", prompt)
+
+    def test_discussion_context_limit_zero_retries_even_with_denial(self):
+        for with_denial in (False, True):
+            with self.subTest(with_denial=with_denial), tempfile.TemporaryDirectory() as tmp:
+                ws, thread = self._make_thread(tmp)
+                err = parties.CallError(
+                    "Antigravity 未產生回覆（context_limit）：輸入超過模型上限。\n"
+                    '診斷：{"agy_version": "1.0", "secret": "should-not-appear"}',
+                    kind="context_limit",
+                    denied=with_denial,
+                    denials=[{"action": "command", "target": "dir"}] if with_denial else [],
+                    diagnostics={"result_error": "input token count exceeds the maximum"},
+                )
+                calls = []
+
+                def fake_caller(*args, **kwargs):
+                    calls.append(1)
+                    raise err
+
+                with patch.dict(cli.CALLERS, {"antigravity": fake_caller}), \
+                        patch.object(cli, "call_opts", return_value={}), \
+                        patch.object(cli, "git_status", return_value=""), \
+                        patch.object(cli.jobs, "set_current"), \
+                        patch.object(cli.shares, "record_call", return_value={}), \
+                        patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(cli.CallFailed):
+                        cli.invoke(ws, thread, "antigravity")
+
+                self.assertEqual(len(calls), 1)
+                transcript = (thread / "transcript.md").read_text(encoding="utf-8")
+                self.assertIn("Antigravity 本輪未完成，本輪不構成多方共識", transcript)
+                self.assertNotIn("should-not-appear", transcript)
+                self.assertNotIn('"agy_version"', transcript)
+                state = cli.load_state(thread)
+                self.assertEqual(len(state["absences"]), 1)
+                self.assertEqual(state["absences"][0]["party"], "antigravity")
+                self.assertEqual(state["absences"][0]["kind"], "context_limit")
+
+    def test_discussion_denial_retries_once_and_redacts_transcript_note(self):
+        # 1) First denied, retry succeeds -> no absence recorded, summarize does not list absent
+        with tempfile.TemporaryDirectory() as tmp:
+            ws, thread = self._make_thread(tmp)
+            denied_err = parties.CallError(
+                'Antigravity 未產生回覆（denied）：請核對。\n診斷：{"agy_version": "1.0", "cwd": "/secret/path"}',
+                kind="denied",
+                denied=True,
+                denials=[{"action": "run_command", "target": "git status"}],
+                session_id="conv-1",
+                diagnostics={
+                    "result_error": "permission denied token=super-secret-value",
+                    "denied_actions": [{"action": "command", "detail": "blocked"}],
+                },
+            )
+            calls = []
+
+            def retry_then_ok(*args, **kwargs):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise denied_err
+                return "重試成功回覆", "conv-1", "1s"
+
+            with patch.dict(cli.CALLERS, {"antigravity": retry_then_ok}), \
+                    patch.object(cli, "call_opts", return_value={}), \
+                    patch.object(cli, "git_status", return_value=""), \
+                    patch.object(cli.jobs, "set_current"), \
+                    patch.object(cli.shares, "record_call", return_value={}), \
+                    patch("sys.stderr", io.StringIO()):
+                reply = cli.invoke(ws, thread, "antigravity")
+
+            self.assertEqual(reply, "重試成功回覆")
+            self.assertEqual(len(calls), 2)
+            transcript = (thread / "transcript.md").read_text(encoding="utf-8")
+            self.assertIn("工具類別：command", transcript)
+            self.assertIn("[REDACTED]", transcript)
+            self.assertNotIn("super-secret-value", transcript)
+            self.assertNotIn('"agy_version"', transcript)
+            self.assertNotIn("不構成多方共識", transcript)
+            state = cli.load_state(thread)
+            self.assertEqual(state["absences"], [])
+            self.assertEqual(cli._format_absences_for_summary(state), "")
+
+        # 2) Denied twice -> exhausted -> recorded as absence & transcript states no consensus
+        with tempfile.TemporaryDirectory() as tmp:
+            ws, thread = self._make_thread(tmp)
+            denied_err = parties.CallError(
+                'Antigravity 未產生回覆（denied）：請核對。\n診斷：{"agy_version": "1.0", "cwd": "/secret/path"}',
+                kind="denied",
+                denied=True,
+                denials=[{"action": "read_file", "target": "secret.md"}],
+                diagnostics={"result_error": "file outside workspace token=tok123"},
+            )
+            calls = []
+
+            def always_denied(*args, **kwargs):
+                calls.append(1)
+                raise denied_err
+
+            with patch.dict(cli.CALLERS, {"antigravity": always_denied}), \
+                    patch.object(cli, "call_opts", return_value={}), \
+                    patch.object(cli, "git_status", return_value=""), \
+                    patch.object(cli.jobs, "set_current"), \
+                    patch.object(cli.shares, "record_call", return_value={}), \
+                    patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(cli.CallFailed):
+                    cli.invoke(ws, thread, "antigravity")
+
+            self.assertEqual(len(calls), 2)
+            transcript = (thread / "transcript.md").read_text(encoding="utf-8")
+            self.assertIn("工具類別：read_file", transcript)
+            self.assertNotIn("tok123", transcript)
+            self.assertNotIn('"agy_version"', transcript)
+            self.assertIn("Antigravity 本輪未完成，本輪不構成多方共識", transcript)
+            state = cli.load_state(thread)
+            self.assertEqual(len(state["absences"]), 1)
+            summary_note = cli._format_absences_for_summary(state)
+            self.assertIn("Antigravity", summary_note)
+            self.assertIn("缺席", summary_note)
+            self.assertIn("不構成多方共識", summary_note)
+
+    def test_summarize_prompt_marks_old_thread_absences_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws, thread = self._make_thread(tmp, include_absences=False)
+            captured = []
+
+            def fake_call_party(party, prompt, *args, **kwargs):
+                captured.append(prompt)
+                return "## 共識\n無\n## 工作單\n無", "s1", "1s"
+
+            args = argparse.Namespace(thread="t1", by="claude")
+            with patch.dict(os.environ, {jobs.JOB_ENV: str(thread)}), \
+                    patch.object(cli.quota, "usage", return_value={"remaining_pct": 80}), \
+                    patch.object(cli.quota, "low", return_value=False), \
+                    patch.object(cli, "call_party", side_effect=fake_call_party), \
+                    patch.object(cli.jobs, "set_current"), \
+                    patch.object(cli.shares, "record_call", return_value={}), \
+                    patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                cli.cmd_summarize(ws, args)
+
+            self.assertEqual(len(captured), 1)
+            self.assertIn("舊討論串", captured[0])
+            self.assertIn("未知", captured[0])
+
+    def test_work_mode_context_limit_zero_retries_even_with_denial_and_low_quota(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = cli.Workspace(Path(tmp))
+            thread = ws.threads / "t1"
+            thread.mkdir(parents=True)
+            state = state_with(["claude", "antigravity"])
+            state["relay"] = {
+                "worker": "antigravity",
+                "from": "claude",
+                "status": "starting",
+                "rounds": 0,
+                "handoff": "做一個小改動",
+                "started": "2026-12-08 12:00:00",
+            }
+            cli.save_state(thread, state)
+            (thread / "control.json").write_text('{"stop_requested": false}', encoding="utf-8")
+
+            calls = []
+
+            def fake_call_party(*args, **kwargs):
+                calls.append(1)
+                raise parties.CallError(
+                    "Antigravity 未產生回覆（context_limit）：輸入超過模型上限。",
+                    kind="context_limit",
+                    denied=True,
+                    denials=[{"action": "command", "target": "dir"}],
+                )
+
+            args = argparse.Namespace(thread="t1")
+            with patch.object(cli, "agy_work_permissions", return_value=(None, None)), \
+                    patch.object(cli, "party_usage", return_value={"remaining_pct": 50}), \
+                    patch.object(cli.quota, "low", side_effect=[False, True]), \
+                    patch.object(cli, "call_party", side_effect=fake_call_party), \
+                    patch.object(cli.shares, "record_call", return_value={}), \
+                    patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                cli.cmd_work(ws, args)
+
+            self.assertEqual(len(calls), 1)
+            final_relay = cli.load_state(thread)["relay"]
+            self.assertEqual(final_relay["status"], "failed")
+            self.assertNotIn("report_draft", final_relay)
+
+
 if __name__ == "__main__":
     unittest.main()

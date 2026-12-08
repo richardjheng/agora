@@ -155,6 +155,53 @@ class TestAgyDiagnostics(unittest.TestCase):
         self.assertIn("防火牆", str(error))
         self.assertFalse(error.blocked)
 
+    def test_context_limit_classification_and_advice(self):
+        issue_err = (
+            "INVALID_ARGUMENT: The input token count exceeds the maximum number of tokens allowed "
+            "(1048576); input token count: 1174036."
+        )
+        error, _ = self.fail({"status": "ERROR", "error": issue_err})
+        self.assertEqual(error.kind, "context_limit")
+        self.assertFalse(error.quota_exhausted)
+        self.assertFalse(error.blocked)
+        self.assertNotIn("原因未明", str(error))
+        self.assertIn("新對話", str(error))
+        self.assertIn("PDF", str(error))
+
+        # Claude and Codex/OpenAI wordings + context window / maximum context pairings
+        positive = [
+            issue_err,
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            "context_length_exceeded: maximum context length reached",
+            "Your input exceeds the context window of this model.",
+            "This request exceeded the maximum context length limit.",
+        ]
+        for msg in positive:
+            with self.subTest(positive=msg):
+                self.assertEqual(parties.error_kind({"error": msg}), "context_limit")
+                ce = parties.call_error(msg, {"error": msg})
+                self.assertEqual(ce.kind, "context_limit")
+                self.assertFalse(ce.quota_exhausted)
+                self.assertFalse(ce.blocked)
+
+        # Precedence: auth > billing > context_limit > quota
+        self.assertEqual(parties.error_kind(None, "not logged in; " + issue_err), "auth")
+        self.assertEqual(parties.error_kind(None, "out of credits; prompt is too long"), "billing")
+        self.assertEqual(parties.error_kind(None, "prompt is too long; HTTP 429"), "context_limit")
+
+        # Counter-examples must not be misclassified
+        negative = [
+            {"error": "HTTP 400 Bad Request"},
+            {"error": "400 INVALID_ARGUMENT"},
+            {"error": "input token count: 1174036"},
+            {"error": "maximum context window is 1048576 tokens"},
+            {"error": TELEMETRY},
+            {"session_id": "uuid-429-1048576", "usage": {"input_tokens": 1174036}},
+        ]
+        for payload in negative:
+            with self.subTest(negative=payload):
+                self.assertIsNone(parties.error_kind(payload))
+
     def test_timeout_keeps_stderr_without_leaking_command_prompt(self):
         exc = subprocess.TimeoutExpired(["agy", "-p", "private prompt"], 3,
                                         stderr=(TELEMETRY + "token=timeout-secret").encode())
