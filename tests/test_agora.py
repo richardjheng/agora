@@ -1522,7 +1522,8 @@ class TestInstall(unittest.TestCase):
             root = make_repo(tmp)
             gitignore_before = (root / ".gitignore").read_bytes()
             (root / ".agents").mkdir()
-            (root / ".agents" / "hooks.json").write_text("{}", encoding="utf-8")   # 使用者原本就有的檔案
+            custom_hooks = {"my-hooks": {"PreInvocation": [{"type": "command", "command": "echo mine"}]}}
+            (root / ".agents" / "hooks.json").write_text(json.dumps(custom_hooks), encoding="utf-8")
             exclude = root / ".git" / "info" / "exclude"
             exclude.write_bytes(b"# mine\r\n*.log\r\n")
             with patch.object(Path, "home", return_value=Path(home)):
@@ -1533,10 +1534,71 @@ class TestInstall(unittest.TestCase):
             self.assertEqual(text.count(cli.EXCLUDE_BEGIN), 1)
             for p in ("/.agora/", "/.claude/skills/agora/", "/.claude/settings.local.json", "/.agents/skills/relay/"):
                 self.assertIn(p + "\r\n", text)
-            self.assertNotIn("/.agents/hooks.json", text)                  # 不是 install 建立的
+            self.assertNotIn("/.agents/hooks.json", text)                  # 保留使用者自訂 hook 的可見性
             self.assertNotIn("/AGENTS.md", text)                           # Agora 不再管理 AGENTS.md
             self.assertEqual((root / ".gitignore").read_bytes(), gitignore_before)
             self.assertEqual(git(root, "status", "--porcelain", "--untracked-files=all").strip(), "?? .agents/hooks.json")
+
+    def test_reinstall_repairs_missing_hook_excludes(self):
+        """搬移專案留下純 Agora hook、但遺失本機排除時，重裝應補回且不改 hook。"""
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+            root = make_repo(tmp)
+            ws = cli.Workspace(root)
+            hooks = [root / rel for rel in (".agents/hooks.json", ".codex/hooks.json")]
+            with patch.object(Path, "home", return_value=Path(home)), patch("sys.stdout", io.StringIO()):
+                cli.cmd_install(ws, None)
+                before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in hooks}
+                gitignore = (root / ".gitignore").read_bytes()
+                exclude = root / ".git/info/exclude"
+                exclude.write_bytes(b"# user rules\r\n*.log\r\n")
+                status = git(root, "status", "--porcelain", "--untracked-files=all").splitlines()
+                for p in hooks:
+                    self.assertIn("?? " + p.relative_to(root).as_posix(), status)
+                cli.cmd_install(ws, None)
+                repaired = exclude.read_bytes()
+                cli.cmd_install(ws, None)
+            self.assertTrue(repaired.startswith(b"# user rules\r\n*.log\r\n"))
+            self.assertEqual(exclude.read_bytes(), repaired)
+            self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in hooks}, before)
+            self.assertEqual((root / ".gitignore").read_bytes(), gitignore)
+            self.assertEqual(git(root, "status", "--porcelain", "--untracked-files=all").strip(), "")
+            for p in hooks:
+                self.assertEqual(git(root, "check-ignore", p.relative_to(root).as_posix()).strip(),
+                                 p.relative_to(root).as_posix())
+
+    def test_reinstall_keeps_custom_and_tracked_hooks_visible(self):
+        for tracked in (False, True):
+            with self.subTest(tracked=tracked), tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+                root = make_repo(tmp)
+                ws = cli.Workspace(root)
+                rels = (".agents/hooks.json", ".codex/hooks.json")
+                with patch.object(Path, "home", return_value=Path(home)), patch("sys.stdout", io.StringIO()):
+                    cli.cmd_install(ws, None)
+                    if tracked:
+                        git(root, "add", "-f", "--", *rels)
+                        git(root, "commit", "-qm", "track project hooks")
+                    else:
+                        for rel in rels:
+                            path = root / rel
+                            data = json.loads(path.read_text(encoding="utf-8"))
+                            data["custom"] = {"command": "echo mine"}
+                            path.write_text(json.dumps(data), encoding="utf-8")
+                        # 即使 install 寫入紀錄包含它們，也不代表整份檔案都是 Agora 的。
+                        cli.record_install(ws, [root / rel for rel in rels])
+                    before = {rel: (root / rel).read_bytes() for rel in rels}
+                    exclude = root / ".git/info/exclude"
+                    exclude.write_bytes(b"# user rules\n")
+                    for _ in range(2):
+                        cli.cmd_install(ws, None)
+                self.assertEqual({rel: (root / rel).read_bytes() for rel in rels}, before)
+                for rel in rels:
+                    self.assertNotIn("/" + rel, exclude.read_text(encoding="utf-8"))
+                status = git(root, "status", "--porcelain", "--untracked-files=all").strip()
+                if tracked:
+                    self.assertEqual(status, "")
+                    self.assertEqual(set(git(root, "ls-files", "--", *rels).splitlines()), set(rels))
+                else:
+                    self.assertEqual(set(status.splitlines()), {"?? " + rel for rel in rels})
 
     def test_install_warns_about_tracked_agora_files(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:

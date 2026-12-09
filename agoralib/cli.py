@@ -5143,7 +5143,6 @@ def cmd_install(ws: Workspace, args):
         groups = [g for g in existing if not _is_agora_hook_group(g)]
         hooks["UserPromptSubmit"] = groups + [desired]
     codex_hooks_file = ws.root / ".codex" / "hooks.json"
-    created_codex_hooks = not codex_hooks_file.exists()
     if _merge_json(codex_hooks_file, codex_hooks):
         changed.append(codex_hooks_file)
     done.append("Codex hook（額度、依勾選分工）→ .codex/hooks.json（第一次要在 Codex 裡信任這個 hook）")
@@ -5185,7 +5184,6 @@ def cmd_install(ws: Workspace, args):
                      f"read_file({AGORA_ROOT_DIR})", f"read_file({AGORA_ROOT_DIR.as_posix()})"):
             if rule not in allow:
                 allow.append(rule)
-    created_hooks = not (ws.root / ".agents" / "hooks.json").exists()
     if _merge_json(ws.root / ".agents" / "hooks.json", agy_hooks):
         changed.append(ws.root / ".agents" / "hooks.json")
     done.append("Antigravity hook（額度、子代理開關、依勾選分工）→ .agents/hooks.json")
@@ -5194,12 +5192,24 @@ def cmd_install(ws: Workspace, args):
     done.append("Antigravity 權限 → ~/.gemini/antigravity-cli/settings.json")
 
     # Agora 建立的檔案寫進 .git/info/exclude（不改會被 commit 的 .gitignore）；
-    # .agents/hooks.json、.codex/hooks.json 可能是使用者自己的檔案，只有這次由 install 建立時才排除；
+    # 既有、未追蹤而且只含 Agora 設定的 hook 也補排除（例如搬移專案後遺失 info/exclude）。
+    # 含自訂設定或已追蹤的 hook 不新增排除規則；不能只憑 install 曾改寫過就認定整檔屬於 Agora。
     # 舊版排除過的 AGENTS.md 從 Agora 區段撤除（Agora 不再管理它；其他工具的排除規則不動）
     owned = [".agora/", ".claude/skills/agora/", ".claude/skills/relay/", ".claude/settings.local.json",
              ".agents/skills/agora/", ".agents/skills/relay/"]
-    owned += [f for f, created in ((".agents/hooks.json", created_hooks), (".codex/hooks.json", created_codex_hooks))
-              if created]
+    hook_updates = {".agents/hooks.json": agy_hooks, ".codex/hooks.json": codex_hooks}
+    tracked_hooks = git_tracked_files(ws.root, list(hook_updates))
+    for rel, update in hook_updates.items():
+        if rel in tracked_hooks:
+            continue
+        expected = {}
+        update(expected)
+        try:
+            actual = json.loads((ws.root / rel).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if actual == expected:
+            owned.append(rel)
     excluded, tracked = git_exclude(ws.root, owned, remove=["AGENTS.md"])
     if excluded is None:
         done.append("不是 git repo，沒有設定 git 排除")
