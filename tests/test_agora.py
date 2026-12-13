@@ -2781,10 +2781,13 @@ class TestBuildAndSandbox(unittest.TestCase):
     def test_error_kinds(self):
         self.assertEqual(parties.error_kind([json.loads(self.CREDITS)]), "billing")
         self.assertEqual(parties.error_kind(None, "Error: insufficient_quota"), "billing")
+        self.assertEqual(parties.error_kind(None, "HTTP 429: insufficient_quota"), "billing")
         self.assertEqual(parties.error_kind(None, "billing hard limit reached"), "billing")
+        self.assertEqual(parties.error_kind(None, "subscription required"), "billing")
         self.assertEqual(parties.error_kind({"result": "Claude AI usage limit reached|1760000000"}), "quota")
         self.assertEqual(parties.error_kind(None, "HTTP 429 Too Many Requests"), "quota")
         self.assertEqual(parties.error_kind(None, "rate limit exceeded, resets at 12:00"), "quota")
+        self.assertEqual(parties.error_kind(None, "Upgrade your subscription. Resets in 30 minutes."), "quota")
         self.assertIsNone(parties.error_kind({"session_id": "a4291c", "result": "boom"}))
         e = parties.call_error("Codex 未產生回覆", [json.loads(self.CREDITS)], "")
         self.assertEqual((e.blocked, e.quota_exhausted), (True, False))
