@@ -1,6 +1,7 @@
 """跨分派 check 排隊與槽位回收測試（含多程序驗證；以事件檔同步，不依賴短秒數斷言）。"""
 
 import argparse
+import errno
 import io
 import json
 import multiprocessing
@@ -12,7 +13,8 @@ import time
 import unittest
 import venv
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, mock_open, patch
 
 from agoralib import checkqueue, cli, config, worktree
 
@@ -81,6 +83,94 @@ class TestCheckConcurrencyConfig(unittest.TestCase):
                 with self.subTest(value=invalid):
                     config.save(root, {"check_concurrency": invalid})
                     self.assertEqual(config.check_concurrency(root), 1)
+
+
+class TestQueueLock(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.path = self.directory / "queue.lock"
+        self.open = mock_open()
+        self.file = self.open.return_value
+        self.file.fileno.return_value = 42
+        self.file.writable.return_value = True
+        self.file.seek.return_value = 0
+        self.platform = SimpleNamespace(name="nt", SEEK_END=os.SEEK_END)
+        self.msvcrt = SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=Mock())
+        for patcher in (
+            patch.object(checkqueue, "os", self.platform),
+            patch.object(checkqueue, "open", self.open, create=True),
+            patch.dict(sys.modules, {"msvcrt": self.msvcrt}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_windows_read_only_fallback_takes_and_releases_same_lock(self):
+        self.open.side_effect = [PermissionError(errno.EACCES, "write denied"), self.file]
+        self.file.writable.return_value = False
+
+        with checkqueue._queue_lock(self.directory):
+            self.msvcrt.locking.assert_called_once_with(42, self.msvcrt.LK_NBLCK, 1)
+
+        self.assertEqual(self.open.call_args_list, [call(self.path, "a+b"), call(self.path, "rb")])
+        self.assertEqual(self.file.seek.call_args_list, [call(0), call(0)])
+        self.file.write.assert_not_called()
+        self.file.flush.assert_not_called()
+        self.assertEqual(self.msvcrt.locking.call_args_list, [
+            call(42, self.msvcrt.LK_NBLCK, 1),
+            call(42, self.msvcrt.LK_UNLCK, 1),
+        ])
+
+    def test_windows_contention_times_out_without_reopening_or_entering(self):
+        self.file.seek.return_value = 1
+        self.msvcrt.locking.side_effect = PermissionError(errno.EACCES, "lock held")
+
+        with self.assertRaises(TimeoutError):
+            with checkqueue._queue_lock(self.directory, wait=0):
+                self.fail("entered the critical section without acquiring the lock")
+
+        self.open.assert_called_once_with(self.path, "a+b")
+        self.msvcrt.locking.assert_called_once_with(42, self.msvcrt.LK_NBLCK, 1)
+
+    def test_windows_both_opens_denied_reports_lock_path(self):
+        denied = PermissionError(errno.EACCES, "access denied")
+        self.open.side_effect = [denied, PermissionError(errno.EACCES, "read denied")]
+
+        with self.assertRaises(PermissionError) as error:
+            with checkqueue._queue_lock(self.directory):
+                self.fail("entered the critical section without opening the lock file")
+
+        self.assertEqual(error.exception.filename, str(self.path))
+        self.assertIn(repr(str(self.path)), str(error.exception))
+        self.assertIn("權限", str(error.exception))
+        self.assertEqual(self.open.call_args_list, [call(self.path, "a+b"), call(self.path, "rb")])
+        self.msvcrt.locking.assert_not_called()
+
+    def test_posix_initializes_and_uses_flock(self):
+        self.platform.name = "posix"
+        fcntl = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=Mock())
+
+        with patch.dict(sys.modules, {"fcntl": fcntl}), checkqueue._queue_lock(self.directory):
+            fcntl.flock.assert_called_once_with(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        self.open.assert_called_once_with(self.path, "a+b")
+        self.file.write.assert_called_once_with(b"0")
+        self.file.flush.assert_called_once_with()
+        self.assertEqual(fcntl.flock.call_args_list, [
+            call(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB),
+            call(self.file, fcntl.LOCK_UN),
+        ])
+
+    def test_posix_open_denied_does_not_try_read_only(self):
+        self.platform.name = "posix"
+        self.open.side_effect = PermissionError(errno.EACCES, "access denied")
+
+        with self.assertRaises(PermissionError):
+            with checkqueue._queue_lock(self.directory):
+                self.fail("entered the critical section without opening the lock file")
+
+        self.open.assert_called_once_with(self.path, "a+b")
 
 
 class TestCheckQueueUnit(unittest.TestCase):
