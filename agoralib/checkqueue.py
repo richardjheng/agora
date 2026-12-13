@@ -163,8 +163,20 @@ def _queue_lock(directory: Path, wait: float = 60.0):
     """短暫持有的跨程序排隊鎖；程序結束時由 OS 自動釋放。"""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "queue.lock"
-    with open(path, "a+b") as f:
-        if f.seek(0, os.SEEK_END) == 0:
+    try:
+        lock_file = open(path, "a+b")
+    except PermissionError as write_error:
+        if os.name != "nt":
+            raise
+        # Windows can lock the same byte through a read-only handle.
+        try:
+            lock_file = open(path, "rb")
+        except OSError as read_error:
+            raise PermissionError(
+                write_error.errno, "驗證排隊鎖檔權限不足，無法開啟", str(path)
+            ) from read_error
+    with lock_file as f:
+        if f.writable() and f.seek(0, os.SEEK_END) == 0:
             f.write(b"0")
             f.flush()
         deadline = time.monotonic() + wait
