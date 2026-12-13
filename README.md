@@ -566,9 +566,12 @@ agora consent revoke
 接手方受指令白名單限制，只能執行不帶參數的 `agora check`、`agora test`（僅隔離分派）與 `agora build`，不能自己改跑 `.venv\Scripts\python -m pytest`。
 所以測試在哪個 Python、用什麼工具跑，完全由 `.agora/config.json` 的 `check`／`build` 決定；接手當輪用的是該輪開始時的設定，接手方改了也不會生效。
 
+本 repo 的完整驗證需要在 `PATH` 上有支援 `node --test` 的 Node.js，純 Python 分派也一樣。預設的 unittest discovery 會透過 `tests/test_vscode_js.py` 執行 `vscode/test/*.test.js`。
+
 隔離分派開發中可用不帶參數的 `agora test` 快速跑相關測試：
 - 推導不出測試框架、分派環境缺少 pytest，或自訂入口未宣告 `target_format` 時，工作說明會說明原因並省略 `agora test`。請直接交回成果，由 Agora 收尾執行完整驗證，並在 `commit-message.md` 註明「未經局部測試」與原因。續跑前，主持方可在 `.agora/config.json` 補上含 `target_format` 的 `check_framework`。
-- 優先讀取分派控制目錄下的 `test-targets.txt`（`<討論串>/dispatches/<分派ID>/test-targets.txt`，與 `commit-message.md` 同層，一行一個目標，忽略空行與 `#` 註解）；沒有或為空時，依 `git diff <base_sha>` 與未追蹤 `.py` 自動挑選變更的測試檔與對應 `tests/test_<name>.py`。
+- 優先讀取分派控制目錄下的 `test-targets.txt`（`<討論串>/dispatches/<分派ID>/test-targets.txt`，與 `commit-message.md` 同層，一行一個目標，忽略空行與 `#` 註解），並依 `git diff <base_sha>` 與未追蹤 `.py` 補上有效的 Python 測試候選。
+- 自動選測只處理 `.py` 變更。分派若修改 `vscode/` 下的 JavaScript，請把 `tests/test_vscode_js.py` 列入該分派的 `test-targets.txt`，讓開發中的 `agora test` 跑到 JS 測試。
 - 挑不到目標時以非 0 結束並提示目標檔路徑，**絕不退回跑完整測試**；所有目標須位於 `tests/` 下且通過整批安全驗證（上限 20 個，拒絕選項、空白、萬用字元、`..`、絕對路徑與越界連結）。
 - 使用獨立的 `.agora/test-slots/`（全域並行上限 2），不與完整驗證的 `check-slots` 搶位置；同一分派同時只能執行一次，單次硬逾時 300 秒。
 - 完整輸出寫入分派控制目錄的 `test-<時間>.log`，不寫入 `meta.check_result`，僅供局部驗證，**不作為提交依據**（正式提交仍由 Agora 收尾時執行完整 `agora check`）。
