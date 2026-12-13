@@ -155,6 +155,17 @@ class TestAgyDiagnostics(unittest.TestCase):
         self.assertIn("防火牆", str(error))
         self.assertFalse(error.blocked)
 
+    def test_individual_quota_with_subscription_upgrade_advice(self):
+        message = ("Individual quota reached. Please upgrade your subscription to increase your limits. "
+                   "Resets in 30 minutes.")
+        stderr = 'AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "error_code": 429}\n'
+        error, _ = self.fail({"status": "ERROR", "error": message}, stderr)
+        self.assertEqual(error.kind, "quota")
+        self.assertFalse(error.blocked)
+        self.assertTrue(error.quota_exhausted)
+        self.assertIn("請等額度重置", str(error))
+        self.runner.assert_called_once()
+
     def test_context_limit_classification_and_advice(self):
         issue_err = (
             "INVALID_ARGUMENT: The input token count exceeds the maximum number of tokens allowed "
@@ -184,10 +195,11 @@ class TestAgyDiagnostics(unittest.TestCase):
                 self.assertFalse(ce.quota_exhausted)
                 self.assertFalse(ce.blocked)
 
-        # Precedence: auth > billing > context_limit > quota
+        # Precedence: auth > explicit billing > context_limit > quota > subscription
         self.assertEqual(parties.error_kind(None, "not logged in; " + issue_err), "auth")
         self.assertEqual(parties.error_kind(None, "out of credits; prompt is too long"), "billing")
         self.assertEqual(parties.error_kind(None, "prompt is too long; HTTP 429"), "context_limit")
+        self.assertEqual(parties.error_kind(None, "prompt is too long; subscription required"), "context_limit")
 
         # Counter-examples must not be misclassified
         negative = [

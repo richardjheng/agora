@@ -55,11 +55,12 @@ NO_SUBAGENT_NOTE = "（使用者設定：這次不要使用你內建的子代理
 DIST_NAME = "agora-cli"
 NESTED_ENV = "AGORA_INVOKED"
 LOCKED_ENV = "AGORA_LOCKED_COMMANDS"   # 接手方執行 agora build / check 時用的指令（分派當輪開始時的設定）
-# 會自己恢復的速率／週期額度（等重置）與需要人處理的帳務或權限（等也不會好）；後者優先判斷（insufficient_quota 也含 quota）
-QUOTA_ERROR = re.compile(r"quota|exhaust|rate.?limit|usage limit|\b429\b|resource_exhausted|too many requests|resets? at",
+# 明確的帳務錯誤優先於額度訊號，例如 insufficient_quota。
+QUOTA_ERROR = re.compile(r"quota|exhaust|rate.?limit|usage limit|\b429\b|resource_exhausted|too many requests|resets? (?:at|in)",
                          re.I)
-BILLING_ERROR = re.compile(r"out of credits|\bcredits?\b|billing|payment|insufficient_quota|subscription|workspace owner",
+BILLING_ERROR = re.compile(r"out of credits|\bcredits?\b|billing|payment|insufficient_quota|workspace owner",
                            re.I)
+SUBSCRIPTION_ERROR = re.compile(r"subscription", re.I)
 NOISE_KEYS = re.compile(r"(^|_)id$|Id$|uuid|usage|duration|cost|tokens", re.I)
 AUTH_ERROR = re.compile(r"\bauth(?:entication|orization)?\s+(?:failed|failure|timed?\s*out|required)\b|"
                         r"\b(?:not logged in|not authenticated|unauthenticated|invalid[\s_-]?grant)\b|"
@@ -183,6 +184,9 @@ def error_kind(result, *texts: str) -> Optional[str]:
         return "context_limit"
     if QUOTA_ERROR.search(text):
         return "quota"
+    # 額度錯誤也可能附帶升級訂閱的建議。
+    if SUBSCRIPTION_ERROR.search(text):
+        return "billing"
     if NETWORK_ERROR.search(text):
         return "network"
     return None
