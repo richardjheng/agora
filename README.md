@@ -26,16 +26,15 @@
 
 只用 VSCode 的話，安裝 [VSCode 擴充套件](vscode/README.md) 即可：它內建 Agora 核心，會同步到 `~/.agora/core`，再從面板「安裝到此專案」。
 
-要在終端機使用，或要修改 Agora 本身：
+要在終端機使用，或要修改 Agora 本身，先在 Agora repo 根目錄執行：
 
 ```bash
-pip install -e D:/github/agora     # 提供固定的 agora 指令（可編輯安裝，直接使用這份程式）
-cd <專案資料夾> && agora install    # 安裝 skills、hook、權限與 git 排除
+python -m pip install -e .
 ```
 
-路徑含空格時（例如 `C:/Users/Richard Clayd/.agora/core`），skills、Claude hook 與權限裡的指令會自動加上引號。
+接著切換到要使用 Agora 的專案資料夾，執行 `agora install` 安裝 skills、hook、權限與 git 排除。路徑含空格時，skills、Claude hook 與權限裡的指令會自動加上引號。
 
-- 用 `pip install -e` 安裝後，skills、接手方的指令權限與工作提示都改用固定的 `agora` 指令，Agora 搬家或更新時不必替每個專案重新 install。
+- 可編輯安裝後，skills、接手方的指令權限與工作提示都使用固定的 `agora` 指令。搬移 Agora repo 後，請在新位置的 repo 根目錄重新執行 `python -m pip install -e .`。可用 `python -m pip show -f agora-cli` 確認 `Editable project location` 指向存在的 repo 資料夾。
 - 可能納入版控的 hook 設定（`.codex/hooks.json`、`.agents/hooks.json`）統一寫成跨機器一致、不含本機路徑的 `python -c ...` 單行指令（Antigravity 版本不含任何引號與參數內空白）：會沿 `AGORA_CONTROL_ROOT`、目前目錄與上層目錄尋找受 git 忽略的 `.agora/hook.py` 啟動器（在子目錄與 `.agora/worktrees/<id>` 分派 worktree 皆可找到），找不到啟動器時以 `exit 0` 靜默略過，絕不以非零碼擋下使用者輸入。本機 Agora 路徑記錄在 `.agora/hook.py` 裡；Claude Code 的 `.claude/settings.local.json` 為個人本地設定（不進 git），維持絕對路徑以完全獨立於工作目錄。
 - 沒有安裝時照樣可以用 `python <Agora 資料夾>/agora.py`；Antigravity 的權限會同時保留兩種寫法，已裝過的 skills 不受影響。
 - 寫進 skills 的指令：PATH 上有 `agora` 就固定寫 `agora`，不論這次是哪一份 Agora 執行 install；PATH 上沒有時才寫完整路徑。
@@ -73,7 +72,9 @@ VSCode 面板提供「更新 Agora」按鈕，可一次完成擴充套件與工�
 ## 指令
 
 ```bash
-A=agora    # 或 A="python D:/github/agora/agora.py"
+A=agora
+# 若直接從原始碼執行，可取消下一行註解並填入實際路徑：
+# agora_source() { python "/path/to/agora/agora.py" "$@"; }; A=agora_source
 
 $A parties                                          # 此專案參與的 AI 與模型
 $A parties --disable antigravity --model codex=gpt-6.1-sol --effort claude=high

@@ -140,6 +140,13 @@ function runAgora(args, { input, token, onProgress, log = true, captureOutput = 
     proc.on("error", (e) => reject(new AgoraError(
       (e.code === "ENOENT" && agora.python && missingPythonMessage(9009)) || `無法執行 ${cmd}：${e.message}`)));
     proc.on("close", (code) => {
+      if (!agora.python && code !== 0 && code !== null && !token?.isCancellationRequested
+        && /^(?:ModuleNotFoundError|ImportError): No module named ['"]agoralib(?:\.cli)?['"]\s*$/m.test(stderr)) {
+        const recovery = bundledCore ? `，或將 VSCode 設定 agora.root 指向內建核心 ${bundledCore}` : "";
+        reject(new AgoraError(
+          `PATH 上的 agora 指令安裝不完整或來源已搬移。請在 Agora repo 根目錄重新執行 python -m pip install -e .${recovery}。`));
+        return;
+      }
       const missing = agora.python && missingPythonMessage(code, stderr);
       if (captureOutput) {
         resolve({ stdout, stderr, code });
