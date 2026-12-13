@@ -16,14 +16,10 @@ from unittest.mock import patch
 
 from agoralib import checkqueue, cli, config, worktree
 
-
-def _wait_until(predicate, timeout=30.0, interval=0.05, message="等待條件逾時"):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(interval)
-    raise AssertionError(message)
+try:
+    from . import waiting
+except ImportError:
+    import waiting
 
 
 def _slot_worker(control_root: str, label: str, entered_file: str, release_file: str,
@@ -48,7 +44,7 @@ def _slot_worker(control_root: str, label: str, entered_file: str, release_file:
                 f.write(label + "\n")
                 f.flush()
         Path(entered_file).write_text(str(os.getpid()), encoding="utf-8")
-        deadline = time.monotonic() + 30.0
+        deadline = time.monotonic() + waiting.effective_timeout()
         while not Path(release_file).exists():
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"{label} 等待 release 旗標逾時")
@@ -211,29 +207,32 @@ class TestCheckQueueMultiprocess(unittest.TestCase):
         order_file = self.flags / "order.txt"
 
         p1, e1, r1, l1 = self._start_worker("w1", str(order_file))
-        _wait_until(lambda: e1.exists(), message="w1 未取得槽位")
+        waiting.wait_until(lambda: e1.exists(), message="w1 未取得槽位", process=p1)
 
         p2, e2, r2, l2 = self._start_worker("w2", str(order_file))
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1, message="w2 未入隊")
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1, message="w2 未入隊", process=p2)
 
         p3, e3, r3, l3 = self._start_worker("w3", str(order_file))
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 2, message="w3 未入隊")
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 2, message="w3 未入隊", process=p3)
 
         p4, e4, r4, l4 = self._start_worker("w4", str(order_file))
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 3, message="w4 未入隊")
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 3, message="w4 未入隊", process=p4)
 
         # 同時最多 1 個在執行
         self.assertEqual(len(list(slots.glob("slot-*.json"))), 1)
         self.assertFalse(e2.exists())
         self.assertFalse(e3.exists())
         self.assertFalse(e4.exists())
-        _wait_until(lambda: l3.exists() and "等待驗證中（第 2 位，前面：" in l3.read_text(encoding="utf-8"),
-                    message="w3 未印出等待訊息")
+        waiting.wait_until(
+            lambda: l3.exists() and "等待驗證中（第 2 位，前面：" in l3.read_text(encoding="utf-8"),
+            message="w3 未印出等待訊息",
+            process=p3,
+        )
 
         r1.write_text("go", encoding="utf-8")
         p1.join(15)
         self.assertEqual(p1.exitcode, 0)
-        _wait_until(lambda: e2.exists(), message="w2 未依 FIFO 取得槽位")
+        waiting.wait_until(lambda: e2.exists(), message="w2 未依 FIFO 取得槽位", process=p2)
         self.assertEqual(len(list(slots.glob("slot-*.json"))), 1)
         self.assertFalse(e3.exists())
         self.assertFalse(e4.exists())
@@ -241,13 +240,13 @@ class TestCheckQueueMultiprocess(unittest.TestCase):
         r2.write_text("go", encoding="utf-8")
         p2.join(15)
         self.assertEqual(p2.exitcode, 0)
-        _wait_until(lambda: e3.exists(), message="w3 未依 FIFO 取得槽位")
+        waiting.wait_until(lambda: e3.exists(), message="w3 未依 FIFO 取得槽位", process=p3)
         self.assertFalse(e4.exists())
 
         r3.write_text("go", encoding="utf-8")
         p3.join(15)
         self.assertEqual(p3.exitcode, 0)
-        _wait_until(lambda: e4.exists(), message="w4 未依 FIFO 取得槽位")
+        waiting.wait_until(lambda: e4.exists(), message="w4 未依 FIFO 取得槽位", process=p4)
 
         r4.write_text("go", encoding="utf-8")
         p4.join(15)
@@ -265,18 +264,18 @@ class TestCheckQueueMultiprocess(unittest.TestCase):
 
         p1, e1, r1, _ = self._start_worker("c1")
         p2, e2, r2, _ = self._start_worker("c2")
-        _wait_until(lambda: e1.exists() and e2.exists(), message="上限 2 時 c1/c2 應同時執行")
+        waiting.wait_until(lambda: e1.exists() and e2.exists(), message="上限 2 時 c1/c2 應同時執行", process=(p1, p2))
         self.assertEqual(len(list(slots.glob("slot-*.json"))), 2)
 
         p3, e3, r3, l3 = self._start_worker("c3")
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1, message="c3 應排隊等待")
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1, message="c3 應排隊等待", process=p3)
         self.assertFalse(e3.exists())
         self.assertEqual(len(list(slots.glob("slot-*.json"))), 2)
 
         r1.write_text("go", encoding="utf-8")
         p1.join(15)
         self.assertEqual(p1.exitcode, 0)
-        _wait_until(lambda: e3.exists(), message="c1 釋放後 c3 應立即接手")
+        waiting.wait_until(lambda: e3.exists(), message="c1 釋放後 c3 應立即接手", process=p3)
         self.assertEqual(len(list(slots.glob("slot-*.json"))), 2)
 
         r2.write_text("go", encoding="utf-8")
@@ -294,16 +293,16 @@ class TestCheckQueueMultiprocess(unittest.TestCase):
         slots = checkqueue.slots_dir(self.root)
 
         p1, e1, _, _ = self._start_worker("holder")
-        _wait_until(lambda: e1.exists(), message="holder 未取得槽位")
+        waiting.wait_until(lambda: e1.exists(), message="holder 未取得槽位", process=p1)
 
         p2, e2, r2, _ = self._start_worker("waiter")
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1, message="waiter 未入隊")
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1, message="waiter 未入隊", process=p2)
         self.assertFalse(e2.exists())
 
         p1.kill()
         p1.join(15)
 
-        _wait_until(lambda: e2.exists(), message="holder 被 kill 後槽位未被回收給 waiter")
+        waiting.wait_until(lambda: e2.exists(), message="holder 被 kill 後槽位未被回收給 waiter", process=p2)
         r2.write_text("go", encoding="utf-8")
         p2.join(15)
         self.assertEqual(p2.exitcode, 0)
@@ -423,7 +422,7 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         worktree.save(meta)
         worker, output = self._start_check(meta, "running-check")
         try:
-            _wait_until(ready.is_file)
+            waiting.wait_until(ready.is_file, process=worker)
         finally:
             recalled = self._recall_check()
             worker.join(15)
@@ -446,7 +445,7 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         slots = checkqueue.slots_dir(self.root)
         with checkqueue.acquire_slot(self.root, output=lambda _: None):
             worker, output = self._start_check(meta, "queued-check")
-            _wait_until(lambda: bool(list(slots.glob("wait-*.json"))))
+            waiting.wait_until(lambda: bool(list(slots.glob("wait-*.json"))), process=worker)
             self.assertIn("已要求中止驗證", self._recall_check())
             worker.join(15)
             self.assertEqual(worker.exitcode, 0)
@@ -465,7 +464,7 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         worktree.save(meta)
         with checkqueue.acquire_slot(self.root, output=lambda _: None):
             worker, output = self._start_check(meta, "queued-time")
-            _wait_until(lambda: any(checkqueue.slots_dir(self.root).glob("wait-*.json")))
+            waiting.wait_until(lambda: any(checkqueue.slots_dir(self.root).glob("wait-*.json")), process=worker)
             time.sleep(1.1)
         worker.join(15)
         self.assertEqual(worker.exitcode, 0)
@@ -549,7 +548,7 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         )
         blocker.start()
         self.procs.append(blocker)
-        _wait_until(lambda: entered.exists(), message="blocker 未取得槽位")
+        waiting.wait_until(lambda: entered.exists(), message="blocker 未取得槽位", process=blocker)
 
         out_file = flags / "check-out.json"
         env = worktree.environment(meta)
@@ -558,7 +557,7 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         waiter.start()
         self.procs.append(waiter)
 
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1, message="cmd_check 未進入排隊")
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1, message="cmd_check 未進入排隊", process=waiter)
 
         # 寫入 stop_requested，不釋放 blocker，等待中的 cmd_check 應主動結束
         (self.thread / "control.json").write_text(json.dumps({"stop_requested": True}), encoding="utf-8")

@@ -17,17 +17,10 @@ from agoralib import baseline, checkqueue, checksummary, cli, completions, confi
 
 try:
     from . import test_worktree as fixtures
+    from . import waiting
 except ImportError:
     import test_worktree as fixtures
-
-
-def _wait_until(predicate, timeout=30.0, interval=0.05, message="等待條件逾時"):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(interval)
-    raise AssertionError(message)
+    import waiting
 
 
 def _priority_slot_worker(
@@ -71,7 +64,7 @@ def _priority_slot_worker(
             f.write(label + "\n")
             f.flush()
         Path(entered_file).write_text(str(os.getpid()), encoding="utf-8")
-        deadline = time.monotonic() + 30.0
+        deadline = time.monotonic() + waiting.effective_timeout()
         while not Path(release_file).exists():
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"{label} 等待 release 旗標逾時")
@@ -378,42 +371,46 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
 
         # Running batch (must NOT be interrupted)
         p_run, e_run, r_run, _ = self._start_worker("running", order_file, priority="normal")
-        _wait_until(lambda: e_run.exists(), message="running 未取得槽位")
+        waiting.wait_until(lambda: e_run.exists(), message="running 未取得槽位", process=p_run)
 
         # Three normal waiters
         p_n1, e_n1, r_n1, _ = self._start_worker("n1", order_file, priority="normal")
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1)
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1, process=p_n1)
         p_n2, e_n2, r_n2, _ = self._start_worker("n2", order_file, priority="normal")
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 2)
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 2, process=p_n2)
         p_n3, e_n3, r_n3, _ = self._start_worker("n3", order_file, priority="normal")
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 3)
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 3, process=p_n3)
 
         # Two urgent waiters: u1 then u2 -> both jump ahead of n1/n2/n3, and u1 runs before u2 (FIFO)
         p_u1, e_u1, r_u1, l_u1 = self._start_worker("u1", order_file, priority="urgent")
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 4)
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 4, process=p_u1)
         p_u2, e_u2, r_u2, l_u2 = self._start_worker("u2", order_file, priority="urgent")
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 5)
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 5, process=p_u2)
 
         # Running batch is still the sole active slot
         self.assertEqual(len(list(slots.glob("slot-*.json"))), 1)
         self.assertFalse(e_u1.exists())
-        _wait_until(lambda: l_u1.exists() and "急件" in l_u1.read_text(encoding="utf-8"), message="u1 未標示急件")
-        _wait_until(lambda: l_u2.exists() and "[急件]u1" in l_u2.read_text(encoding="utf-8"), message="u2 未顯示前面急件")
+        waiting.wait_until(lambda: l_u1.exists() and "急件" in l_u1.read_text(encoding="utf-8"), message="u1 未標示急件", process=p_u1)
+        waiting.wait_until(lambda: l_u2.exists() and "[急件]u1" in l_u2.read_text(encoding="utf-8"), message="u2 未顯示前面急件", process=p_u2)
 
         # Release one by one and verify strict promotion order: running -> u1 -> u2 -> n1 -> n2 -> n3
-        for proc, entered, release, next_entered in (
-            (p_run, e_run, r_run, e_u1),
-            (p_u1, e_u1, r_u1, e_u2),
-            (p_u2, e_u2, r_u2, e_n1),
-            (p_n1, e_n1, r_n1, e_n2),
-            (p_n2, e_n2, r_n2, e_n3),
-            (p_n3, e_n3, r_n3, None),
+        for proc, entered, release, next_proc, next_entered in (
+            (p_run, e_run, r_run, p_u1, e_u1),
+            (p_u1, e_u1, r_u1, p_u2, e_u2),
+            (p_u2, e_u2, r_u2, p_n1, e_n1),
+            (p_n1, e_n1, r_n1, p_n2, e_n2),
+            (p_n2, e_n2, r_n2, p_n3, e_n3),
+            (p_n3, e_n3, r_n3, None, None),
         ):
             release.write_text("go", encoding="utf-8")
             proc.join(15)
             self.assertEqual(proc.exitcode, 0)
             if next_entered is not None:
-                _wait_until(lambda e=next_entered: e.exists(), message=f"下一個等待者未升格：{next_entered.name}")
+                waiting.wait_until(
+                    lambda e=next_entered: e.exists(),
+                    message=f"下一個等待者未升格：{next_entered.name}",
+                    process=next_proc,
+                )
 
         self.assertEqual(order_file.read_text(encoding="utf-8").splitlines(), ["running", "u1", "u2", "n1", "n2", "n3"])
 
@@ -444,12 +441,12 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
                          **{"from": "claude", **{k: meta2.get(k) for k in worktree.FIELDS}})
 
         p_run, e_run, r_run, _ = self._start_worker("run0", order_file, priority="normal")
-        _wait_until(lambda: e_run.exists())
+        waiting.wait_until(lambda: e_run.exists(), process=p_run)
 
         p_n1, e_n1, r_n1, _ = self._start_worker("n1", order_file, priority="normal", thread=t1, dispatch_id="disp1")
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1)
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 1, process=p_n1)
         p_n2, e_n2, r_n2, _ = self._start_worker("n2", order_file, priority="normal", thread=t2, dispatch_id="disp2")
-        _wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 2)
+        waiting.wait_until(lambda: len(list(slots.glob("wait-*.json"))) == 2, process=p_n2)
 
         # Promote t2/disp2 in-place to urgent!
         ws = cli.Workspace(self.root)
@@ -481,12 +478,12 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
         # Release running -> n2 (promoted) MUST run before n1!
         r_run.write_text("go", encoding="utf-8")
         p_run.join(15)
-        _wait_until(lambda: e_n2.exists(), message="原地提權的 n2 應先於 n1 取得槽位")
+        waiting.wait_until(lambda: e_n2.exists(), message="原地提權的 n2 應先於 n1 取得槽位", process=p_n2)
         self.assertFalse(e_n1.exists())
 
         r_n2.write_text("go", encoding="utf-8")
         p_n2.join(15)
-        _wait_until(lambda: e_n1.exists())
+        waiting.wait_until(lambda: e_n1.exists(), process=p_n1)
         r_n1.write_text("go", encoding="utf-8")
         p_n1.join(15)
         self.assertEqual(order_file.read_text(encoding="utf-8").splitlines(), ["run0", "n2", "n1"])
