@@ -107,6 +107,8 @@ def redact(value):
     value = re.sub(r"(https?://)[^\s/@]+:[^\s/@]+@", r"\1[REDACTED]@", value)
     value = re.sub(r"([?&][\w.-]+=)[^\s&#\"']+", r"\1[REDACTED]", value)
     value = re.sub(r"\b(?:sk-[\w-]{12,}|AIza[\w-]{20,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b", "[REDACTED]", value)
+    value = re.sub(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_])",
+                   "[REDACTED]", value)
     return value
 
 HUMAN = "human"
