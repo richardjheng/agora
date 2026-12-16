@@ -548,21 +548,22 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
             self.assertIn("目前沒有進行中的驗證", self._recall_check())
 
     def test_timeout_excludes_time_spent_queued(self):
+        limit = 5
         meta = self._prepare_task("queue-does-not-count")
-        meta["commands"]["check_timeout_seconds"] = 1
+        meta["commands"]["check_timeout_seconds"] = limit
         meta["commands"]["check"] = [sys._base_executable, "-c", "pass"]
         worktree.save(meta)
         with checkqueue.acquire_slot(self.root, output=lambda _: None):
             worker, output = self._start_check(meta, "queued-time")
             waiting.wait_until(lambda: any(checkqueue.slots_dir(self.root).glob("wait-*.json")), process=worker)
-            time.sleep(1.1)
-        worker.join(15)
+            time.sleep(limit + 0.2)
+        worker.join(limit + 30)
         self.assertEqual(worker.exitcode, 0)
         data = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(data["code"], 0, data["output"])
         record, = Path(meta["manifest"]).parent.glob("manual-check-*.json")
         evidence = json.loads(record.read_text(encoding="utf-8"))
-        self.assertGreaterEqual(evidence["wait_seconds"], 1.0)
+        self.assertGreaterEqual(evidence["wait_seconds"], limit)
         self.assertEqual(evidence["status"], "passed")
 
     def test_abort_check_is_host_only(self):
