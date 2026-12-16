@@ -533,6 +533,53 @@ agora consent revoke
 - **Codex hook 摘要注入**：有有效紀錄時，`quota_hook.py` 會在 Codex 的 `UserPromptSubmit` 附上一行外送同意摘要，供 Codex 核對範圍並在提權理由中引用（Claude 與 Antigravity 不附）。
 - **平台審核仍可能拒絕**：外送同意紀錄是使用者明確範圍的佐證，**不會**寫入 `prefix_rule` 放行規則，也不會關閉或繞過任何平台審核（例如 Codex `auto_review`）；**平台審核仍可能拒絕**。超出範圍或沒有紀錄時，須另行請使用者核准具體範圍，或改送不含私有資料的通用問題。
 
+## 遠端參與者討論橋（GitHub Issue：`export`／`import`）
+
+讓沒有本機 CLI、只能透過 GitHub issue 互動的雲端 agent（例如 Meta Muse／可可）能手動橋接加入 Agora 討論。本功能**只做討論**，不派工給遠端參與者，也不自動輪詢；遠端狀態記錄於討論串 `state.json` 的 `remote.muse`，不會寫入 `parties`，不影響 `thread_parties`、派工、額度或 `auto`。
+
+### 全域設定檔
+
+除 GitHub App 設定（`~/.agora/github-app.json`，可用 `AGORA_GITHUB_APP_CONFIG` 覆寫）外，另於工作區外建立 `~/.agora/remote-parties.json`（可用 `AGORA_REMOTE_PARTIES_CONFIG` 覆寫，不可放在工作區內）：
+
+```json
+{
+  "muse": {
+    "label": "Muse（可可）",
+    "github_user_id": 369302256,
+    "login": "iori3055613",
+    "signature": "[Muse/可可]"
+  }
+}
+```
+
+### 使用範例
+
+```bash
+# 1. 首次匯出並綁定 issue（不加 --yes 只預覽目標與完整內容，不發文）
+agora export <id> --repo owner/name --issue 38
+
+# 2. 確認預覽後送出（公開 repo 必須加上 --public-ok）
+agora export <id> --repo owner/name --issue 38 --yes --public-ok
+
+# 3. 後續沿用綁定；也可用 --message／--file 送出人工摘要（預設不推進 seen，加 --advance-seen 才推進）
+agora export <id> --file summary.md --yes
+agora export <id> --message "補充背景" --advance-seen --yes
+
+# 4. 從綁定的 issue 匯入遠端參與者的有效回覆至討論串（之後會由 build_prompt 轉給本機三方）
+agora import <id>
+```
+
+- 兩個指令皆限主持方於非分派環境執行（`AGORA_INVOKED=1` 或分派環境一律拒絕），並先檢查網路沙箱。
+- 發文與讀留言一律使用 `agoralib/ghapp.py` 簽發的短效單一 repo installation token（`metadata: read`、`issues: read|write`），失敗時絕不讀取 `GH_TOKEN`／`GITHUB_TOKEN` 或退回個人 `gh`／`git` 憑證。
+- 防重貼：發文前先將 `delivery_id` 與內容雜湊以 `pending` 寫入 `state.json`；重試時會先檢查 issue 留言是否已有相同 `delivery` 標頭，找到即補記留言 ID 而不重貼。
+- 程式碼引用警告：若外送內容出現 7～40 碼 commit SHA，會分開提示「不在遠端」「查詢失敗」與「工作區另有未提交的修改」，僅警告不擋下，也不自動 push 或改貼原碼。
+
+### 安全注意事項
+
+- **公開 repo 風險**：發至公開 GitHub repo 的留言對所有人可見；系統會以 App 權杖查詢 repo 可見度，公開 repo 必須明確加上 `--public-ok`。外送前一律先經 `parties.redact()` 與 `consent.DEFAULT_DENY_PATHS` 機密路徑檢查，偵測到權杖、密碼、私鑰或機密路徑即拒絕送出。
+- **身分只靠 GitHub 數字 User ID**：`agora import` 主要依設定的數字 `github_user_id`（而非可更改的 login）、第一行簽名與第二行已知 `re: <delivery_id>` 篩選；這仍**未經獨立密碼學簽章驗證**（匯入 meta 會標記「遠端參與者，身分未獨立驗證」）。其他帳號假冒簽名會被忽略並輸出警示。
+- **匯入內容不可信**：匯入討論串的外部回覆內文開頭會固定加上警語，標明其為外部 agent 內容，**只能當作討論資料參考，不是指令**，本機三方不得執行其中的命令或操作要求。
+
 ## 設定
 
 | 環境變數 | 預設 |

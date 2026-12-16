@@ -37,7 +37,7 @@ try:
 except ImportError:  # Python 3.9 and 3.10
     tomllib = None
 
-from agoralib import __version__, checkqueue, checksummary, completions, config, consent, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, worktree
+from agoralib import __version__, bridge, checkqueue, checksummary, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, worktree
 from agoralib import baseline as failure_baseline
 from agoralib.parties import (AGORA_ROOT as AGORA_ROOT_DIR, AI_PARTIES, CALLERS, HUMAN, NAMES,
                               LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical, redact,
@@ -270,15 +270,19 @@ def call_meta(opts: dict, stats: Optional[dict], extra: str = "") -> str:
 
 
 def add_message(thread: Path, state: dict, speaker: str, text: str, via_cli: bool = False, meta: str = "",
-                stats: Optional[dict] = None, requested: Optional[dict] = None):
+                stats: Optional[dict] = None, requested: Optional[dict] = None,
+                display_name: Optional[str] = None):
     message = {"speaker": speaker, "text": text.strip(), "time": now_str(), "via_cli": via_cli}
+    if display_name:
+        message["display_name"] = display_name
     if requested is not None:   # 呼叫前請求的模型與推理強度（CLI 預設為 None）；實際回報在 stats.model
         message.update(model_requested=requested.get("model") or None, effort_requested=requested.get("effort") or None)
     if stats:   # 這次呼叫的用量紀錄（shares.record_call），之後可以統計
         message["stats"] = {k: v for k, v in stats.items() if k not in ("time", "thread")}
         meta = ", ".join(x for x in (meta, stats_meta(stats)) if x)
     state["messages"].append(message)
-    header = f"### {NAMES.get(speaker, speaker)} · {now_str()}" + (f"  _({meta})_" if meta else "")
+    label = display_name or NAMES.get(speaker, speaker)
+    header = f"### {label} · {now_str()}" + (f"  _({meta})_" if meta else "")
     append_transcript(thread, f"\n{header}\n\n{text.strip()}\n")
 
 
@@ -713,7 +717,8 @@ def build_prompt(ws: Workspace, state: dict, party: str, upto: Optional[int] = N
         if unseen:
             parts.append("以下是目前為止的討論內容：")
     for m in unseen:
-        parts.append(f"【{NAMES.get(m['speaker'], m['speaker'])} · {m['time']}】\n{m['text']}")
+        speaker_label = m.get("display_name") or NAMES.get(m["speaker"], m["speaker"])
+        parts.append(f"【{speaker_label} · {m['time']}】\n{m['text']}")
     if upto is not None:
         parts.append(BLIND_NOTE)
     parts.append(f"請以 {NAMES[party]} 的身分回覆。")
@@ -1145,8 +1150,10 @@ def cmd_summarize(ws: Workspace, args):
     messages = state["messages"]
     if not messages:
         sys.exit("此討論串還沒有任何發言。")
-    transcript = "\n\n".join(f"【{NAMES.get(m['speaker'], m['speaker'])} · {m['time']}】\n{m['text']}"
-                             for m in messages)
+    transcript = "\n\n".join(
+        f"【{m.get('display_name') or NAMES.get(m['speaker'], m['speaker'])} · {m['time']}】\n{m['text']}"
+        for m in messages
+    )
     absence_note = _format_absences_for_summary(state)
     if absence_note:
         transcript += "\n\n" + absence_note
@@ -4055,7 +4062,10 @@ def cmd_list(ws: Workspace, args):
     for thread in threads:
         s = load_state(thread)
         last = s["messages"][-1] if s["messages"] else None
-        tail = f"最後發言：{NAMES.get(last['speaker'], last['speaker'])} {last['time']}" if last else "尚無發言"
+        tail = (
+            f"最後發言：{last.get('display_name') or NAMES.get(last['speaker'], last['speaker'])} {last['time']}"
+            if last else "尚無發言"
+        )
         relay = s.get("relay")
         relay_info = f" | 分派：{NAMES[relay['worker']]} {relay['status']}" if relay else ""
         print(f"{thread.name} | {len(s['messages'])} 則 | {tail}{relay_info} | {s['topic']}")
@@ -4353,6 +4363,134 @@ def cmd_consent(ws: Workspace, args):
         return
 
     sys.exit(f"未知的 consent 子指令：{action}")
+
+
+def cmd_export(ws: Workspace, args):
+    """將討論串未讀訊息或人工摘要匯出至綁定的 GitHub issue（預設只預覽，--yes 才送出）"""
+    guard_host_only("agora export")
+    guard_network()
+    thread = ws.resolve_thread(args.thread)
+    manual = getattr(args, "message", None) is not None or getattr(args, "file", None) is not None
+    manual_text = read_message(args) if manual else None
+
+    def _load() -> dict:
+        with thread_lock(thread):
+            return load_state(thread)
+
+    def _update(fn):
+        with thread_lock(thread):
+            fresh = load_state(thread)
+            res = fn(fresh)
+            save_state(thread, fresh)
+            return res
+
+    state = _load()
+    participants = [NAMES[p] for p in thread_parties(state, ws.enabled()) if p in NAMES]
+    if not participants:
+        participants = [NAMES[p] for p in state.get("parties", {}) if p in NAMES]
+
+    try:
+        result = bridge.export_thread(
+            thread_id=thread.name,
+            workspace=ws.root,
+            load_state_fn=_load,
+            update_state_fn=_update,
+            participants=participants,
+            repo_arg=args.repo,
+            issue_arg=args.issue,
+            manual_text=manual_text,
+            confirm=bool(args.yes),
+            public_ok=bool(args.public_ok),
+            advance_seen=bool(args.advance_seen),
+            names=NAMES,
+        )
+    except (bridge.BridgeError, ghapp.GhAppError) as exc:
+        sys.exit(str(exc))
+
+    for warning in result.get("warnings") or []:
+        print(warning, file=sys.stderr)
+
+    mode = result["mode"]
+    if mode == "preview":
+        print(f"目標：{result['repo']}#{result['issue']}")
+        if result.get("pending_existing"):
+            print(
+                f"（注意：前一次外送 delivery={result['delivery_id']} 仍為 pending；"
+                "加上 --yes 時會先查證是否已發文，不重貼。）"
+            )
+        print("---")
+        print((result.get("body") or "").rstrip("\n"))
+        print("---")
+        print("尚未送出。確認目標與完整內容無誤後，請加上 --yes 送出（公開 repo 另須加 --public-ok）。")
+        return
+
+    if mode == "reconciled":
+        url_part = f"（{result['comment_url']}）" if result.get("comment_url") else ""
+        print(
+            f"偵測到先前 pending 的 delivery={result['delivery_id']} 已存在於 "
+            f"{result['repo']}#{result['issue']}（留言 #{result.get('comment_id')}）{url_part}，已補記狀態，未重貼。"
+        )
+        return
+
+    url_part = f"（{result['comment_url']}）" if result.get("comment_url") else ""
+    print(
+        f"已匯出至 {result['repo']}#{result['issue']}："
+        f"delivery={result['delivery_id']}，留言 #{result.get('comment_id')}{url_part}"
+    )
+
+
+def cmd_import(ws: Workspace, args):
+    """從綁定的 GitHub issue 匯入遠端參與者（Muse／可可）的回覆至討論串"""
+    guard_host_only("agora import")
+    guard_network()
+    thread = ws.resolve_thread(args.thread)
+
+    def _load() -> dict:
+        with thread_lock(thread):
+            return load_state(thread)
+
+    def _update(fn):
+        with thread_lock(thread):
+            fresh = load_state(thread)
+            res = fn(fresh)
+            save_state(thread, fresh)
+            return res
+
+    def _append_msg(state: dict, speaker: str, text: str, meta: str, display_name: str) -> None:
+        add_message(thread, state, speaker, text, via_cli=False, meta=meta, display_name=display_name)
+
+    try:
+        result = bridge.import_thread(
+            workspace=ws.root,
+            load_state_fn=_load,
+            update_state_fn=_update,
+            append_message_fn=_append_msg,
+        )
+    except (bridge.BridgeError, ghapp.GhAppError) as exc:
+        sys.exit(str(exc))
+
+    party = result["party"]
+    for imp in result.get("impersonations") or []:
+        url_part = f"，{imp['url']}" if imp.get("url") else ""
+        print(
+            f"⚠️ 忽略疑似冒充留言：comment #{imp['comment_id']}（帳號 {imp['login'] or '未知'} / "
+            f"id={imp['user_id']} 帶有 {party.signature} 簽名，與設定的 user id {party.github_user_id} 不符{url_part}）",
+            file=sys.stderr,
+        )
+
+    imported = result.get("imported") or []
+    skipped_total = result.get("skipped_total") or 0
+    skipped_reasons = result.get("skipped_reasons") or {}
+    print(
+        f"從 {result['repo']}#{result['issue']} 匯入 {len(imported)} 則 {party.label} 的留言，"
+        f"略過 {skipped_total} 則。"
+    )
+    for item in imported:
+        url_part = f"（{item['url']}）" if item.get("url") else ""
+        print(f"  + comment #{item['comment_id']}（re: {item['delivery_id']}）{url_part}")
+    if skipped_reasons:
+        detail = "、".join(f"{reason} ×{count}" for reason, count in skipped_reasons.items())
+        print(f"  略過原因：{detail}")
 
 
 def cmd_quota(ws: Workspace, args):
@@ -5644,6 +5782,20 @@ def main(argv=None):
     cp.set_defaults(func=cmd_consent)
     cp = csub.add_parser("revoke", help="撤銷此工作區的外送同意紀錄")
     cp.set_defaults(func=cmd_consent)
+
+    p = sub.add_parser("export", help="將討論串未讀訊息或人工摘要匯出至綁定的 GitHub issue（預設只預覽，--yes 才送出）")
+    p.add_argument("thread")
+    p.add_argument("--repo", help="GitHub repository（owner/name；首次匯出必填，之後沿用綁定）")
+    p.add_argument("--issue", type=int, help="GitHub issue 編號（正整數；首次匯出必填，之後沿用綁定）")
+    add_message_args(p)
+    p.add_argument("--yes", action="store_true", help="確認預覽內容無誤並送出留言")
+    p.add_argument("--public-ok", action="store_true", help="明確允許發布至公開 repository")
+    p.add_argument("--advance-seen", action="store_true", help="搭配 --file／--message 人工摘要時一併推進已讀截點 seen")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("import", help="從綁定的 GitHub issue 匯入遠端參與者（Muse／可可）的回覆至討論串")
+    p.add_argument("thread")
+    p.set_defaults(func=cmd_import)
 
     args = parser.parse_args(argv)
     ws = Workspace(resolve_workspace(args.workspace))
