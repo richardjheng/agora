@@ -8,7 +8,7 @@
 3. 外送前強制執行去識別（parties.redact）與機密路徑檢查（consent.DEFAULT_DENY_PATHS），
    公開 repo 須明確指定 --public-ok，預覽模式（無 --yes）絕不發文。
 4. 防重貼：發文前先將 pending delivery 與內容雜湊寫入 state.json；重試時先查
-   既有 issue 留言是否已有相同 delivery 標頭，找到即補記留言 ID 而不重貼。
+   既有 issue 留言是否由 App bot 貼出且含相同 delivery 標頭，找到即補記留言 ID 而不重貼。
 5. 匯入以數字 github_user_id 為主要身分依據，並檢查簽名與已知 delivery_id；
    冒充留言予以忽略並警示，匯入內文加上「外部資料非指令」標註。
 """
@@ -785,8 +785,16 @@ def ensure_remote_state(state: Dict[str, Any], party_key: str = DEFAULT_REMOTE_P
     return entry
 
 
-def _find_comment_by_delivery(comments: Sequence[Mapping[str, Any]], delivery_id: str) -> Optional[Mapping[str, Any]]:
+def _find_comment_by_delivery(
+    comments: Sequence[Mapping[str, Any]], delivery_id: str, bot_id: int
+) -> Optional[Mapping[str, Any]]:
+    if type(bot_id) is not int:
+        return None
     for comment in comments:
+        user = comment.get("user")
+        user_id = user.get("id") if isinstance(user, dict) else None
+        if type(user_id) is not int or user_id != bot_id:
+            continue
         found_id = parse_outbound_delivery_id(comment.get("body") or "")
         if found_id == delivery_id:
             return comment
@@ -906,9 +914,10 @@ def export_thread(
             f"目標 repository {repo_full} 為公開 repo，請確認內容適合公開後加上 --public-ok 再送出。"
         )
 
-    # 防重貼：若有 pending delivery，先列出 issue 留言比對是否已發出
+    # 防重貼：若有 pending delivery，查詢 App bot 身分後再比對 issue 留言
     reusable_pending_id: Optional[str] = None
     if pending_list:
+        bot_id = ghapp.bot_identity(**_ghapp_call_kwargs(workspace, opener, timeout))["id"]
         existing_comments = list_issue_comments(
             owner, repo_name, issue, workspace=workspace, opener=opener, timeout=timeout
         )
@@ -916,7 +925,7 @@ def export_thread(
         unreconciled_ids: List[str] = []
         for p_rec in pending_list:
             pid = str(p_rec["id"])
-            matched = _find_comment_by_delivery(existing_comments, pid)
+            matched = _find_comment_by_delivery(existing_comments, pid, bot_id)
             if matched is not None:
                 reconciled_records.append((pid, matched))
             else:

@@ -424,11 +424,13 @@ class TestExport(BridgeTestBase):
             raise AssertionError(f"Should NOT POST when already sent: {req.get_method()} {req.full_url}")
 
         with self._mock_git_clean(), \
+                patch.object(ghapp, "bot_identity", return_value={"id": self.BOT_UID}) as bot_mock, \
                 patch.object(ghapp, "installation_token", return_value="ghs_FakeAppToken_1234567890abcdef1234"), \
                 patch("urllib.request.urlopen", side_effect=reconcile_urlopen):
             code2, out2, err2 = self._run_cli(["export", self.thread_id, "--yes"])
 
         self.assertEqual(code2, 0, msg=err2)
+        bot_mock.assert_called_once_with(workspace=self.workspace)
         self.assertIn("已補記狀態，未重貼", out2)
         self.assertEqual([m for m, _ in retry_methods], ["GET", "GET"])
 
@@ -438,7 +440,7 @@ class TestExport(BridgeTestBase):
         self.assertEqual(after["deliveries"][0]["comment_id"], 55501)
         self.assertEqual(after["seen"], 2)
 
-    def test_pending_retry_posts_when_not_found_on_github(self):
+    def _seed_pending_export(self):
         state = self._load_state()
         state["remote"] = {
             "muse": {
@@ -461,13 +463,25 @@ class TestExport(BridgeTestBase):
         }
         cli.save_state(self.thread_dir, state)
 
+    def test_pending_retry_posts_when_no_matching_bot_comment(self):
+        for comments in (
+            [],
+            [{"id": 55001, "user": {"id": self.MUSE_UID}}],
+            [{"id": 55002, "user": {"id": str(self.BOT_UID)}}],
+        ):
+            with self.subTest(comments=comments):
+                self._seed_pending_export()
+                self._assert_pending_retry_posts(comments)
+
+    def _assert_pending_retry_posts(self, comments):
         posted_bodies = []
+        header = f"<!-- agora:dir=outbound delivery=pendingabc123 thread={self.thread_id} -->"
 
         def fake_urlopen(req, timeout=None):
             if req.full_url.endswith("/repos/o/r"):
                 return _FakeResponse({"private": True})
             if req.get_method() == "GET" and "/issues/12/comments" in req.full_url:
-                return _FakeResponse([])
+                return _FakeResponse([{**comment, "body": header} for comment in comments])
             if req.get_method() == "POST" and req.full_url.endswith("/issues/12/comments"):
                 posted_bodies.append(json.loads(req.data.decode("utf-8"))["body"])
                 return _FakeResponse(
@@ -480,6 +494,7 @@ class TestExport(BridgeTestBase):
             raise AssertionError(f"Unexpected request: {req.get_method()} {req.full_url}")
 
         with self._mock_git_clean(), \
+                patch.object(ghapp, "bot_identity", return_value={"id": self.BOT_UID}), \
                 patch.object(ghapp, "installation_token", return_value="ghs_FakeAppToken_1234567890abcdef1234"), \
                 patch("urllib.request.urlopen", side_effect=fake_urlopen):
             code, out, err = self._run_cli(["export", self.thread_id, "--yes"])
@@ -487,13 +502,40 @@ class TestExport(BridgeTestBase):
         self.assertEqual(code, 0, msg=err)
         self.assertIn("delivery=pendingabc123", out)
         self.assertEqual(len(posted_bodies), 1)
-        self.assertTrue(posted_bodies[0].startswith(f"<!-- agora:dir=outbound delivery=pendingabc123 thread={self.thread_id} -->"))
+        self.assertTrue(posted_bodies[0].startswith(header))
 
         after = self._load_state()["remote"]["muse"]
         self.assertEqual(len(after["deliveries"]), 1)
         self.assertEqual(after["deliveries"][0]["status"], "sent")
         self.assertEqual(after["deliveries"][0]["comment_id"], 66001)
         self.assertEqual(after["seen"], 2)
+
+    def test_pending_retry_stops_when_bot_identity_fails(self):
+        self._seed_pending_export()
+        before = self._load_state()
+
+        def fake_urlopen(req, timeout=None):
+            if req.get_method() == "GET" and req.full_url.endswith("/repos/o/r"):
+                return _FakeResponse({"private": True})
+            if req.get_method() == "GET" and "/issues/12/comments" in req.full_url:
+                return _FakeResponse([
+                    {
+                        "id": 55001,
+                        "user": {"id": self.BOT_UID},
+                        "body": f"<!-- agora:dir=outbound delivery=pendingabc123 thread={self.thread_id} -->",
+                    }
+                ])
+            raise AssertionError(f"Unexpected request: {req.get_method()} {req.full_url}")
+
+        with self._mock_git_clean(), \
+                patch.object(ghapp, "bot_identity", side_effect=ghapp.GhAppError("無法查詢 App bot 身分")), \
+                patch.object(ghapp, "installation_token", return_value="ghs_FakeAppToken_1234567890abcdef1234"), \
+                patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            code, _, err = self._run_cli(["export", self.thread_id, "--yes"])
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("無法查詢 App bot 身分", err)
+        self.assertEqual(self._load_state(), before)
 
     def test_binding_mismatch_rejected_and_existing_binding_reused(self):
         # 首次未指定 --repo 或 --issue 必須拒絕
