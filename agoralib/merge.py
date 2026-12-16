@@ -531,16 +531,18 @@ def build_merge_message(topic: str, worker: Optional[str], thread_name: str, met
         if tree_proc.returncode == 0:
             tree_sha = tree_proc.stdout.strip()
 
-    parsed = commitdoc.parse(commit_msg) if commit_msg.strip() else None
-    sections = parsed["sections"] if parsed else {}
+    parsed = commitdoc.parse(commit_msg)
+    sections = parsed["sections"]
     has_sections = all(sections.get(field) for field in ("why", "evidence", "boundaries"))
+    doc_trailers = parsed["doc_trailers"]
+    doc_kind = "behavior"
+    if len(doc_trailers) == 1 and doc_trailers[0] in ("behavior", "docs-only"):
+        doc_kind = doc_trailers[0]
 
     meta_lines = [
         f"討論串：{thread_name}",
         f"原分支：{meta['branch']}",
     ]
-    if parsed and parsed["summary"]:
-        meta_lines.append(f"原提交摘要：{parsed['summary']}")
 
     evidence_notes = [
         f"分派驗證對象：commit {commit_sha or '無'}／tree {tree_sha or '無'}",
@@ -558,19 +560,23 @@ def build_merge_message(topic: str, worker: Optional[str], thread_name: str, met
         evidence_notes.append(f"提交說明例外：{reason}（核准者：{by}）")
     evidence_notes.append("整合驗證：整合驗證將在合併結果上執行，結果記錄於分派 manifest 的 merge_record")
 
+    summary = parsed["summary"]
+    evidence_body = "\n".join(f"- {note}" for note in evidence_notes)
     if has_sections:
-        evidence_body = sections["evidence"].rstrip() + "\n\n" + "\n".join(f"- {note}" for note in evidence_notes)
-        body_text = "\n".join(meta_lines) + "\n\n" + "\n\n".join([
-            f"## 為什麼\n{sections['why']}",
-            f"## 證據\n{evidence_body}",
-            f"## 邊界\n{sections['boundaries']}",
-        ])
+        meta_lines.append(f"原提交摘要：{summary}")
+        why_body = sections["why"]
+        evidence_body = sections["evidence"] + "\n\n" + evidence_body
+        boundaries_body = sections["boundaries"]
     else:
-        body_text = "\n".join([
-            *meta_lines,
-            "原提交未採用三段格式",
-            *evidence_notes,
-        ])
+        why_body = f"合併分派「{title}」。原提交未採用三段格式。\n原提交摘要：{summary or '無法取得'}"
+        boundaries_body = "範圍為原分支相對分派 base 的變更。回滾時以此合併 commit 的第一父提交為主線執行 revert。"
+
+    body_text = "\n\n".join([
+        "\n".join(meta_lines),
+        f"## 為什麼\n{why_body}",
+        f"## 證據\n{evidence_body}",
+        f"## 邊界\n{boundaries_body}",
+    ])
 
     trailers = [
         f"Agora-Dispatch: {meta['dispatch_id']}",
@@ -578,6 +584,7 @@ def build_merge_message(topic: str, worker: Optional[str], thread_name: str, met
     ]
     if commit_sha:
         trailers.append(f"Agora-Commit: {commit_sha}")
+    trailers.append(f"Agora-Doc: {doc_kind}")
     return header + "\n\n" + body_text + "\n\n" + "\n".join(trailers) + "\n"
 
 
