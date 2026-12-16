@@ -29,6 +29,7 @@ build、check、add_dirs、sandbox 會影響接手方能執行的指令與能寫
 """
 
 import errno
+import fnmatch
 import json
 import math
 import os
@@ -84,6 +85,49 @@ def commit_policy_setting(value):
     if value not in ("auto_on_check", "user_approved"):
         raise ValueError("commit_policy 須為 auto_on_check 或 user_approved")
     return value
+
+
+FORBIDDEN_CONTEXT_DIRS = (".git", ".agora", ".venv", "venv")
+
+
+def context_files_setting(value) -> List[str]:
+    """正規化並驗證 .agora/config.json 的 context_files 清單。"""
+    from agoralib import snapshot
+
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("context_files 必須是相對路徑字串的清單")
+    result: List[str] = []
+    for raw in value:
+        if not isinstance(raw, str) or not raw.strip() or len(raw.splitlines()) != 1:
+            raise ValueError("context_files 必須包含非空單行字串路徑")
+        stripped = raw.strip()
+        item = stripped.replace("\\", "/")
+        if item.startswith(("/", "\\", ":")) or _DRIVE_RE.match(item) or ":" in item or Path(stripped).is_absolute():
+            raise ValueError(f"context_files 不可使用絕對路徑：{raw}")
+        raw_parts = item.split("/")
+        if any(p == ".." for p in raw_parts) or ".." in Path(stripped).parts:
+            raise ValueError(f"context_files 不可包含 '..'：{raw}")
+        norm = posixpath.normpath(item).rstrip("/")
+        if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+            raise ValueError(f"context_files 路徑無效：{raw}")
+        if any(ch in norm for ch in "*?["):
+            raise ValueError(f"context_files 僅支援字面檔案或目錄路徑，不可包含萬用字元：{raw}")
+        parts = norm.split("/")
+        forbidden = next((p for p in parts if p in FORBIDDEN_CONTEXT_DIRS), None)
+        if forbidden:
+            raise ValueError(f"context_files 不可包含受保護目錄（{forbidden}）：{raw}")
+        pattern = next(
+            (pat for part in parts for pat in snapshot.SECRET_PATTERNS if fnmatch.fnmatchcase(part, pat)),
+            None,
+        )
+        template = parts[-1].endswith((".example", ".sample", ".template", ".dist"))
+        if pattern and not template:
+            raise ValueError(f"context_files 不可包含機密檔（{pattern}）：{raw}")
+        if norm not in result:
+            result.append(norm)
+    return result
 
 
 def config_path(root: Path) -> Path:

@@ -136,6 +136,7 @@ def classify_worktree_files(target: Path, meta: dict) -> Dict[str, List[str]]:
     target = target.resolve()
     others = sorted(set(untracked + ignored) - {""})
     build_outputs = set(worktree.normalize_build_outputs(meta.get("build_outputs")))
+    context_hashes = meta.get("context_files") or {}
     indexed = set(filter(None, worktree.git(target, "ls-files", "--cached", "-z").split("\0")))
     tracked_dirs = {p.as_posix() for name in indexed for p in Path(name).parents}
     rebuildable: List[str] = []
@@ -156,7 +157,9 @@ def classify_worktree_files(target: Path, meta: dict) -> Dict[str, List[str]]:
                      or parts[0] == ".venv"
                      or any(name == output or name.startswith(output + "/") for output in build_outputs)
                      or (not directory and name.endswith(".pyc")))
-        if generated and name not in tracked_dirs:
+        context_match = (not directory and name in context_hashes and path.is_file()
+                         and worktree._file_sha256(path) == context_hashes[name])
+        if (generated or context_match) and name not in tracked_dirs:
             rebuildable.append(entry)
         elif directory:
             # Git can collapse a new or ignored parent containing only caches.
@@ -265,8 +268,12 @@ def _remove_artifact(target: Path, entry: str) -> None:
     if resolved == resolved_target or resolved_target not in resolved.parents:
         raise worktree.WorktreeError(f"拒絕刪除 worktree 外路徑：{norm}")
     if full.is_dir():
+        for item in full.rglob("*"):
+            if not item.is_symlink() and item.is_file():
+                worktree.set_writable(item)
         shutil.rmtree(full)
     elif full.exists():
+        worktree.set_writable(full)
         full.unlink()
 
 
