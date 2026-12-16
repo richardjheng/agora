@@ -725,5 +725,251 @@ class TestSubmitAndFindExisting(unittest.TestCase):
             self.assertEqual(report.load_draft(ws, draft["id"])["meta"]["status"], "draft")
 
 
+class TestReportRepoAndAppIdentity(unittest.TestCase):
+    def test_config_validation_for_github_identity_and_report_repo(self):
+        from agoralib import config
+
+        self.assertEqual(config.github_identity_setting(None), "user")
+        self.assertEqual(config.github_identity_setting("user"), "user")
+        self.assertEqual(config.github_identity_setting("app"), "app")
+        for bad in ("", "bot", "gh", 123, True):
+            with self.subTest(bad_identity=bad):
+                with self.assertRaises(ValueError):
+                    config.github_identity_setting(bad)
+
+        self.assertEqual(config.report_repo_setting(None), "richardjheng/agora")
+        self.assertEqual(config.report_repo_setting("my-org/agora-fork"), "my-org/agora-fork")
+        for bad in ("", "noslash", "a/b/c", "/repo", "owner/", "./repo", "owner/..", "owner/bad repo", 123):
+            with self.subTest(bad_repo=bad):
+                with self.assertRaises(ValueError):
+                    config.report_repo_setting(bad)
+
+    def test_self_public_names_derives_from_report_repo(self):
+        names = report.self_public_names("custom-org/custom-agora")
+        self.assertIn("custom-org/custom-agora", names)
+        self.assertIn("custom-agora", names)
+        self.assertIn("agora", names)
+        self.assertIn("agora-cli", names)
+        self.assertNotIn("custom-org", names)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "custom-agora"
+            ws.mkdir()
+            ctx = report.build_context(ws, report_repo="custom-org/custom-agora")
+            cleaned = report.sanitize("Issue in custom-org/custom-agora and agora-cli", ctx)
+            self.assertIn("custom-org/custom-agora", cleaned)
+            self.assertIn("agora-cli", cleaned)
+
+    def test_find_existing_and_submit_use_configured_repo_in_user_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo-proj"
+            ws.mkdir()
+            hist = Path(tmp) / "history.json"
+            draft = report.create_draft(
+                ws,
+                {"type": "call_error", "kind": "unknown", "operation": "send", "summary": "Unknown CLI error"},
+                history_file=hist,
+            )
+
+            seen_cmds = []
+
+            def fake_runner(cmd):
+                seen_cmds.append(list(cmd))
+                if cmd[:3] == ["gh", "issue", "list"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps([{"number": 9, "title": "t", "url": "https://github.com/acme/my-agora/issues/9", "state": "OPEN"}]),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="https://github.com/acme/my-agora/issues/10\n", stderr=""
+                )
+
+            existing = report.find_existing("AGORA-CALL-UNKNOWN", repo="acme/my-agora", runner=fake_runner)
+            self.assertEqual(len(existing), 1)
+            self.assertEqual(seen_cmds[0][seen_cmds[0].index("--repo") + 1], "acme/my-agora")
+
+            res = report.submit(draft, "new", repo="acme/my-agora", runner=fake_runner, history_file=hist)
+            self.assertTrue(res["submitted"])
+            self.assertEqual(seen_cmds[1][seen_cmds[1].index("--repo") + 1], "acme/my-agora")
+            self.assertEqual(res["url"], "https://github.com/acme/my-agora/issues/10")
+
+    def test_app_mode_find_existing_and_submit_use_installation_token_without_gh(self):
+        from agoralib import ghapp
+
+        class FakeResp:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        requests = []
+
+        def fake_opener(req, timeout=30):
+            requests.append((req.get_method(), req.full_url, req.headers.get("Authorization"), req.data))
+            if "/search/issues" in req.full_url:
+                return FakeResp({
+                    "items": [{"number": 12, "title": "[AGORA-CALL-UNKNOWN]", "html_url": "https://github.com/acme/my-agora/issues/12", "state": "open"}]
+                })
+            if req.full_url.endswith("/repos/acme/my-agora/issues"):
+                return FakeResp({"number": 55, "html_url": "https://github.com/acme/my-agora/issues/55"})
+            if req.full_url.endswith("/repos/acme/my-agora/issues/55/comments"):
+                return FakeResp({"html_url": "https://github.com/acme/my-agora/issues/55#issuecomment-777"})
+            raise AssertionError(f"unexpected URL: {req.full_url}")
+
+        def forbidden_runner(_cmd):
+            raise AssertionError("gh runner must not be called in app mode")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "app-proj"
+            ws.mkdir()
+            hist = Path(tmp) / "history.json"
+            draft = report.create_draft(
+                ws,
+                {"type": "call_error", "kind": "unknown", "operation": "send", "summary": "Unknown CLI error"},
+                history_file=hist,
+            )
+
+            with patch.object(ghapp, "installation_token", return_value="ghs_test_token_123") as mock_tok:
+                found = report.find_existing(
+                    "AGORA-CALL-UNKNOWN",
+                    repo="acme/my-agora",
+                    identity="app",
+                    workspace=ws,
+                    runner=forbidden_runner,
+                    opener=fake_opener,
+                )
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0]["number"], 12)
+                mock_tok.assert_called_with(
+                    "acme",
+                    "my-agora",
+                    {"metadata": "read", "issues": "write"},
+                    config_file=None,
+                    workspace=ws,
+                    opener=fake_opener,
+                )
+
+                res = report.submit(
+                    draft,
+                    "new",
+                    repo="acme/my-agora",
+                    identity="app",
+                    workspace=ws,
+                    runner=forbidden_runner,
+                    opener=fake_opener,
+                    history_file=hist,
+                )
+                self.assertTrue(res["submitted"])
+                self.assertEqual(res["method"], "gh_app_create")
+                self.assertEqual(res["issue_number"], 55)
+                self.assertEqual(res["url"], "https://github.com/acme/my-agora/issues/55")
+
+                res_comment = report.submit(
+                    draft,
+                    55,
+                    repo="acme/my-agora",
+                    identity="app",
+                    workspace=ws,
+                    runner=forbidden_runner,
+                    opener=fake_opener,
+                    history_file=hist,
+                )
+                self.assertTrue(res_comment["submitted"])
+                self.assertEqual(res_comment["method"], "gh_app_comment")
+                self.assertEqual(res_comment["url"], "https://github.com/acme/my-agora/issues/55#issuecomment-777")
+
+            self.assertEqual(len(requests), 3)
+            for _, _, auth, _ in requests:
+                self.assertEqual(auth, "Bearer ghs_test_token_123")
+
+    def test_app_mode_failure_preserves_draft_and_never_falls_back_to_gh(self):
+        from agoralib import ghapp
+
+        def forbidden_runner(_cmd):
+            raise AssertionError("gh runner must not be called on app failure")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "app-fail-proj"
+            ws.mkdir()
+            hist = Path(tmp) / "history.json"
+            draft = report.create_draft(
+                ws,
+                {"type": "finalize_failed", "operation": "finalize", "summary": "Finalize failed"},
+                history_file=hist,
+            )
+
+            with patch.object(ghapp, "installation_token", side_effect=ghapp.GhAppError("App 未安裝於此 repo")):
+                with self.assertRaises(report.ReportSubmitError) as caught:
+                    report.find_existing(
+                        "AGORA-FINALIZE-FAILED",
+                        repo="acme/other-repo",
+                        identity="app",
+                        workspace=ws,
+                        runner=forbidden_runner,
+                    )
+                self.assertIn("未退回個人 gh 憑證", str(caught.exception))
+
+                with self.assertRaises(report.ReportSubmitError) as caught_sub:
+                    report.submit(
+                        draft,
+                        "new",
+                        repo="acme/other-repo",
+                        identity="app",
+                        workspace=ws,
+                        runner=forbidden_runner,
+                        history_file=hist,
+                    )
+                self.assertIn("未退回個人 gh 憑證", str(caught_sub.exception))
+
+            reloaded = report.load_draft(ws, draft["id"])
+            self.assertEqual(reloaded["meta"]["status"], "draft")
+            self.assertIsNone(reloaded["meta"]["issue_url"])
+
+    def test_cli_cmd_report_submit_passes_configured_repo_and_identity(self):
+        import argparse
+        import io
+        from agoralib import cli, config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_root = Path(tmp) / "cli-report-ws"
+            ws_root.mkdir()
+            config.save(ws_root, {"github_identity": "app", "report_repo": "acme/my-agora"})
+            draft = report.create_draft(
+                ws_root,
+                {"type": "internal_exception", "operation": "assign", "summary": "Internal bug"},
+                history_file=Path(tmp) / "history.json",
+            )
+            args = argparse.Namespace(report_action="submit", id=draft["id"], comment=None, yes=True)
+            clean_env = {
+                cli.NESTED_ENV: "",
+                cli.worktree.DISPATCH_ENV: "",
+                cli.worktree.MANIFEST_ENV: "",
+                cli.worktree.WORK_ENV: "",
+                cli.jobs.JOB_ENV: "",
+            }
+            with patch.dict(os.environ, clean_env), \
+                    patch("agoralib.report.find_existing", return_value=[]) as mock_find, \
+                    patch("agoralib.report.submit", return_value={"submitted": True, "url": "https://github.com/acme/my-agora/issues/1"}) as mock_sub, \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                cli.cmd_report(cli.Workspace(ws_root), args)
+
+            self.assertIn("acme/my-agora", out.getvalue())
+            mock_find.assert_called_once()
+            self.assertEqual(mock_find.call_args.kwargs["repo"], "acme/my-agora")
+            self.assertEqual(mock_find.call_args.kwargs["identity"], "app")
+            mock_sub.assert_called_once()
+            self.assertEqual(mock_sub.call_args.kwargs["repo"], "acme/my-agora")
+            self.assertEqual(mock_sub.call_args.kwargs["identity"], "app")
+
+
 if __name__ == "__main__":
     unittest.main()

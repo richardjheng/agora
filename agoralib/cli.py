@@ -1913,6 +1913,10 @@ def _cmd_assign_locked(ws: Workspace, args):
         context_files = config.context_files_setting(cfg.get("context_files"))
     except ValueError as exc:
         sys.exit(f"無效的 context_files 設定：{exc}")
+    try:
+        config.github_identity_setting(cfg.get("github_identity"))
+    except ValueError as exc:
+        sys.exit(f"無效的 github_identity 設定：{exc}")
     if context_files:
         try:
             allowed_preview = worktree.scope_patterns(getattr(args, "allow", None))
@@ -2207,7 +2211,8 @@ def cmd_finalize(ws: Workspace, args):
         finish_finalize(thread, relay, meta, finalize_passed=started or recovered_commit)
     except (worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         draft_info = (meta or {}).get("report_draft") if isinstance(meta, dict) else None
-        if not draft_info and (meta or {}).get("commit_status") != "needs_doc" and not _is_check_interrupted(meta):
+        if (not draft_info and not isinstance(exc, worktree.AppIdentityError)
+                and (meta or {}).get("commit_status") != "needs_doc" and not _is_check_interrupted(meta)):
             draft_info = record_report_event(
                 ws.control_root,
                 _finalize_failure_event(thread, meta if isinstance(meta, dict) else None, exc),
@@ -2411,8 +2416,8 @@ def sleep_until(thread: Path, ts: float) -> bool:
     return True
 
 
-LOCKED_KEYS = ("build", "check", "check_framework", "check_timeout_seconds", "commit_doc", "commit_policy", "context_files")
-GUARDED_KEYS = (*LOCKED_KEYS, "add_dirs")
+LOCKED_KEYS = ("build", "check", "check_framework", "check_timeout_seconds", "commit_doc", "commit_policy", "context_files", "github_identity")
+GUARDED_KEYS = (*LOCKED_KEYS, "add_dirs", "report_repo")
 
 
 def guarded_settings(data: dict) -> dict:
@@ -2468,7 +2473,8 @@ def guard_config(root: Path, original: Optional[str], thread: Path, worker: str)
             after.setdefault("parties", {}).setdefault(p, {})["sandbox"] = value
         config.save(root, after)
     add_system_note(thread, f"⚠️ {NAMES[worker]} 這輪改動了 .agora/config.json 的 build／check／check_framework／"
-                            f"check_timeout_seconds／context_files／add_dirs／沙箱設定，已還原。"
+                            f"check_timeout_seconds／commit_doc／commit_policy／context_files／github_identity／"
+                            f"add_dirs／report_repo／沙箱設定，已還原。"
                             f"這些設定只能由 {NAMES[HUMAN]} 調整；若是 {NAMES[HUMAN]} 在這段期間自己改的，請再設定一次。")
     return True
 
@@ -2932,7 +2938,8 @@ def cmd_work(ws: Workspace, args):
                     if task.get("commit_status") not in ("check_failed", "check_failed_preexisting", "needs_doc",
                                                          *checkqueue.RELAY_INTERRUPTED_STATUSES):
                         task["commit_status"] = "failed"
-                    if (task.get("commit_status") != "needs_doc" and not task.get("report_draft")
+                    if (not isinstance(exc, worktree.AppIdentityError)
+                            and task.get("commit_status") != "needs_doc" and not task.get("report_draft")
                             and not _is_check_interrupted(task)):
                         draft_info = record_report_event(ws.control_root, _finalize_failure_event(thread, task, exc), thread=thread)
                         if draft_info:
@@ -4305,6 +4312,12 @@ def cmd_report(ws: Workspace, args):
 
     if action == "submit":
         guard_user_only("agora report submit", ws)
+        cfg = ws.config()
+        try:
+            target_repo = config.report_repo_setting(cfg.get("report_repo"))
+            identity_mode = config.github_identity_setting(cfg.get("github_identity"))
+        except ValueError as exc:
+            sys.exit(f"無效的專案設定：{exc}")
         rec = _resolve_report_draft(ws, args.id)
         meta = rec.get("meta") or {}
         comment_target = getattr(args, "comment", None)
@@ -4314,9 +4327,9 @@ def cmd_report(ws: Workspace, args):
             sys.exit(str(exc))
 
         target_desc = (
-            f"在 {report.TARGET_REPO}#{issue_number} 補充留言"
+            f"在 {target_repo}#{issue_number} 補充留言"
             if mode == "comment"
-            else f"在 {report.TARGET_REPO} 建立新 issue"
+            else f"在 {target_repo} 建立新 issue"
         )
         draft_path = Path(rec["draft_path"]).resolve()
         content = draft_path.read_text(encoding="utf-8")
@@ -4329,7 +4342,11 @@ def cmd_report(ws: Workspace, args):
         print("---")
 
         allowed_hashes = [str(meta["build_hash"])] if meta.get("build_hash") else None
-        scan_ctx = report.build_context(ws.control_root, allowed_hashes=allowed_hashes)
+        scan_ctx = report.build_context(
+            ws.control_root,
+            allowed_hashes=allowed_hashes,
+            report_repo=target_repo,
+        )
         findings = report.residual_findings(content, scan_ctx)
         if not findings:
             findings = report.residual_findings(f"{title}\n{body}", scan_ctx)
@@ -4342,7 +4359,12 @@ def cmd_report(ws: Workspace, args):
         code = meta.get("code")
         if isinstance(code, str) and code.strip():
             try:
-                existing = report.find_existing(code)
+                existing = report.find_existing(
+                    code,
+                    repo=target_repo,
+                    identity=identity_mode,
+                    workspace=ws.control_root,
+                )
             except (ValueError, report.ReportSubmitError) as exc:
                 print(f"⚠️ 查詢既有 issue 失敗（略過查重）：{exc}", file=sys.stderr)
                 existing = []
@@ -4362,7 +4384,13 @@ def cmd_report(ws: Workspace, args):
             return
 
         try:
-            res = report.submit(rec, target=issue_number if mode == "comment" else "new")
+            res = report.submit(
+                rec,
+                target=issue_number if mode == "comment" else "new",
+                repo=target_repo,
+                identity=identity_mode,
+                workspace=ws.control_root,
+            )
         except report.ResidualSensitiveDataError as exc:
             print(f"⛔ {exc}", file=sys.stderr)
             for item in exc.findings:

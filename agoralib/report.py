@@ -55,16 +55,18 @@ import re
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple, Union
 
-from agoralib import __version__, parties, quota
+from agoralib import __version__, config, ghapp, parties, quota
 
-TARGET_REPO = "richardjheng/agora"
+TARGET_REPO = config.DEFAULT_REPORT_REPO
 HISTORY_ENV = "AGORA_REPORT_HISTORY"
 REPORTS_DIRNAME = "reports"
 DRAFT_STATUSES = ("draft", "sent", "dismissed")
@@ -176,7 +178,22 @@ _GENERIC_USERNAMES = frozenset({
     "builder", "ci", "guest", "default", "test", "owner",
 })
 _PUBLIC_HOSTS = frozenset({"github.com", "gitlab.com", "bitbucket.org", "ssh.github.com"})
+_BASE_PUBLIC_NAMES = frozenset({"agora", "agora-cli"})
 _SELF_PUBLIC_NAMES = frozenset({"agora", "richardjheng/agora", "agora-cli"})
+
+
+def self_public_names(repo: Optional[str] = None) -> FrozenSet[str]:
+    """依設定的 report_repo 推導公開識別名（保留 agora 與 agora-cli）。"""
+    names = set(_BASE_PUBLIC_NAMES)
+    target = repo or TARGET_REPO
+    try:
+        validated = config.report_repo_setting(target)
+    except ValueError:
+        validated = TARGET_REPO
+    names.add(validated.lower())
+    _, repo_name = validated.split("/", 1)
+    names.add(repo_name.lower())
+    return frozenset(names)
 
 _GH_AUTH_ERROR_RE = re.compile(
     r"not logged in|gh auth login|to get started with github cli|"
@@ -497,8 +514,13 @@ def _read_git_remotes_from_workspace(workspace: Path) -> List[str]:
     return remotes
 
 
-def _extract_remote_terms(remote_url: str) -> Tuple[List[str], List[str]]:
+def _extract_remote_terms(
+    remote_url: str,
+    *,
+    public_names: Optional[FrozenSet[str]] = None,
+) -> Tuple[List[str], List[str]]:
     """從 git remote URL 抽出 (完整 URL 形式清單, 專案／組織名稱清單)。"""
+    known_public = public_names if public_names is not None else _SELF_PUBLIC_NAMES
     raw = remote_url.strip()
     if not raw:
         return [], []
@@ -529,14 +551,14 @@ def _extract_remote_terms(remote_url: str) -> Tuple[List[str], List[str]]:
         path_part = path_part[:-4]
     path_part = path_part.strip("/")
 
-    if path_part.lower() in _SELF_PUBLIC_NAMES:
+    if path_part.lower() in known_public:
         return [], []
 
     if path_part:
         project_terms.append(path_part)
         parts = [p for p in path_part.split("/") if p]
         for seg in parts:
-            if len(seg) >= 2 and seg.lower() not in _SELF_PUBLIC_NAMES:
+            if len(seg) >= 2 and seg.lower() not in known_public:
                 project_terms.append(seg)
     if host and host not in _PUBLIC_HOSTS and "." in host:
         project_terms.append(host)
@@ -563,8 +585,13 @@ def _path_variants(raw_path: str) -> List[str]:
     return list(dict.fromkeys(v for v in variants if v))
 
 
-def _derive_repo_root_names(workspace_str: str) -> Tuple[List[str], List[str]]:
+def _derive_repo_root_names(
+    workspace_str: str,
+    *,
+    public_names: Optional[FrozenSet[str]] = None,
+) -> Tuple[List[str], List[str]]:
     """從工作區路徑抽出 (工作區路徑清單, 推導的專案名清單)；支援 .agora/worktrees/<id> 結構。"""
+    known_public = public_names if public_names is not None else _SELF_PUBLIC_NAMES
     norm = str(workspace_str).strip().rstrip("/\\")
     if not norm:
         return [], []
@@ -580,11 +607,11 @@ def _derive_repo_root_names(workspace_str: str) -> Tuple[List[str], List[str]]:
             paths.append(prefix)
             prefix_parts = [p for p in re.split(r"[/\\]+", prefix) if p]
             if prefix_parts and not re.match(r"^[A-Za-z]:$", prefix_parts[-1]):
-                if prefix_parts[-1].lower() not in _SELF_PUBLIC_NAMES:
+                if prefix_parts[-1].lower() not in known_public:
                     names.append(prefix_parts[-1])
     elif parts:
         tail = parts[-1]
-        if not re.match(r"^[A-Za-z]:$", tail) and tail.lower() not in _SELF_PUBLIC_NAMES:
+        if not re.match(r"^[A-Za-z]:$", tail) and tail.lower() not in known_public:
             names.append(tail)
     return list(dict.fromkeys(paths)), list(dict.fromkeys(names))
 
@@ -599,6 +626,7 @@ def build_context(
     thread_id: Optional[Union[str, Sequence[str]]] = None,
     thread_title: Optional[Union[str, Sequence[str]]] = None,
     allowed_hashes: Optional[Iterable[str]] = None,
+    report_repo: Optional[str] = None,
     extra: Optional[dict] = None,
 ) -> dict:
     """建立供 sanitize 與 residual_findings 使用的去識別上下文。"""
@@ -624,24 +652,35 @@ def build_context(
     if allowed_hashes is not None:
         existing = _as_str_list(ctx.get("allowed_hashes"))
         ctx["allowed_hashes"] = list(dict.fromkeys(existing + _as_str_list(allowed_hashes)))
+    if report_repo is not None and not ctx.get("report_repo"):
+        ctx["report_repo"] = config.report_repo_setting(report_repo)
 
     # 若指定工作區且未手動提供 git_remote，本機讀取 .git/config
-    if ctx.get("workspace") and not ctx.get("git_remote") and not ctx.get("git_remotes"):
+    if ctx.get("workspace"):
         ws_path = Path(str(ctx["workspace"]))
-        remotes = _read_git_remotes_from_workspace(ws_path)
-        if remotes:
-            ctx["git_remotes"] = remotes
+        if not ctx.get("git_remote") and not ctx.get("git_remotes"):
+            remotes = _read_git_remotes_from_workspace(ws_path)
+            if remotes:
+                ctx["git_remotes"] = remotes
+        if not ctx.get("report_repo"):
+            try:
+                cfg_data = config.load(config.resolve_control_root(ws_path))
+                if isinstance(cfg_data, dict) and cfg_data.get("report_repo") is not None:
+                    ctx["report_repo"] = config.report_repo_setting(cfg_data.get("report_repo"))
+            except Exception:
+                pass
     return ctx
 
 
 def _normalized_context(context: Optional[dict]) -> dict:
     ctx = dict(context or {})
+    public_names = self_public_names(ctx.get("report_repo"))
     workspaces: List[str] = []
     explicit_project_names = _as_str_list(ctx.get("project_name")) + _as_str_list(ctx.get("project_names"))
     derived_project_names: List[str] = []
 
     for ws in _as_str_list(ctx.get("workspace")) + _as_str_list(ctx.get("workspaces")):
-        ws_paths, ws_names = _derive_repo_root_names(ws)
+        ws_paths, ws_names = _derive_repo_root_names(ws, public_names=public_names)
         workspaces.extend(ws_paths)
         derived_project_names.extend(ws_names)
 
@@ -673,7 +712,7 @@ def _normalized_context(context: Optional[dict]) -> dict:
     # git remote 與從中解析出的專案名
     remote_urls: List[str] = []
     for r in _as_str_list(ctx.get("git_remote")) + _as_str_list(ctx.get("git_remotes")):
-        urls, pterms = _extract_remote_terms(r)
+        urls, pterms = _extract_remote_terms(r, public_names=public_names)
         remote_urls.extend(urls)
         derived_project_names.extend(pterms)
 
@@ -1520,10 +1559,82 @@ def _is_gh_auth_error(proc: Any) -> bool:
     return bool(_GH_AUTH_ERROR_RE.search(stderr + "\n" + stdout))
 
 
+def _github_app_request(
+    method: str,
+    path: str,
+    *,
+    token: str,
+    body: Optional[dict] = None,
+    opener: Optional[Callable[..., Any]] = None,
+    timeout: int = 30,
+) -> Any:
+    """使用 GitHub App installation token 呼叫 GitHub REST API（僅駐留記憶體，不落地、不退回個人憑證）。"""
+    url = path if path.startswith("https://") else f"{ghapp.API_BASE}{path}"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "User-Agent": ghapp.USER_AGENT,
+        "X-GitHub-Api-Version": ghapp.API_VERSION,
+    }
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        detail = ghapp._sanitize_message(err_body or str(exc), token)
+        raise ReportSubmitError(f"GitHub App API 失敗（HTTP {exc.code}）：{detail}") from exc
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        detail = ghapp._sanitize_message(str(exc), token)
+        raise ReportSubmitError(f"GitHub App API 連線失敗：{detail}") from exc
+
+    text = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, (bytes, bytearray)) else str(raw or "").strip()
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ReportSubmitError(f"無法解析 GitHub API 回應：{exc}") from exc
+
+
+def _app_installation_token(
+    repo: str,
+    *,
+    workspace: Optional[Union[str, Path]] = None,
+    opener: Optional[Callable[..., Any]] = None,
+    config_file: Optional[Union[str, Path]] = None,
+) -> Tuple[str, str, str]:
+    """依目標 repo 簽發縮權 installation token（metadata: read、issues: write）。"""
+    validated_repo = config.report_repo_setting(repo)
+    owner, repo_name = validated_repo.split("/", 1)
+    try:
+        token = ghapp.installation_token(
+            owner,
+            repo_name,
+            {"metadata": "read", "issues": "write"},
+            config_file=config_file,
+            workspace=workspace,
+            opener=opener,
+        )
+    except ghapp.GhAppError as exc:
+        raise ReportSubmitError(f"GitHub App 認證失敗（未退回個人 gh 憑證）：{exc}") from exc
+    return owner, repo_name, token
+
+
 def build_issue_url(title: str, body: str, *, repo: str = TARGET_REPO) -> str:
     """組裝預填 title 與 body 的 GitHub 新建 issue 網址。"""
+    target_repo = config.report_repo_setting(repo)
     params = urllib.parse.urlencode({"title": title, "body": body})
-    return f"https://github.com/{repo}/issues/new?{params}"
+    return f"https://github.com/{target_repo}/issues/new?{params}"
 
 
 def find_existing(
@@ -1532,18 +1643,55 @@ def find_existing(
     repo: str = TARGET_REPO,
     limit: int = 10,
     runner: Optional[Callable[[Sequence[str]], Any]] = None,
+    identity: str = config.DEFAULT_GITHUB_IDENTITY,
+    workspace: Optional[Union[str, Path]] = None,
+    opener: Optional[Callable[..., Any]] = None,
+    config_file: Optional[Union[str, Path]] = None,
 ) -> List[dict]:
-    """僅以公開錯誤碼透過 `gh issue list --search "<錯誤碼>"` 搜尋既有 issue。"""
+    """僅以公開錯誤碼搜尋既有 issue（user 模式用 gh CLI，app 模式用 App installation token REST API）。"""
     if not isinstance(code, str) or not _PUBLIC_CODE_RE.match(code.strip().upper()):
         raise ValueError(f"查重僅允許公開錯誤碼（AGORA-...），收到：{code!r}")
     public_code = code.strip().upper()
+    target_repo = config.report_repo_setting(repo)
+    identity_mode = config.github_identity_setting(identity)
+    per_page = max(1, int(limit))
+
+    if identity_mode == "app":
+        owner, repo_name, token = _app_installation_token(
+            target_repo,
+            workspace=workspace,
+            opener=opener,
+            config_file=config_file,
+        )
+        query = urllib.parse.quote(f"{public_code} repo:{owner}/{repo_name} is:issue", safe="")
+        data = _github_app_request(
+            "GET",
+            f"/search/issues?q={query}&per_page={min(100, per_page)}",
+            token=token,
+            opener=opener,
+        )
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return []
+        results: List[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            results.append({
+                "number": item.get("number"),
+                "title": item.get("title"),
+                "url": item.get("html_url"),
+                "state": item.get("state"),
+            })
+        return results
+
     run = runner or _default_gh_runner
     cmd = [
         "gh", "issue", "list",
-        "--repo", repo,
+        "--repo", target_repo,
         "--search", public_code,
         "--state", "all",
-        "--limit", str(max(1, int(limit))),
+        "--limit", str(per_page),
         "--json", "number,title,url,state",
     ]
     try:
@@ -1678,17 +1826,26 @@ def submit(
     runner: Optional[Callable[[Sequence[str]], Any]] = None,
     history_file: Optional[Union[str, Path]] = None,
     repo: str = TARGET_REPO,
+    identity: str = config.DEFAULT_GITHUB_IDENTITY,
+    workspace: Optional[Union[str, Path]] = None,
+    opener: Optional[Callable[..., Any]] = None,
+    config_file: Optional[Union[str, Path]] = None,
 ) -> dict:
     """送出已確認的草稿至公開 repo（開新 issue 或在既有 issue 補充留言）。
 
     安全流程：
     1. 重讀最新的 draft.md（包含使用者手動編輯的內容）；
     2. 強制重新執行 residual_findings 殘留掃描，有任何命中立即丟出 ResidualSensitiveDataError 拒絕送出；
-    3. 透過 gh subprocess 送出；若無 gh 或未登入，保留草稿並回傳預填 title/body 的公開網址；
+    3. user 模式透過 gh subprocess 送出（無 gh 或未登入時回傳預填網址並保留草稿）；
+       app 模式使用 GitHub App installation token（metadata:read、issues:write）透過 REST API 送出，
+       失敗時直接停止並保留草稿，絕不退回個人 gh 憑證；
     4. 成功送出後原子更新 meta.json（status="sent"、issue_url）與 report_history.json。
     """
+    target_repo = config.report_repo_setting(repo)
+    identity_mode = config.github_identity_setting(identity)
     mode, issue_number = _parse_submit_target(target)
     draft_dir, meta_path, meta, content, inferred_ws = _resolve_draft_for_submit(draft)
+    effective_ws = workspace if workspace is not None else inferred_ws
 
     fallback_title = f"[{meta.get('code', CODE_GENERIC_DEFECT)}] {meta.get('operation', 'unknown')} 問題回報"
     title, body = parse_draft_markdown(content, fallback_title=fallback_title)
@@ -1696,7 +1853,12 @@ def submit(
     allowed_hashes = _as_str_list((context or {}).get("allowed_hashes"))
     if meta.get("build_hash"):
         allowed_hashes.append(str(meta["build_hash"]))
-    scan_ctx = build_context(inferred_ws, allowed_hashes=allowed_hashes or None, extra=context)
+    scan_ctx = build_context(
+        effective_ws,
+        allowed_hashes=allowed_hashes or None,
+        report_repo=target_repo,
+        extra=context,
+    )
 
     findings = residual_findings(content, scan_ctx)
     if not findings:
@@ -1704,43 +1866,81 @@ def submit(
     if findings:
         raise ResidualSensitiveDataError(findings)
 
-    run = runner or _default_gh_runner
-    if mode == "new":
-        cmd = ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body]
-        method = "gh_create"
+    if identity_mode == "app":
+        owner, repo_name, token = _app_installation_token(
+            target_repo,
+            workspace=effective_ws,
+            opener=opener,
+            config_file=config_file,
+        )
+        owner_q = urllib.parse.quote(owner, safe="")
+        repo_q = urllib.parse.quote(repo_name, safe="")
+        if mode == "new":
+            data = _github_app_request(
+                "POST",
+                f"/repos/{owner_q}/{repo_q}/issues",
+                token=token,
+                body={"title": title, "body": body},
+                opener=opener,
+            )
+            method = "gh_app_create"
+            url = str(data.get("html_url") or "") if isinstance(data, dict) else ""
+            raw_num = data.get("number") if isinstance(data, dict) else None
+            resolved_number = raw_num if isinstance(raw_num, int) and not isinstance(raw_num, bool) else _extract_issue_number_from_url(url)
+            if not url:
+                url = f"https://github.com/{target_repo}/issues/{resolved_number}" if resolved_number else None
+        else:
+            comment_body = content.strip() or body
+            data = _github_app_request(
+                "POST",
+                f"/repos/{owner_q}/{repo_q}/issues/{issue_number}/comments",
+                token=token,
+                body={"body": comment_body},
+                opener=opener,
+            )
+            method = "gh_app_comment"
+            url = str(data.get("html_url") or "") if isinstance(data, dict) else ""
+            if not url:
+                url = f"https://github.com/{target_repo}/issues/{issue_number}"
+            resolved_number = issue_number
     else:
-        comment_body = content.strip() or body
-        cmd = ["gh", "issue", "comment", str(issue_number), "--repo", repo, "--body", comment_body]
-        method = "gh_comment"
+        run = runner or _default_gh_runner
+        if mode == "new":
+            cmd = ["gh", "issue", "create", "--repo", target_repo, "--title", title, "--body", body]
+            method = "gh_create"
+        else:
+            comment_body = content.strip() or body
+            cmd = ["gh", "issue", "comment", str(issue_number), "--repo", target_repo, "--body", comment_body]
+            method = "gh_comment"
 
-    try:
-        proc = run(cmd)
-    except FileNotFoundError:
-        return {
-            "submitted": False,
-            "method": "url_fallback",
-            "reason": "gh_not_found",
-            "url": build_issue_url(title, body, repo=repo),
-            "draft_id": meta.get("id") or (draft_dir.name if draft_dir else None),
-            "status": meta.get("status", "draft"),
-        }
-
-    returncode = getattr(proc, "returncode", 1)
-    if returncode != 0:
-        if _is_gh_auth_error(proc):
+        try:
+            proc = run(cmd)
+        except FileNotFoundError:
             return {
                 "submitted": False,
                 "method": "url_fallback",
-                "reason": "gh_not_authenticated",
-                "url": build_issue_url(title, body, repo=repo),
+                "reason": "gh_not_found",
+                "url": build_issue_url(title, body, repo=target_repo),
                 "draft_id": meta.get("id") or (draft_dir.name if draft_dir else None),
                 "status": meta.get("status", "draft"),
             }
-        detail = (str(getattr(proc, "stderr", "") or "") or str(getattr(proc, "stdout", "") or "")).strip()
-        raise ReportSubmitError(f"gh 送出失敗：{detail or f'exit={returncode}'}")
 
-    url = _extract_issue_url(str(getattr(proc, "stdout", "") or ""), repo, issue_number)
-    resolved_number = issue_number or _extract_issue_number_from_url(url)
+        returncode = getattr(proc, "returncode", 1)
+        if returncode != 0:
+            if _is_gh_auth_error(proc):
+                return {
+                    "submitted": False,
+                    "method": "url_fallback",
+                    "reason": "gh_not_authenticated",
+                    "url": build_issue_url(title, body, repo=target_repo),
+                    "draft_id": meta.get("id") or (draft_dir.name if draft_dir else None),
+                    "status": meta.get("status", "draft"),
+                }
+            detail = (str(getattr(proc, "stderr", "") or "") or str(getattr(proc, "stdout", "") or "")).strip()
+            raise ReportSubmitError(f"gh 送出失敗：{detail or f'exit={returncode}'}")
+
+        url = _extract_issue_url(str(getattr(proc, "stdout", "") or ""), target_repo, issue_number)
+        resolved_number = issue_number or _extract_issue_number_from_url(url)
     now = _utc_now()
 
     meta = dict(meta)
