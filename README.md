@@ -615,6 +615,7 @@ agora import <id>
 - `check_timeout_seconds` 接受非負整數，預設為 7200 秒，`0` 表示不限。Agora 在分派時凍結設定，從取得驗證槽位起計時。適用於完整 `agora check`、收尾、`agora merge` 整合驗證與基準重跑。局部 `agora test` 有獨立的 300 秒上限。完整驗證逾時或被中止後，成果及紀錄會保留，主持方可用 `agora finalize` 或 `agora merge` 重跑相應的驗證。
 - `check_framework`：可選，當 `check` 使用自訂測試入口（不是標準 `python -m unittest|pytest`）時，宣告輸出格式、單項重跑範本、環境變數與選測格式，讓既有失敗比對、`agora test` 與整合驗證失敗解析能正常運作（見下方[自訂測試入口（`check_framework`）](#自訂測試入口check_framework)）。
 - `add_dirs`：Codex 接手工作（workspace-write）時額外可寫的目錄，相對路徑以工作區為準，不存在的略過。
+- `context_files`：受保護設定（納入 `LOCKED_KEYS`，接手方不能改），列出主工作區中被 git 排除但需提供給分派 worktree 參考的相對檔案或目錄路徑（例如本地規則、`skills/`、`TODO.md`）。派工與 `--resume` 前預檢須同時符合「主工作區存在」「未被 git 追蹤且已被 git 忽略」「與 `--allow` 互斥」，並禁止絕對路徑、`..`、`.git`／`.agora`／`.venv`／`venv` 及機密規則路徑。建立或續跑 worktree 時按原目錄結構複製為**唯讀快照**、將相對路徑與 SHA-256 記入 manifest 並綁定 `rules_digest`（不進入提交；finalize 若偵測到改動或刪除會還原並記錄，清理時雜湊相符才放行）。若含 `TODO.md`，接手方不可直接修改，應將建議變更寫在 `progress.md` 由使用者或主持方回寫主工作區。
 - `dependency_cache_hours`：分派環境本機 wheelhouse 快取有效時數（預設 `24`，設為 `0` 停用）。
 
 `build`、`check` 寫成字串時交給 shell 執行；寫成字串清單時直接執行、不經 shell；寫成清單的清單時依序執行，遇到失敗就停。

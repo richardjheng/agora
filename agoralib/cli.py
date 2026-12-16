@@ -1597,10 +1597,14 @@ def _cmd_resume_locked(ws: Workspace, args):
                     f"此分派已提交（commit {meta.get('commit_sha') or '已存在'}），無法續跑；請改開新分派。")
             worktree.validate(meta)
             read_control_for_recovery(thread)
+            effective_allowed = list(meta.get("allowed_paths") or [])
             if allow_arg:
                 if not reason:
                     raise worktree.WorktreeError("擴大範圍（--allow）時必須用 --reason 記錄理由")
-                worktree.scope_patterns(allow_arg)
+                effective_allowed.extend(worktree.scope_patterns(allow_arg))
+            context_entries = (meta.get("commands") or {}).get("context_files")
+            if context_entries:
+                worktree.preflight_context_files(Path(meta["control_root"]), context_entries, effective_allowed)
 
         orig_worker = relay.get("worker") or meta.get("worker")
         if not orig_worker:
@@ -1670,6 +1674,8 @@ def _cmd_resume_locked(ws: Workspace, args):
                                                  *checkqueue.RELAY_INTERRUPTED_STATUSES, "no_changes"):
                     meta["commit_status"] = "pending"
                     meta.pop("error", None)
+            if (meta.get("commands") or {}).get("context_files"):
+                worktree.sync_context_files(meta)
             worktree.invalidate_acceptance(meta)
             meta.pop("doc_repair_used", None)
             meta.pop("preexisting_approval", None)
@@ -1903,6 +1909,16 @@ def _cmd_assign_locked(ws: Workspace, args):
             config.validate_check_framework(cfg.get("check_framework"), root=ws.root)
         except ValueError as exc:
             sys.exit(f"無效的 check_framework 設定：{exc}")
+    try:
+        context_files = config.context_files_setting(cfg.get("context_files"))
+    except ValueError as exc:
+        sys.exit(f"無效的 context_files 設定：{exc}")
+    if context_files:
+        try:
+            allowed_preview = worktree.scope_patterns(getattr(args, "allow", None))
+            worktree.preflight_context_files(ws.root, context_files, allowed_preview)
+        except worktree.WorktreeError as exc:
+            sys.exit(f"無法建立隔離分派：{exc}")
     if args.to:
         worker = require_enabled(ws, canonical(args.to))
         if config.shares(ws.control_root)[worker] == 0 and not (override and reason):
@@ -1920,6 +1936,8 @@ def _cmd_assign_locked(ws: Workspace, args):
     else:
         worker, plan, decision = pick_worker(ws, owner, ws.enabled(), state, tier, model_arg, effort_arg)
     commands = {k: cfg.get(k) for k in LOCKED_KEYS}
+    if context_files:
+        commands["context_files"] = context_files
     commands["check_timeout_seconds"] = timeout_seconds
     guard_agy_assignment(worker, commands)
     subagents_arg = getattr(args, "subagents", None)
@@ -2393,7 +2411,7 @@ def sleep_until(thread: Path, ts: float) -> bool:
     return True
 
 
-LOCKED_KEYS = ("build", "check", "check_framework", "check_timeout_seconds", "commit_doc", "commit_policy")
+LOCKED_KEYS = ("build", "check", "check_framework", "check_timeout_seconds", "commit_doc", "commit_policy", "context_files")
 GUARDED_KEYS = (*LOCKED_KEYS, "add_dirs")
 
 
@@ -2450,7 +2468,7 @@ def guard_config(root: Path, original: Optional[str], thread: Path, worker: str)
             after.setdefault("parties", {}).setdefault(p, {})["sandbox"] = value
         config.save(root, after)
     add_system_note(thread, f"⚠️ {NAMES[worker]} 這輪改動了 .agora/config.json 的 build／check／check_framework／"
-                            f"check_timeout_seconds／add_dirs／沙箱設定，已還原。"
+                            f"check_timeout_seconds／context_files／add_dirs／沙箱設定，已還原。"
                             f"這些設定只能由 {NAMES[HUMAN]} 調整；若是 {NAMES[HUMAN]} 在這段期間自己改的，請再設定一次。")
     return True
 
@@ -2711,6 +2729,12 @@ def cmd_work(ws: Workspace, args):
             prompt += (f"\n\n分派 ID：{task['dispatch_id']}；branch：{task['branch']}；base SHA：{task['base_sha']}。"
                        f"\n只可修改：{', '.join(task['allowed_paths'])}。控制設定維持在 {task['control_root']}/.agora。"
                        f"\n請停止所有子工作後再宣告完成。{completion_note}")
+            context_map = task.get("context_files") or {}
+            if any(p == "TODO.md" or p.endswith("/TODO.md") for p in context_map):
+                prompt += (
+                    f"\n【TODO.md 唯讀規則】context_files 包含 TODO.md 唯讀快照，接手方不可直接修改 TODO.md；"
+                    f"請將建議的 TODO 變更寫在 {paths['progress']}，由使用者或主持方回寫主工作區。"
+                )
         if relay.get("subagents") is True:
             prompt += ("\n能獨立進行的子工作（大量搜尋、讀檔、互不重疊的修改）用子代理並行，小工作自己做。"
                        "寫入子工作須分配互不重疊的檔案，由父代理整合驗證；子代理共用此 worktree，這不是強制隔離。")

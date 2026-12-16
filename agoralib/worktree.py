@@ -42,7 +42,8 @@ FIELDS = ("dispatch_id", "source_branch", "base_sha", "branch", "branch_naming_v
           "worktree", "control_root", "manifest", "commit_message", "check_result", "check_failure_summary",
           "commit_sha", "commit_status", "environment_status", "baseline_comparison", "baseline_classification",
           "preexisting_approval", "merge_record", "cleanup_record", "report_draft",
-          "recovery_command", "check_priority", "doc_defects", "acceptance", "doc_exemption")
+          "recovery_command", "check_priority", "doc_defects", "acceptance", "doc_exemption",
+          "context_files", "context_restorations")
 AI_BRANCH_PREFIX = {"claude": "claude", "codex": "codex", "antigravity": "agy", "agy": "agy"}
 BRANCH_PREFIXES = ("claude", "codex", "agy")
 BRANCH_NAMING_VERSION = 2
@@ -293,10 +294,219 @@ def normalize_build_outputs(values):
     return result
 
 
+def set_readonly(path: Path) -> None:
+    mode = path.stat().st_mode
+    os.chmod(path, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+
+
+def set_writable(path: Path) -> None:
+    mode = path.stat().st_mode
+    os.chmod(path, mode | stat.S_IWRITE | stat.S_IREAD)
+
+
+def _context_backup_dir(meta: dict) -> Path:
+    return Path(meta["manifest"]).parent / "context"
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _check_context_overlap(entry: str, entry_files: list, allowed_patterns) -> None:
+    for pat in allowed_patterns or ():
+        if (pat == entry
+                or pat.startswith(entry + "/")
+                or fnmatch.fnmatchcase(entry, pat)
+                or any(fnmatch.fnmatchcase(rel, pat) for rel in entry_files)):
+            raise WorktreeError(
+                f"context_files 預檢失敗：{entry} 與 --allow 範圍「{pat}」重疊（context_files 為唯讀快照，不可與可修改範圍重疊）"
+            )
+
+
+def _git_check_ignored(root: Path, paths: list) -> set:
+    if not paths:
+        return set()
+    proc = subprocess.run(
+        ["git", "check-ignore", "--stdin", "-z"],
+        cwd=root,
+        input="\0".join(paths) + "\0",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        **quota.NO_WINDOW,
+    )
+    if proc.returncode not in (0, 1):
+        raise WorktreeError(f"git check-ignore 失敗：{(proc.stderr or proc.stdout).strip()[:300]}")
+    return set(filter(None, proc.stdout.split("\0")))
+
+
+def preflight_context_files(root: Path, context_entries, allowed_patterns) -> list:
+    """Validate that every context_files entry exists, is untracked & git-ignored, and does not overlap --allow."""
+    try:
+        entries = config.context_files_setting(context_entries)
+    except ValueError as exc:
+        raise WorktreeError(str(exc)) from exc
+    if not entries:
+        return []
+    root_resolved = Path(root).resolve()
+    resolved_files: list = []
+    for entry in entries:
+        src = root_resolved / entry
+        if src.is_symlink():
+            raise WorktreeError(f"context_files 預檢失敗：{entry} 不可為符號連結")
+        if not src.exists():
+            raise WorktreeError(f"context_files 預檢失敗：{entry} 不存在於主工作區")
+        try:
+            resolved = src.resolve()
+        except OSError as exc:
+            raise WorktreeError(f"context_files 預檢失敗：{entry} 無法解析路徑（{exc}）") from exc
+        if resolved == root_resolved or root_resolved not in resolved.parents:
+            raise WorktreeError(f"context_files 預檢失敗：{entry} 指向主工作區外")
+
+        entry_files: list = []
+        if src.is_file():
+            entry_files.append(entry)
+        elif src.is_dir():
+            for child in sorted(src.rglob("*")):
+                rel = child.relative_to(root_resolved).as_posix()
+                if child.is_symlink():
+                    raise WorktreeError(f"context_files 預檢失敗：{entry} 內包含符號連結（{rel}）")
+                if child.is_file():
+                    try:
+                        config.context_files_setting([rel])
+                    except ValueError as exc:
+                        raise WorktreeError(f"context_files 預檢失敗：{entry} 內含不合法路徑 {rel}（{exc}）") from exc
+                    entry_files.append(rel)
+        else:
+            raise WorktreeError(f"context_files 預檢失敗：{entry} 不是一般檔案或目錄")
+
+        _check_context_overlap(entry, entry_files, allowed_patterns)
+
+        tracked = git(root_resolved, "ls-files", "-z", "--", f":(literal){entry}")
+        if tracked:
+            raise WorktreeError(
+                f"context_files 預檢失敗：{entry} 已被 git 追蹤（僅允許未追蹤且已被 git 忽略的路徑）"
+            )
+
+        if entry_files:
+            ignored = _git_check_ignored(root_resolved, entry_files)
+            unignored = [f for f in entry_files if f not in ignored]
+            if unignored:
+                raise WorktreeError(
+                    f"context_files 預檢失敗：{entry} 未被 git 忽略（{unignored[0]}）"
+                )
+        else:
+            if entry not in _git_check_ignored(root_resolved, [entry]):
+                raise WorktreeError(f"context_files 預檢失敗：{entry} 未被 git 忽略")
+
+        for rel in entry_files:
+            if rel not in resolved_files:
+                resolved_files.append(rel)
+    return resolved_files
+
+
+def sync_context_files(meta: dict) -> dict:
+    """Copy preflighted context_files from control_root into worktree as read-only and record SHA-256."""
+    commands = meta.get("commands") or {}
+    context_entries = commands.get("context_files")
+    root = Path(meta["control_root"]).resolve()
+    target = Path(meta["worktree"]).resolve()
+    rel_files = preflight_context_files(root, context_entries, meta.get("allowed_paths"))
+
+    old_hashes = dict(meta.get("context_files") or {})
+    new_set = set(rel_files)
+    for old_rel in old_hashes:
+        if old_rel not in new_set:
+            old_dst = target / old_rel
+            if old_dst.is_file() and not old_dst.is_symlink():
+                set_writable(old_dst)
+                old_dst.unlink()
+
+    backup_dir = _context_backup_dir(meta)
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir)
+
+    hashes: dict = {}
+    for rel in rel_files:
+        src = root / rel
+        dst = target / rel
+        bak = backup_dir / rel
+        if dst.is_symlink():
+            dst.unlink()
+        elif dst.exists():
+            set_writable(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        set_readonly(dst)
+        bak.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, bak)
+        hashes[rel] = _file_sha256(dst)
+
+    if hashes:
+        meta["context_files"] = hashes
+    else:
+        meta.pop("context_files", None)
+    return hashes
+
+
+def restore_context_files(meta: dict) -> list:
+    """Verify context_files in worktree against manifest hashes; restore any modified or deleted files."""
+    expected = meta.get("context_files") or {}
+    if not expected:
+        return []
+    target = Path(meta["worktree"]).resolve()
+    backup_dir = _context_backup_dir(meta)
+    restored = []
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for rel, expected_sha in sorted(expected.items()):
+        dst = target / rel
+        status = None
+        if dst.is_symlink() or dst.is_dir():
+            status = "modified"
+        elif not dst.exists():
+            status = "deleted"
+        elif _file_sha256(dst) != expected_sha:
+            status = "modified"
+        if status is None:
+            continue
+        backup = backup_dir / rel
+        if not backup.is_file():
+            raise WorktreeError(f"缺少 context 備份檔，無法還原：{rel}")
+        if dst.is_symlink():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+        elif dst.exists():
+            set_writable(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(backup, dst)
+        set_readonly(dst)
+        restored.append({"path": rel, "status": status, "at": now})
+
+    if restored:
+        meta.setdefault("context_restorations", []).extend(restored)
+        save(meta)
+        thread_raw = meta.get("thread")
+        if thread_raw:
+            progress = Path(thread_raw) / "progress.md"
+            if progress.parent.is_dir():
+                labels = {"modified": "已修改", "deleted": "已刪除"}
+                lines = [f"- `{item['path']}`（{labels.get(item['status'], item['status'])}，已還原為原快照）"
+                         for item in restored]
+                with progress.open("a", encoding="utf-8") as stream:
+                    stream.write(f"\n## {now} · Agora：還原唯讀 context 檔\n\n" + "\n".join(lines) + "\n")
+    return restored
+
+
 def prepare(root, dispatch_id, allowed, thread, *, worker=None, title=None, name=None, build_outputs=None,
             commands=None):
     root = root.resolve()
     allowed = scope_patterns(allowed)
+    settings = config.load(root, strict=True) if commands is None else commands
+    context_entries = config.context_files_setting(settings.get("context_files"))
+    preflight_context_files(root, context_entries, allowed)
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", dispatch_id):
         raise WorktreeError("無效的 dispatch ID")
     if Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root:
@@ -333,7 +543,6 @@ def prepare(root, dispatch_id, allowed, thread, *, worker=None, title=None, name
     outputs = normalize_build_outputs(build_outputs)
     if outputs:
         meta["build_outputs"] = outputs
-    settings = config.load(root, strict=True) if commands is None else commands
     meta["commit_doc"] = config.commit_doc_settings(settings.get("commit_doc"))
     meta["commit_policy"] = config.commit_policy_setting(settings.get("commit_policy"))
     if commands is not None:
@@ -343,6 +552,13 @@ def prepare(root, dispatch_id, allowed, thread, *, worker=None, title=None, name
     save(meta)
     try:
         git(root, "worktree", "add", "-b", branch, str(target), base)
+        if context_entries:
+            if "commands" not in meta:
+                meta["commands"] = {"context_files": context_entries}
+            elif "context_files" not in meta["commands"]:
+                meta["commands"]["context_files"] = context_entries
+            sync_context_files(meta)
+            save(meta)
     except BaseException as exc:
         meta.update(commit_status="setup_failed", error=str(exc))
         save(meta)
@@ -1013,6 +1229,9 @@ def checked_paths(meta, *, claim_head=None):
     untracked = git(target, "ls-files", "--others", "--exclude-standard", "--exclude=.venv/", "-z")
     paths.update(name for name in untracked.split("\0")
                  if name and not any(rebuildable_directory(part) for part in name.split("/")[:-1]))
+    context_paths = set((meta.get("context_files") or {}).keys())
+    if context_paths:
+        paths -= context_paths
     for name in paths:
         parts = name.split("/")
         forbidden = next((p for p in parts if p in (".git", ".agora", ".venv", "venv")), None)
@@ -1082,6 +1301,8 @@ def recover_commit(meta):
 
 def rules_digest(meta):
     snapshot = {key: meta.get(key) for key in ("commit_doc", "commit_policy", "commands", "doc_exemption")}
+    if meta.get("context_files") is not None:
+        snapshot["context_files"] = meta["context_files"]
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
 
@@ -1138,6 +1359,7 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
     if meta.get("commit_status") == "awaiting_acceptance":
         invalidate_acceptance(meta)
         save(meta)
+    restore_context_files(meta)
     paths = checked_paths(meta)
     message = _read_commit_message(meta)
     meta.pop("doc_exemption", None)
