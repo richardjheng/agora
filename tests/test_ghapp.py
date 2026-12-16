@@ -193,7 +193,7 @@ class TestFindOpensslAndJwt(GhAppTestBase):
         fake_run, calls = self._fake_openssl_run(signature=fake_sig)
         fixed_now = 1_765_800_000
 
-        with patch.object(ghapp, "find_openssl", return_value=self.fake_openssl), \
+        with patch.object(ghapp, "find_openssl", return_value=self.fake_openssl) as find_mock, \
                 patch.object(subprocess, "run", side_effect=fake_run):
             jwt_token = ghapp.create_jwt(
                 "123456",
@@ -201,6 +201,7 @@ class TestFindOpensslAndJwt(GhAppTestBase):
                 now=fixed_now,
                 workspace=self.workspace,
             )
+        find_mock.assert_called_once_with(workspace=self.workspace)
 
         parts = jwt_token.split(".")
         self.assertEqual(len(parts), 3)
@@ -247,15 +248,52 @@ class TestFindOpensslAndJwt(GhAppTestBase):
         self.assertNotIn("SECRETKEYDATA", str(ctx.exception))
         self.assertNotIn("BEGIN RSA PRIVATE KEY", str(ctx.exception))
 
-    def test_find_openssl_uses_which_first(self):
-        fake_bin = self.base / "usr" / "bin" / "openssl"
-        fake_bin.parent.mkdir(parents=True)
-        fake_bin.write_text("", encoding="utf-8")
+    def test_find_openssl_skips_cwd_and_workspace_path_entries(self):
+        cwd = self.base / "cwd"
+        trusted = self.base / "trusted"
+        for directory in (cwd, cwd / "bin", self.workspace, self.workspace / "bin", trusted):
+            directory.mkdir(exist_ok=True)
+            for name in ("openssl", "openssl.exe"):
+                candidate = directory / name
+                candidate.touch()
+                candidate.chmod(0o755)
+        rejected = ("", ".", "bin", str(cwd), str(cwd / "bin"), str(self.workspace), str(self.workspace / "bin"))
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(cwd)
 
-        with patch("shutil.which", return_value=str(fake_bin)):
-            found = ghapp.find_openssl()
-        self.assertEqual(found, str(fake_bin.resolve()))
-        self.assertTrue(Path(found).is_absolute())
+        for platform, name in (("win32", "openssl.exe"), ("linux", "openssl")):
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
+                    patch.dict(os.environ, {"PATH": os.pathsep.join(rejected), "PATHEXT": ".exe"}, clear=True), \
+                    patch.object(ghapp, "_windows_openssl_candidates", return_value=[]) as fallback:
+                with self.assertRaises(ghapp.GhAppError):
+                    ghapp.find_openssl(workspace=self.workspace)
+                fallback.reset_mock()
+                os.environ["PATH"] = os.pathsep.join((*rejected, str(trusted)))
+                self.assertEqual(ghapp.find_openssl(workspace=self.workspace), str(trusted / name))
+                fallback.assert_not_called()
+
+    def test_find_openssl_rejects_paths_resolving_into_workspace(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        target = self.workspace / "openssl.exe"
+        target.touch()
+        candidate = outside / target.name
+        candidate.touch()
+        real_resolve = Path.resolve
+
+        def resolve(path, *args, **kwargs):
+            # Exercise the post-resolution check even on Windows without symlink privileges.
+            if path == candidate:
+                return target
+            return real_resolve(path, *args, **kwargs)
+
+        with patch.object(sys, "platform", "win32"), \
+                patch.dict(os.environ, {"PATH": str(outside), "PATHEXT": ".exe"}, clear=True), \
+                patch.object(Path, "resolve", resolve), \
+                patch.object(ghapp, "_windows_openssl_candidates", return_value=[candidate]) as fallback:
+            with self.assertRaises(ghapp.GhAppError):
+                ghapp.find_openssl(workspace=self.workspace)
+            fallback.assert_called_once()
 
     def test_find_openssl_windows_git_exec_path_and_program_files(self):
         git_root = self.base / "GitInstall"
@@ -264,17 +302,21 @@ class TestFindOpensslAndJwt(GhAppTestBase):
         usr_openssl = git_root / "usr" / "bin" / "openssl.exe"
         usr_openssl.parent.mkdir(parents=True)
         usr_openssl.write_text("", encoding="utf-8")
+        git_bin = git_root / "cmd" / "git.exe"
+        git_bin.parent.mkdir()
+        git_bin.touch()
+        git_env = {"PATH": str(git_bin.parent), "PATHEXT": ".exe"}
 
         fake_git = subprocess.CompletedProcess(
-            ["git", "--exec-path"], 0, stdout=str(exec_path) + "\n", stderr=""
+            [str(git_bin), "--exec-path"], 0, stdout=str(exec_path) + "\n", stderr=""
         )
         with patch.object(sys, "platform", "win32"), \
-                patch("shutil.which", return_value=None), \
+                patch.dict(os.environ, git_env, clear=True), \
                 patch.object(subprocess, "run", return_value=fake_git) as run_mock:
             found = ghapp.find_openssl()
         self.assertEqual(found, str(usr_openssl.resolve()))
         run_mock.assert_called_once()
-        self.assertEqual(run_mock.call_args.args[0], ["git", "--exec-path"])
+        self.assertEqual(run_mock.call_args.args[0], [str(git_bin.resolve()), "--exec-path"])
 
         # 若 usr/bin 不存在，改查 mingw64/bin/openssl.exe
         usr_openssl.unlink()
@@ -282,7 +324,7 @@ class TestFindOpensslAndJwt(GhAppTestBase):
         mingw_openssl.parent.mkdir(parents=True)
         mingw_openssl.write_text("", encoding="utf-8")
         with patch.object(sys, "platform", "win32"), \
-                patch("shutil.which", return_value=None), \
+                patch.dict(os.environ, git_env, clear=True), \
                 patch.object(subprocess, "run", return_value=fake_git):
             found = ghapp.find_openssl()
         self.assertEqual(found, str(mingw_openssl.resolve()))
@@ -293,14 +335,34 @@ class TestFindOpensslAndJwt(GhAppTestBase):
         pf_openssl.parent.mkdir(parents=True)
         pf_openssl.write_text("", encoding="utf-8")
         with patch.object(sys, "platform", "win32"), \
-                patch("shutil.which", return_value=None), \
                 patch.object(subprocess, "run", side_effect=FileNotFoundError("no git")), \
-                patch.dict(os.environ, {"ProgramFiles": str(pf_dir), "ProgramFiles(x86)": "", "LOCALAPPDATA": ""}, clear=False):
+                patch.dict(os.environ, {**git_env, "ProgramFiles": str(pf_dir)}, clear=True):
             found = ghapp.find_openssl()
         self.assertEqual(found, str(pf_openssl.resolve()))
 
+    def test_windows_git_fallback_skips_cwd_and_workspace_git(self):
+        cwd = self.base / "cwd"
+        cwd.mkdir()
+        for directory in (cwd, self.workspace):
+            (directory / "git.exe").touch()
+        pf_dir = self.base / "PF"
+        openssl = pf_dir / "Git" / "usr" / "bin" / "openssl.exe"
+        openssl.parent.mkdir(parents=True)
+        openssl.touch()
+        env = {
+            "PATH": os.pathsep.join((".", str(cwd), str(self.workspace))),
+            "PATHEXT": ".exe",
+            "ProgramFiles": str(pf_dir),
+        }
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(cwd)
+        with patch.object(sys, "platform", "win32"), patch.dict(os.environ, env, clear=True), \
+                patch.object(subprocess, "run") as run_mock:
+            self.assertEqual(ghapp.find_openssl(workspace=self.workspace), str(openssl))
+        run_mock.assert_not_called()
+
     def test_missing_openssl_raises_without_fallback_signing(self):
-        with patch("shutil.which", return_value=None), \
+        with patch.dict(os.environ, {"PATH": ""}, clear=True), \
                 patch.object(ghapp, "_windows_openssl_candidates", return_value=[]), \
                 patch.object(subprocess, "run") as run_mock:
             with self.assertRaises(ghapp.GhAppError):
