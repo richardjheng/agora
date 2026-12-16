@@ -361,17 +361,20 @@ class ResumeTests(unittest.TestCase):
     def test_committed_dispatch_refuses_resume_including_recovered_commit(self):
         ws, paused, meta = self.pause_initial()
         self.message(meta)
-        worktree.finalize(meta, lambda m: {"exit_code": 0})
+        with fixtures.capture_manifest_at_ref_update(meta) as interrupted:
+            worktree.finalize(meta, lambda m: {"exit_code": 0})
         cli.update_relay(self.thread, **{k: meta.get(k) for k in worktree.FIELDS}, status="done")
 
         with self.assertRaisesRegex(SystemExit, "已提交.*改開新分派"):
             self.resume_call(ws, "d1")
 
-        # Also simulate unrecorded commit recovered via recover_commit().
-        meta["commit_sha"] = None
-        meta["commit_status"] = "checked"
-        worktree.save(meta)
         cli.update_relay(self.thread, commit_sha=None, commit_status="checked", status="stopped")
+        worktree.save({**interrupted, "commit_intent": None})
+        with self.assertRaisesRegex(SystemExit, "HEAD 已改變"):
+            self.resume_call(ws, "d1")
+
+        # On restart, the published commit still has the manifest intent saved before update-ref.
+        worktree.save(interrupted)
         with self.assertRaisesRegex(SystemExit, "已提交.*改開新分派"):
             self.resume_call(ws, "d1")
 

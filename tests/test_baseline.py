@@ -125,7 +125,8 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(meta["commit_status"], "check_failed_preexisting")
         first = dict(meta["check_result"])
         first_log = Path(first["log"]).read_bytes()
-        worktree.finalize(meta, self.check, accept_preexisting=True, reason="已核對起點，另案修復", sender="claude")
+        with fixtures.capture_manifest_at_ref_update(meta) as interrupted:
+            worktree.finalize(meta, self.check, accept_preexisting=True, reason="已核對起點，另案修復", sender="claude")
         self.assertEqual(meta["commit_status"], "committed")
         self.assertEqual(meta["check_result"]["exit_code"], 1)
         self.assertEqual(Path(first["log"]).read_bytes(), first_log)
@@ -137,9 +138,14 @@ class BaselineTests(unittest.TestCase):
         saved = json.loads(Path(meta["manifest"]).read_text(encoding="utf-8"))
         self.assertTrue(saved["preexisting_approvals"][0]["base"])
         # Recovery of a crash between update-ref and manifest save also verifies approval.
-        sha = meta.pop("commit_sha")
-        worktree.recover_commit(meta)
-        self.assertEqual(meta["commit_sha"], sha)
+        sha = meta["commit_sha"]
+        self.assertIsNone(interrupted["commit_sha"])
+        unapproved = {**interrupted, "preexisting_approval": None}
+        worktree.recover_commit(unapproved)
+        self.assertIsNone(unapproved["commit_sha"])
+        worktree.recover_commit(interrupted)
+        self.assertEqual(interrupted["commit_sha"], sha)
+        self.assertEqual(interrupted["commit_status"], "committed")
 
     def test_baseline_timeout_preserves_output_and_makes_comparison_unknown(self):
         meta = self.prepare(

@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from agoralib import checkqueue, checksummary, config, jobs, parties, quota, snapshot
+from agoralib import checkqueue, checksummary, commitdoc, config, jobs, parties, quota, snapshot
 
 try:
     import tomllib
@@ -42,7 +42,7 @@ FIELDS = ("dispatch_id", "source_branch", "base_sha", "branch", "branch_naming_v
           "worktree", "control_root", "manifest", "commit_message", "check_result", "check_failure_summary",
           "commit_sha", "commit_status", "environment_status", "baseline_comparison", "baseline_classification",
           "preexisting_approval", "merge_record", "cleanup_record", "report_draft",
-          "recovery_command", "check_priority")
+          "recovery_command", "check_priority", "doc_defects", "acceptance", "doc_exemption")
 AI_BRANCH_PREFIX = {"claude": "claude", "codex": "codex", "antigravity": "agy", "agy": "agy"}
 BRANCH_PREFIXES = ("claude", "codex", "agy")
 BRANCH_NAMING_VERSION = 2
@@ -66,6 +66,10 @@ _TRANSIENT_PIP_ERROR = re.compile(
 
 
 class WorktreeError(RuntimeError):
+    pass
+
+
+class CommitDocError(WorktreeError):
     pass
 
 
@@ -150,6 +154,7 @@ def extend_scope(meta, values, reason, by, at=""):
     })
     meta["check_result"] = None
     meta["checked_tree"] = None
+    invalidate_acceptance(meta)
     meta.pop("check_failure_summary", None)
     meta.pop("preexisting_approval", None)
     meta.pop("baseline_comparison", None)
@@ -288,7 +293,8 @@ def normalize_build_outputs(values):
     return result
 
 
-def prepare(root, dispatch_id, allowed, thread, *, worker=None, title=None, name=None, build_outputs=None):
+def prepare(root, dispatch_id, allowed, thread, *, worker=None, title=None, name=None, build_outputs=None,
+            commands=None):
     root = root.resolve()
     allowed = scope_patterns(allowed)
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", dispatch_id):
@@ -327,7 +333,13 @@ def prepare(root, dispatch_id, allowed, thread, *, worker=None, title=None, name
     outputs = normalize_build_outputs(build_outputs)
     if outputs:
         meta["build_outputs"] = outputs
+    settings = config.load(root, strict=True) if commands is None else commands
+    meta["commit_doc"] = config.commit_doc_settings(settings.get("commit_doc"))
+    meta["commit_policy"] = config.commit_policy_setting(settings.get("commit_policy"))
+    if commands is not None:
+        meta["commands"] = copy.deepcopy(commands)
     control.mkdir(parents=True, exist_ok=False)
+    Path(meta["commit_message"]).write_text(commitdoc.template(meta["commit_doc"]), encoding="utf-8")
     save(meta)
     try:
         git(root, "worktree", "add", "-b", branch, str(target), base)
@@ -349,7 +361,7 @@ def load(relay):
     return meta
 
 
-def validate(meta):
+def validate(meta, *, claim_head=None):
     root = Path(meta["control_root"]).resolve()
     target = Path(meta["worktree"]).resolve()
     if target != root / ".agora" / "worktrees" / meta["dispatch_id"]:
@@ -365,7 +377,7 @@ def validate(meta):
             return (p / git(p, "rev-parse", "--git-common-dir")).resolve()
         if common(target) != common(root):
             raise WorktreeError("worktree repository 不符")
-    expected = meta.get("commit_sha") or meta["base_sha"]
+    expected = claim_head or meta.get("commit_sha") or meta["base_sha"]
     if git(target, "rev-parse", "HEAD") != expected:
         raise WorktreeError("HEAD 已改變，拒絕提交未核對的歷史")
     return target
@@ -993,8 +1005,8 @@ def rebuildable_directory(name: str) -> bool:
     return name in ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache") or name.endswith(".egg-info")
 
 
-def checked_paths(meta):
-    target = validate(meta)
+def checked_paths(meta, *, claim_head=None):
+    target = validate(meta, claim_head=claim_head)
     paths = set(filter(None, git(target, "diff", "--name-only", "--no-renames", "-z", meta["base_sha"]).split("\0")))
     staged = git(target, "diff", "--cached", "--name-only", "--no-renames", "-z", meta["base_sha"])
     paths.update(filter(None, staged.split("\0")))
@@ -1015,9 +1027,9 @@ def checked_paths(meta):
     return sorted(paths)
 
 
-def task_tree(meta):
-    target = validate(meta)
-    paths = checked_paths(meta)
+def task_tree(meta, *, claim_head=None):
+    target = validate(meta, claim_head=claim_head)
+    paths = checked_paths(meta, claim_head=claim_head)
     with tempfile.TemporaryDirectory(prefix="agora-task-index-") as tmp:
         env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
         snapshot._git(target, "read-tree", meta["base_sha"], env=env)
@@ -1028,27 +1040,86 @@ def task_tree(meta):
 
 def recover_commit(meta):
     """Recover the small interval between updating a ref and saving its SHA."""
+    from agoralib import baseline
+
     target = Path(meta["worktree"])
     head = git(target, "rev-parse", "HEAD")
-    if head != meta["base_sha"] and not meta.get("commit_sha"):
-        body = git(target, "show", "-s", "--format=%B", "HEAD")
-        parent = git(target, "rev-parse", "HEAD^")
-        from agoralib import baseline
-        approved = baseline.approval_valid(meta, git(target, "rev-parse", "HEAD^{tree}"))
-        if approved:
-            approval = meta["preexisting_approval"]
-            approved = ("Agora-Preexisting-Failures: " + ", ".join(approval["ids"]) in body.splitlines()
-                        and f"Agora-Approval: by={approval['by']} reason={approval['reason']}" in body.splitlines())
-        result = meta.get("check_result") or {}
-        if (f"Agora-Dispatch: {meta['dispatch_id']}" in body and parent == meta["base_sha"]
-                and result.get("status") not in checkqueue.INTERRUPTED
-                and (result.get("exit_code") == 0 or approved)
-                and meta.get("checked_tree") == git(target, "rev-parse", "HEAD^{tree}")):
-            meta.update(commit_sha=head, commit_status="committed")
-            save(meta)
+    if head == meta["base_sha"] or meta.get("commit_sha"):
+        return
+    modern = "commit_policy" in meta
+    intent = meta.get("commit_intent") or {}
+    if modern:
+        if intent.get("sha") != head or intent.get("rules_sha256") != rules_digest(meta):
+            return
+        if meta["commit_policy"] == "user_approved" and (
+                meta.get("commit_status") != "awaiting_acceptance"
+                or meta.get("checked_rules_sha256") != intent["rules_sha256"]
+                or not intent.get("acceptance")):
+            return
+        validate(meta, claim_head=head)
+    if git(target, "rev-list", "--parents", "-n", "1", head).split() != [head, meta["base_sha"]]:
+        return
+    tree = git(target, "rev-parse", "HEAD^{tree}")
+    result = meta.get("check_result") or {}
+    if meta.get("checked_tree") != tree or result.get("status") in checkqueue.INTERRUPTED:
+        return
+    body = git(target, "show", "-s", "--format=%B", head).splitlines()
+    if f"Agora-Dispatch: {meta['dispatch_id']}" not in body:
+        return
+    if result.get("exit_code") != 0:
+        if not baseline.approval_valid(meta, tree):
+            return
+        approval = meta["preexisting_approval"]
+        if ("Agora-Preexisting-Failures: " + ", ".join(approval["ids"]) not in body
+                or f"Agora-Approval: by={approval['by']} reason={approval['reason']}" not in body):
+            return
+    meta.update(commit_sha=head, commit_status="committed")
+    if modern and intent.get("acceptance"):
+        meta["acceptance"] = intent["acceptance"]
+    meta.pop("commit_intent", None)
+    save(meta)
 
 
-def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=False, reason=None, sender="human"):
+def rules_digest(meta):
+    snapshot = {key: meta.get(key) for key in ("commit_doc", "commit_policy", "commands", "doc_exemption")}
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
+
+def invalidate_acceptance(meta):
+    if meta.get("commit_status") == "awaiting_acceptance":
+        meta["commit_status"] = "pending"
+    meta.pop("checked_rules_sha256", None)
+    meta.pop("commit_intent", None)
+
+
+def _enforce_doc(meta, message, paths, *, record=True):
+    rules = meta.get("commit_doc") or config.commit_doc_settings(None, default_mode="warn")
+    if rules["mode"] == "off":
+        return
+    defects = commitdoc.check(message, paths, rules)
+    if not defects:
+        meta.pop("doc_defects", None)
+        return
+    detail = f"提交說明需補寫（{meta['commit_message']}）：\n" + "\n".join(
+        f"- {item['field']}：{item['reason']}" for item in defects
+    )
+    if rules["mode"] == "warn":
+        print(f"⚠️ {detail}")
+        return
+    if record:
+        meta.update(commit_status="needs_doc", doc_defects=defects)
+        meta.pop("report_draft", None)
+        save(meta)
+    raise CommitDocError(detail)
+
+
+def _read_commit_message(meta):
+    path = Path(meta["commit_message"])
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+
+
+def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=False, reason=None, sender="human",
+             doc_exempt=False):
     """Called only after the CLI process has exited; commit the exact checked tree.
 
     Failed checks require complete base evidence and explicit host approval.
@@ -1057,13 +1128,24 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
     from agoralib import baseline
     if accept_preexisting and (not reason or not reason.strip()):
         raise WorktreeError("--accept-preexisting 必須提供非空的 --reason")
+    if doc_exempt and (not reason or not reason.strip()):
+        raise WorktreeError("--doc-exempt 必須提供非空的 --reason")
     recover_commit(meta)
     target = validate(meta)
     if meta.get("commit_sha"):
         git(target, "read-tree", meta["commit_sha"])
         return meta
-    checked_paths(meta)
-    message = Path(meta["commit_message"]).read_text(encoding="utf-8").strip()
+    if meta.get("commit_status") == "awaiting_acceptance":
+        invalidate_acceptance(meta)
+        save(meta)
+    paths = checked_paths(meta)
+    message = _read_commit_message(meta)
+    meta.pop("doc_exemption", None)
+    if doc_exempt:
+        meta["doc_exemption"] = {"by": sender, "reason": " ".join(reason.split()), "time": baseline.now()}
+        meta.pop("doc_defects", None)
+    else:
+        _enforce_doc(meta, message, paths)
     if not message:
         raise WorktreeError("缺少提交說明：請交代任務目的與測試範圍")
     tree = task_tree(meta)
@@ -1138,11 +1220,21 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         meta["commit_status"] = "no_changes"
         save(meta)
         return meta
+    if meta.get("commit_policy") == "user_approved":
+        meta.update(commit_status="awaiting_acceptance", checked_rules_sha256=rules_digest(meta))
+        save(meta)
+        return meta
+    return _commit_checked(meta, target, tree, message, can_commit)
+
+
+def _commit_checked(meta, target, tree, message, can_commit, *, acceptance=None):
+    result = meta["check_result"]
     check_hash = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
     trailers = [
         f"Agora-Dispatch: {meta['dispatch_id']}",
         f"Agora-Base: {meta['base_sha']}",
         f"Agora-Check: exit={result['exit_code']}; record-sha256={check_hash}",
+        f"Agora-Check-Summary: {commitdoc.check_summary(meta, include_pytest=True)}",
     ]
     if result.get("exit_code") != 0:
         approval = meta["preexisting_approval"]
@@ -1150,7 +1242,13 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
             "Agora-Preexisting-Failures: " + ", ".join(approval["ids"]),
             f"Agora-Approval: by={approval['by']} reason={approval['reason']}",
         ])
-    body = message + "\n\n" + "\n".join(trailers) + "\n"
+    if meta.get("doc_exemption"):
+        trailers.append(f"Agora-Doc-Exempt: {meta['doc_exemption']['reason']}")
+    if acceptance:
+        trailers.append(f"Agora-Accepted-By: {acceptance['by']}")
+    # Keep the format declaration in the final trailer paragraph.
+    separator = "\n" if re.search(r"(?m)^Agora-Doc: (?:behavior|docs-only)$", message) else "\n\n"
+    body = message + separator + "\n".join(trailers) + "\n"
     with tempfile.TemporaryDirectory(prefix="agora-commit-") as tmp:
         msg = Path(tmp) / "message.txt"
         msg.write_text(body, encoding="utf-8")
@@ -1165,8 +1263,61 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         raise WorktreeError("提交前 worktree 已改變，核准失效，必須重新驗證")
     if not can_commit():
         raise WorktreeError("已要求停止，成果保留但不提交")
+    if "commit_policy" in meta:
+        meta["commit_intent"] = {"sha": commit, "rules_sha256": rules_digest(meta)}
+        if acceptance:
+            meta["commit_intent"]["acceptance"] = {**acceptance, "sha": commit}
+        save(meta)
+    if not can_commit():
+        raise WorktreeError("已要求停止，成果保留但不提交")
     git(target, "update-ref", f"refs/heads/{meta['branch']}", commit, meta["base_sha"])
+    if acceptance:
+        meta["acceptance"] = {**acceptance, "sha": commit}
+    meta.pop("commit_intent", None)
     meta.update(commit_sha=commit, commit_status="committed")
     save(meta)
     git(target, "read-tree", commit)
+    return meta
+
+
+def accept(meta, *, sender, instruction, claim=False, can_commit=lambda: True):
+    from agoralib import baseline
+
+    if not instruction or not instruction.strip():
+        raise WorktreeError("--instruction 必須提供使用者原話")
+    recover_commit(meta)
+    if meta.get("commit_status") != "awaiting_acceptance":
+        raise WorktreeError("分派不在 awaiting_acceptance 狀態")
+    if meta.get("commit_policy") != "user_approved" or meta.get("checked_rules_sha256") != rules_digest(meta):
+        invalidate_acceptance(meta)
+        save(meta)
+        raise WorktreeError("凍結的提交或驗證規則已改變，請重新驗證")
+    target = Path(meta["worktree"])
+    tree = meta["checked_tree"]
+    head = git(target, "rev-parse", "HEAD") if claim else None
+    validate(meta, claim_head=head)
+    if claim:
+        if git(target, "rev-list", "--parents", "-n", "1", head).split() != [head, meta["base_sha"]]:
+            raise WorktreeError("認領的提交必須只有一個 parent 且等於 base_sha")
+        if git(target, "rev-parse", f"{head}^{{tree}}") != tree:
+            raise WorktreeError("認領的提交 tree 與 checked_tree 不符")
+    if task_tree(meta, claim_head=head) != tree:
+        raise WorktreeError("目前的 worktree tree 與 checked_tree 不符")
+    result = meta.get("check_result") or {}
+    if (result.get("status") in checkqueue.INTERRUPTED
+            or (result.get("exit_code") != 0 and not baseline.approval_valid(meta, tree))):
+        raise WorktreeError("缺少符合 checked_tree 的驗證證據")
+    message = git(target, "show", "-s", "--format=%B", head).strip() if claim else _read_commit_message(meta)
+    if claim or not meta.get("doc_exemption"):
+        _enforce_doc(meta, message, checked_paths(meta, claim_head=head), record=False)
+    if not message:
+        raise WorktreeError("缺少非空的提交說明")
+    acceptance = {"by": sender, "instruction": instruction, "time": baseline.now(), "claim": claim}
+    if not can_commit():
+        raise WorktreeError("已要求停止，請重新收尾")
+    if not claim:
+        return _commit_checked(meta, target, tree, message, can_commit, acceptance=acceptance)
+    validate(meta, claim_head=head)
+    meta.update(commit_sha=head, commit_status="committed", acceptance={**acceptance, "sha": head})
+    save(meta)
     return meta

@@ -190,6 +190,8 @@ class FinalizeTests(unittest.TestCase):
 
     def test_missing_or_empty_message_refuses_before_check_or_stop_clear(self):
         meta = self.retained()
+        meta.pop("commit_doc")
+        worktree.save(meta)
         self.control(True)
         for value in (None, "  \n"):
             if value is None:

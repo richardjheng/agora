@@ -56,6 +56,36 @@ _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
+def commit_doc_settings(value, *, default_mode="enforce"):
+    from agoralib.commitdoc import BEHAVIOR_PATHS, DOCS_PATHS
+
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError("commit_doc 必須為物件")
+    mode = value.get("mode", default_mode)
+    lang = value.get("lang", "zh")
+    if mode not in ("enforce", "warn", "off") or lang not in ("zh", "en"):
+        raise ValueError("commit_doc.mode 須為 enforce、warn 或 off，lang 須為 zh 或 en")
+    result = {"mode": mode, "lang": lang}
+    for name, defaults in (("docs_paths", DOCS_PATHS), ("behavior_doc_paths", BEHAVIOR_PATHS),
+                           ("extra_evidence", ())):
+        items = value.get(name, [])
+        if not isinstance(items, list) or any(
+                not isinstance(item, str) or not item.strip() or len(item.splitlines()) != 1 for item in items):
+            raise ValueError(f"commit_doc.{name} 須為非空單行字串的清單")
+        result[name] = list(dict.fromkeys((*defaults, *(item.strip() for item in items))))
+    return result
+
+
+def commit_policy_setting(value):
+    if value is None:
+        return "auto_on_check"
+    if value not in ("auto_on_check", "user_approved"):
+        raise ValueError("commit_policy 須為 auto_on_check 或 user_approved")
+    return value
+
+
 def config_path(root: Path) -> Path:
     return root / ".agora" / "config.json"
 

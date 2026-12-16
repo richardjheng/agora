@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from agoralib import __version__, baseline, checkqueue, completions, config, jobs, parties, quota, shares, worktree
+from agoralib.commitdoc import check_summary as _check_summary
 
 FAILED_TESTS_PREVIEW_LIMIT = 20
 ENV_SUMMARY_KEYS = (
@@ -507,28 +508,6 @@ def cleanup_dispatch(
     return rec
 
 
-def _check_summary(meta: dict) -> str:
-    cr = meta.get("check_result") or {}
-    if not cr:
-        return "無紀錄"
-    interruption = checkqueue.interruption_summary(cr)
-    if interruption:
-        return interruption
-    code = cr.get("exit_code")
-    status = f"exit={code}"
-    if code != 0 and meta.get("preexisting_approval"):
-        status += "（已核准既有失敗）"
-    tail = (cr.get("output_tail") or "").strip()
-    summary_lines = [
-        line.strip()
-        for line in tail.splitlines()
-        if line.strip().startswith(("Ran ", "OK", "FAILED", "語法檢查", "驗證結果"))
-    ]
-    if summary_lines:
-        return f"{status}；{' / '.join(summary_lines[-3:])}"
-    return status
-
-
 def build_merge_message(topic: str, worker: Optional[str], thread_name: str, meta: dict) -> str:
     ai_label = parties.NAMES.get(worker or "", worker or "未知")
     title = (topic or thread_name).strip()
@@ -954,6 +933,9 @@ def merge_dispatch(
                 raise MergeError(f"分派尚未結束（狀態：{latest.get('status')}），拒絕合併")
 
             # 2. Verify commit_status=committed, branch ownership, and branch SHA == commit_sha
+            if meta.get("commit_status") == "awaiting_acceptance":
+                raise MergeError(f'分派仍待使用者核准。請使用 agora accept "{thread.name}" --dispatch-id {key}'
+                                 ' --from user --instruction "<使用者原話>"')
             if meta.get("commit_status") != "committed" or not meta.get("commit_sha"):
                 raise MergeError(
                     f"此分派尚未完成驗證與提交（commit_status={meta.get('commit_status') or '未提交'}），不可合併"
