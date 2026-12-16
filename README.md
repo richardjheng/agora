@@ -96,7 +96,7 @@ $A summarize <id> --by claude                       # 用新對話讀完整逐�
 $A assign <id> --from human --from-summary --allow "src/**" [--yes]  # 用總結的工作單分派；總結過期時要 --yes 確認
 $A status <id> [--wait 540] [--json]                # 分派狀態與最新進度（見下方 exit code）
 $A changes <id> [--json]                            # 分派期間的變更（相對於分派當下的工作區快照）
-$A finalize <id> [--dispatch-id <分派ID>] [--priority urgent --priority-reason "急件理由"]  # 程序結束後，完整驗證保留成果並提交
+$A finalize <id> [--dispatch-id <分派ID>] [--priority urgent --priority-reason "急件理由"]  # 完整驗證，依提交政策提交或等待核准
 $A merge <id> [--dispatch-id <分派ID>] [--keep | --delete-branch] [--force-recheck] [--priority urgent --priority-reason "急件理由"]  # 使用者同意後合併並整合驗證
 $A check-priority <id> [--dispatch-id <分派ID>] {normal|urgent} --priority-reason "<理由>"  # 主持方原地調整排隊中驗證與分派紀錄的優先序
 $A recall <id> [--wait [秒數]]                       # 請接手方停止；--wait 等到真的停止（預設最多 600 秒）
@@ -160,10 +160,22 @@ VSCode 面板分派狀態與終端皆會顯示獨立 branch、worktree 位置與
 
 停止、暫停或驗證失敗後，若成果仍保留在隔離 worktree，主持方可在主工作區執行
 `agora finalize <討論串> [--dispatch-id <分派ID>]`（預設最近一次）。接手程序必須已結束，
-且分派目錄的 `commit-message.md` 必須寫明任務目的與測試範圍。缺少提交說明時，主持方可依 stderr 顯示的完整路徑補寫後重跑。finalize 一定重跑完整驗證，
+且分派目錄的 `commit-message.md` 須符合派工時凍結的文件規則。文件檢查通過後，finalize 重新執行完整驗證，
 不提供跳過驗證；範圍不符、新失敗或新停止要求都不提交，也不刪除或搬移成果。
 舊停止要求會在確認程序結束後解除並記入 manifest；執行中仍可用 `recall` 再次停止。
 已提交的分派再次 finalize 只回報既有 SHA。這是主持方的收尾指令，不加入接手方的指令白名單。
+
+`.agora/config.json` 的 `commit_doc` 支援 `mode`（預設 `enforce`，亦可選 `warn` 或 `off`）、
+`lang`（預設 `zh`，也接受 `en`）、`docs_paths`、`behavior_doc_paths` 與 `extra_evidence`。
+派工範本要求「為什麼／證據／邊界」三段及 `Agora-Doc: behavior` 或 `Agora-Doc: docs-only`。
+行為變更需列可查核的證據。純文件變更每段可簡寫一句，AI 行為指引屬於行為變更。
+缺項會先請接手方補寫一次，仍不符則停在 `needs_doc`。主持方可補寫後重跑 `finalize` 或續跑分派，
+也可用 `finalize --doc-exempt --reason "理由"` 記錄例外。尚未凍結文件規則的舊分派只會提示。
+
+`commit_policy` 預設為 `auto_on_check`。設為 `user_approved` 時，驗證完成後會停在
+`awaiting_acceptance`。使用者明確指示後執行
+`agora accept <討論串> [--dispatch-id <ID>] --from <claude|codex|agy|user> --instruction "使用者原話"`。
+如已在分派 worktree 手動建立相符的提交，可加 `--claim` 認領。續跑、改派或重新驗證會撤銷待核准狀態。
 
 驗證失敗時才做基準比較：支援一般 `python -m unittest discover -s tests`、`python -m pytest -q`
 （或 `pytest -q`）指令，以及透過 `.agora/config.json` 的 `check_framework` 宣告的自訂測試入口；在分派起點的 detached worktree 與分派工作區各只重跑失敗項目一次，使用分派 `.venv` 並經驗證排隊。

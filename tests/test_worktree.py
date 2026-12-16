@@ -9,10 +9,27 @@ import sys
 import tempfile
 import unittest
 import venv
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from agoralib import cli, config, consent, parties, prune, report, snapshot, worktree
+
+
+@contextmanager
+def capture_manifest_at_ref_update(meta):
+    """Capture the persisted state a restart sees if the final save never runs."""
+    recorded = {}
+    git = worktree.git
+
+    def capture(root, *args):
+        result = git(root, *args)
+        if args[0] == "update-ref":
+            recorded.update(json.loads(Path(meta["manifest"]).read_text(encoding="utf-8")))
+        return result
+
+    with patch.object(worktree, "git", side_effect=capture):
+        yield recorded
 
 
 class TestGitEnvironment(unittest.TestCase):
@@ -113,7 +130,11 @@ class WorktreeTests(unittest.TestCase):
         return worktree.prepare(self.root, key, allowed or ["app.py", "demo/*"], self.thread)
 
     def message(self, meta):
-        Path(meta["commit_message"]).write_text("Fix app value\n\nTests: isolated value assertion\n", encoding="utf-8")
+        Path(meta["commit_message"]).write_text(
+            "Fix app value\n\n## Why\nExercise the changed app value.\n"
+            "\n## Evidence\nRun test_app_value.\n\n## Boundaries\nKeep the edit within the dispatch scope.\n"
+            "\nAgora-Doc: behavior\n", encoding="utf-8",
+        )
 
     def modify(self, meta, name="app.py", text="VALUE = 2\n"):
         (Path(meta["worktree"]) / name).write_text(text, encoding="utf-8")
@@ -290,8 +311,15 @@ class WorktreeTests(unittest.TestCase):
     def test_missing_message_and_failed_check_do_not_commit(self):
         meta = self.task()
         self.modify(meta)
-        with self.assertRaises(OSError):
-            worktree.finalize(meta, lambda m: {"exit_code": 0})
+        for use_template in (True, False):
+            if not use_template:
+                Path(meta["commit_message"]).unlink()
+            with patch.object(cli, "run_task_check") as check:
+                with self.assertRaises(worktree.CommitDocError):
+                    worktree.finalize(meta, check)
+                check.assert_not_called()
+            self.assertEqual(meta["commit_status"], "needs_doc")
+            self.assertIsNone(meta["commit_sha"])
         self.message(meta)
         for result in ({"exit_code": 1}, {"exit_code": None}):
             with self.assertRaisesRegex(worktree.WorktreeError, "check 失敗"):
@@ -520,7 +548,8 @@ class WorktreeTests(unittest.TestCase):
         self.message(meta)
         worktree.finalize(meta, lambda m: {"exit_code": 0})
         expected = meta["commit_sha"]
-        meta.update(commit_sha=None, commit_status="checked")
+        meta.update(commit_sha=None, commit_status="checked",
+                    commit_intent={"sha": expected, "rules_sha256": worktree.rules_digest(meta)})
         worktree.save(meta)   # simulate a crash between update-ref and saving its SHA
         with patch.object(cli, "call_party") as call:
             cli.cmd_work(ws, argparse.Namespace(thread="t1", dispatch_id="worker"))
@@ -570,7 +599,7 @@ class WorktreeTests(unittest.TestCase):
             )
             return [line for line in proc.stdout.splitlines() if line.strip()]
 
-        # 1. Success path: output_tail is omitted from commit message and trailers parse cleanly
+        # 1. Success path: keep the concise test result in its own trailer.
         meta_ok = self.task("ok-trailers")
         self.modify(meta_ok)
         self.message(meta_ok)
@@ -581,12 +610,12 @@ class WorktreeTests(unittest.TestCase):
         worktree.finalize(meta_ok, lambda m: check_res)
         body_ok = worktree.git(Path(meta_ok["worktree"]), "show", "-s", "--format=%B")
         self.assertNotIn("等待驗證中", body_ok)
-        self.assertNotIn("Ran 3 tests", body_ok)
+        self.assertIn("Agora-Check-Summary: exit=0；Ran 3 tests in 0.10s / OK", body_ok)
         trailers_ok = parse_trailers(body_ok)
         keys_ok = [t.split(":", 1)[0] for t in trailers_ok]
-        self.assertEqual(keys_ok, ["Agora-Dispatch", "Agora-Base", "Agora-Check"])
+        self.assertEqual(keys_ok, ["Agora-Doc", "Agora-Dispatch", "Agora-Base", "Agora-Check", "Agora-Check-Summary"])
 
-        # 2. --accept-preexisting path: all 5 Agora-* trailers are contiguous and parse cleanly
+        # 2. Approval and check evidence remain in the same trailer paragraph.
         meta_pre = self.task("pre-trailers")
         self.modify(meta_pre)
         self.message(meta_pre)
@@ -612,12 +641,13 @@ class WorktreeTests(unittest.TestCase):
             )
         body_pre = worktree.git(Path(meta_pre["worktree"]), "show", "-s", "--format=%B")
         self.assertNotIn("等待驗證中", body_pre)
-        self.assertNotIn("FAILED (failures=1)", body_pre)
+        self.assertIn("Agora-Check-Summary: exit=1（已核准既有失敗）；FAILED (failures=1)", body_pre)
         trailers_pre = parse_trailers(body_pre)
         keys_pre = [t.split(":", 1)[0] for t in trailers_pre]
         self.assertEqual(
             keys_pre,
-            ["Agora-Dispatch", "Agora-Base", "Agora-Check", "Agora-Preexisting-Failures", "Agora-Approval"],
+            ["Agora-Doc", "Agora-Dispatch", "Agora-Base", "Agora-Check", "Agora-Check-Summary",
+             "Agora-Preexisting-Failures", "Agora-Approval"],
         )
 
     def test_run_task_check_strips_queue_lines_from_output_tail_but_keeps_raw_log(self):

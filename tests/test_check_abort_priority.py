@@ -325,6 +325,8 @@ class TestCheckAbortAndTimeoutStates(unittest.TestCase):
 
 
 class TestCheckPriorityQueueAndCLI(unittest.TestCase):
+    message = fixtures.WorktreeTests.message
+
     def setUp(self):
         for patcher in (patch.object(cli.sandbox, "network_restricted", return_value=False),
                         patch.object(cli.sandbox, "is_codex_sandbox", return_value=False)):
@@ -572,7 +574,7 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
         meta["check_priority"] = {"level": "urgent", "reason": "盤中熱修", "by": "claude", "time": "2026-12-04 21:00:00"}
         worktree.save(meta)
         (Path(meta["worktree"]) / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
-        Path(meta["commit_message"]).write_text("Fix\n\nTests: test_demo\n", encoding="utf-8")
+        self.message(meta)
 
         # 1) Baseline inherits urgent priority from meta
         seen_priorities = []
@@ -675,7 +677,7 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
 
         # Mark inactive & test finalize --priority normal
         cli.update_relay(t1, status="check_aborted", pid=99999999, pid_started=123.0)
-        Path(meta["commit_message"]).write_text("Fix app\n\nTests: pass\n", encoding="utf-8")
+        self.message(meta)
         (Path(meta["worktree"]) / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
         with patch("sys.stdout", io.StringIO()), \
                 patch.object(cli, "run_task_check", return_value={"exit_code": 0, "output_tail": "OK"}):

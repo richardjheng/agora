@@ -473,12 +473,15 @@ def _is_check_interrupted(meta: Optional[dict]) -> bool:
 
 
 def _finalize_relay_status(thread: Path, meta: Optional[dict], error) -> str:
+    status = (meta or {}).get("commit_status")
+    if status in ("needs_doc", "awaiting_acceptance"):
+        return status
     if not error:
         return "done"
     if stop_requested(thread):
         return "stopped"
-    if isinstance(meta, dict) and meta.get("commit_status") in checkqueue.RELAY_INTERRUPTED_STATUSES:
-        return meta["commit_status"]
+    if status in checkqueue.RELAY_INTERRUPTED_STATUSES:
+        return status
     return "failed"
 
 
@@ -1663,10 +1666,12 @@ def _cmd_resume_locked(ws: Workspace, args):
                 added_paths = worktree.extend_scope(meta, allow_arg, reason, owner, at=now_str())
             else:
                 added_paths = []
-                if meta.get("commit_status") in ("failed", "check_failed", "check_failed_preexisting",
+                if meta.get("commit_status") in ("failed", "check_failed", "check_failed_preexisting", "needs_doc",
                                                  *checkqueue.RELAY_INTERRUPTED_STATUSES, "no_changes"):
                     meta["commit_status"] = "pending"
                     meta.pop("error", None)
+            worktree.invalidate_acceptance(meta)
+            meta.pop("doc_repair_used", None)
             meta.pop("preexisting_approval", None)
             meta.pop("baseline_comparison", None)
             meta.pop("baseline_classification", None)
@@ -1818,11 +1823,12 @@ def _cmd_resume_locked(ws: Workspace, args):
 _REAL_WORKTREE_PREPARE = worktree.prepare
 
 
-def _prepare_worktree(root, dispatch_id, allowed, thread, *, worker=None, title=None, name=None, build_outputs=None):
+def _prepare_worktree(root, dispatch_id, allowed, thread, *, worker=None, title=None, name=None, build_outputs=None,
+                      commands=None):
     try:
         return worktree.prepare(
             root, dispatch_id, allowed, thread,
-            worker=worker, title=title, name=name, build_outputs=build_outputs,
+            worker=worker, title=title, name=name, build_outputs=build_outputs, commands=commands,
         )
     except TypeError as exc:
         if "unexpected keyword argument" not in str(exc) or worktree.prepare is _REAL_WORKTREE_PREPARE:
@@ -1927,9 +1933,9 @@ def _cmd_assign_locked(ws: Workspace, args):
         task = _prepare_worktree(
             ws.root, dispatch_id, getattr(args, "allow", None), thread,
             worker=worker, title=state.get("topic"), name=getattr(args, "name", None),
-            build_outputs=cfg.get("build_outputs"),
+            build_outputs=cfg.get("build_outputs"), commands=commands,
         )
-    except (worktree.WorktreeError, OSError, subprocess.SubprocessError) as exc:
+    except (worktree.WorktreeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         record_report_event(
             ws.control_root,
             {
@@ -2094,7 +2100,12 @@ def cmd_finalize(ws: Workspace, args):
     """Host-only recovery of retained work, always through the checked commit path."""
     guard_nested()
     accept = getattr(args, "accept_preexisting", False)
+    doc_exempt = getattr(args, "doc_exempt", False)
     reason = getattr(args, "reason", None)
+    if doc_exempt:
+        guard_user_only("finalize --doc-exempt", ws)
+        if not (reason or "").strip():
+            sys.exit("--doc-exempt 必須提供非空的 --reason")
     raw_priority = getattr(args, "priority", None)
     raw_priority_reason = getattr(args, "priority_reason", None)
     if raw_priority is not None or raw_priority_reason is not None:
@@ -2105,8 +2116,8 @@ def cmd_finalize(ws: Workspace, args):
         sys.exit(str(exc))
     if accept and not (reason or "").strip():
         sys.exit("--accept-preexisting 必須提供非空的 --reason")
-    if reason and not accept:
-        sys.exit("--reason 必須搭配 --accept-preexisting")
+    if reason and not (accept or doc_exempt):
+        sys.exit("--reason 必須搭配 --accept-preexisting 或 --doc-exempt")
     thread = ws.resolve_thread(args.thread)
     started = False
     recovered_commit = False
@@ -2142,7 +2153,8 @@ def cmd_finalize(ws: Workspace, args):
                 if not meta.get("commit_sha"):
                     worktree.validate(meta)
                     message = Path(meta["commit_message"])
-                    if not message.is_file() or not message.read_text(encoding="utf-8").strip():
+                    if ("commit_doc" not in meta and
+                            (not message.is_file() or not message.read_text(encoding="utf-8").strip())):
                         raise worktree.WorktreeError(
                             f"缺少非空的提交說明：{message}。主持方可補寫任務目的與測試範圍後重跑 finalize"
                         )
@@ -2170,13 +2182,14 @@ def cmd_finalize(ws: Workspace, args):
         if priority_note:
             append_progress(thread, "驗證優先序", priority_note)
         if started:
+            extra = {"doc_exempt": True} if doc_exempt else {}
             meta = worktree.finalize(meta, run_task_check, lambda: not stop_requested(thread),
-                                    accept_preexisting=accept, reason=reason,
+                                    accept_preexisting=accept, reason=reason, **extra,
                                     sender=getattr(args, "sender", None) or relay.get("from") or HUMAN)
         finish_finalize(thread, relay, meta, finalize_passed=started or recovered_commit)
     except (worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         draft_info = (meta or {}).get("report_draft") if isinstance(meta, dict) else None
-        if not draft_info and not _is_check_interrupted(meta):
+        if not draft_info and (meta or {}).get("commit_status") != "needs_doc" and not _is_check_interrupted(meta):
             draft_info = record_report_event(
                 ws.control_root,
                 _finalize_failure_event(thread, meta if isinstance(meta, dict) else None, exc),
@@ -2196,6 +2209,44 @@ def cmd_finalize(ws: Workspace, args):
         sys.exit(f"finalize 未提交：{exc}。成果保留；請修正上述原因後重新執行 finalize，停止時請先確認可重新收尾。"
                  + (f"\n建議續跑指令（不自動核准）：{hint}" if hint else ""))
     print(f"finalize 完成：{meta['branch']}｜{meta.get('commit_sha') or meta.get('commit_status')}")
+
+
+def cmd_accept(ws: Workspace, args):
+    """Commit an approved checked tree or record the user's matching Git commit."""
+    guard_user_only("agora accept", ws)
+    thread = ws.resolve_thread(args.thread)
+    try:
+        with shares.dispatch_lock(ws.control_root), thread_lock(thread):
+            state = load_state(thread)
+            _, meta, relay, latest = load_recovery_target(ws, thread, state, args.dispatch_id)
+            previously_awaiting = meta.get("commit_status") == "awaiting_acceptance"
+            verify_recovery_inactive(state, relay, latest, meta)
+            if read_control_for_recovery(thread).get("stop_requested"):
+                raise worktree.WorktreeError("已要求停止，請重新收尾")
+            recovered = meta.get("acceptance") or {}
+            if (previously_awaiting and meta.get("commit_status") == "committed"
+                    and recovered.get("by") == args.sender and recovered.get("instruction") == args.instruction
+                    and recovered.get("claim") == args.claim):
+                worktree.finalize(meta, run_task_check)
+            else:
+                try:
+                    worktree.accept(meta, sender=args.sender, instruction=args.instruction, claim=args.claim,
+                                    can_commit=lambda: not read_control_for_recovery(thread).get("stop_requested"))
+                except worktree.WorktreeError:
+                    if previously_awaiting and meta.get("commit_status") == "pending":
+                        _record_pending_acceptance(thread, state, meta, relay)
+                    raise
+            result = {**relay, **{key: meta.get(key) for key in worktree.FIELDS},
+                      "status": "done", "error": None, "updated": now_str(), "finalize_passed": True}
+            if latest.get("dispatch_id") == meta["dispatch_id"]:
+                state["relay"] = result
+                save_state(thread, state)
+            archive_relay(thread, result)
+            completions.archive(thread, "relay", result, state.get("topic", ""))
+    except (worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        sys.exit(f"accept 未完成：{exc}")
+    append_progress(thread, "accept", f"分派 {meta['dispatch_id']}，由 {args.sender} 核准提交 {meta['commit_sha']}")
+    print(f"已核准提交 {meta['commit_sha']}")
 
 
 def cmd_merge(ws: Workspace, args):
@@ -2342,7 +2393,7 @@ def sleep_until(thread: Path, ts: float) -> bool:
     return True
 
 
-LOCKED_KEYS = ("build", "check", "check_framework", "check_timeout_seconds")
+LOCKED_KEYS = ("build", "check", "check_framework", "check_timeout_seconds", "commit_doc", "commit_policy")
 GUARDED_KEYS = (*LOCKED_KEYS, "add_dirs")
 
 
@@ -2501,6 +2552,9 @@ def cmd_work(ws: Workspace, args):
             worktree.setup_environment(task)
             update_relay(thread, environment_status=task["environment_status"])
         except (worktree.WorktreeError, OSError, subprocess.SubprocessError) as exc:
+            if task and task.get("commit_status") == "needs_doc":
+                update_relay(thread, status="needs_doc", error=str(exc))
+                return
             draft_info = record_report_event(
                 ws.control_root,
                 {
@@ -2530,6 +2584,8 @@ def cmd_work(ws: Workspace, args):
     # 輪數上限只算真正跑完的輪；等額度、被拒重試不算（等待有時間間隔，被拒重試另有上限，不會空轉）
     denial_retries, quota_retries, denial_note = 0, 0, ""
     test_warning_recorded = False
+    doc_repair = None
+    doc_repair_used = bool(task and task.get("doc_repair_used"))
     run_rounds = 0 if relay.get("resume_count") else relay.get("rounds", 0)
     while run_rounds < MAX_WORK_ROUNDS:
         if stop_requested(thread):
@@ -2605,7 +2661,8 @@ def cmd_work(ws: Workspace, args):
             fmt.update(
                 test_cmd="",
                 checkpoint_note=f"成果可交付時就先用檔案工具把提交說明寫到 {task['commit_message']}。",
-                finish_instruction="先寫好 `commit-message.md`（任務目的與測試範圍）",
+                finish_instruction=("先寫好 `commit-message.md` 的「為什麼／證據／邊界」三段與 Agora-Doc trailer。"
+                                    "行為變更須有可查核證據，純文件可每段簡寫一句且不適用須附理由"),
                 check_note=f"Agora 收尾時會執行完整的 `{agora} check`，非必要不手動跑。\n",
             )
             if offered_targeted_test:
@@ -2648,9 +2705,12 @@ def cmd_work(ws: Workspace, args):
                 prompt += f"\n\n【續跑補充說明（來自 {NAMES[owner]}）】\n{relay['resume_note']}"
         prompt += "\n\n" + routing.DISPATCH_GUIDE
         if task:
+            completion_note = ("驗證成功後等待使用者核准，失敗則保留成果。"
+                               if task.get("commit_policy") == "user_approved"
+                               else "驗證成功後 Agora 代為 commit，失敗則保留成果。")
             prompt += (f"\n\n分派 ID：{task['dispatch_id']}；branch：{task['branch']}；base SHA：{task['base_sha']}。"
                        f"\n只可修改：{', '.join(task['allowed_paths'])}。控制設定維持在 {task['control_root']}/.agora。"
-                       "\n請停止所有子工作後再宣告完成；驗證成功後 Agora 代為 commit，失敗則保留成果。")
+                       f"\n請停止所有子工作後再宣告完成。{completion_note}")
         if relay.get("subagents") is True:
             prompt += ("\n能獨立進行的子工作（大量搜尋、讀檔、互不重疊的修改）用子代理並行，小工作自己做。"
                        "寫入子工作須分配互不重疊的檔案，由父代理整合驗證；子代理共用此 worktree，這不是強制隔離。")
@@ -2662,6 +2722,9 @@ def cmd_work(ws: Workspace, args):
                 update_relay(thread, status="stopped", error="零權重實作未取得使用者明確覆寫。")
                 return
         denial_note = ""
+        if doc_repair:
+            prompt += ("\n\n【提交說明補寫】只修改控制目錄的 commit-message.md，"
+                       "逐項補齊以下缺項，再回覆【工作完成】。\n" + doc_repair)
         state = load_state(thread)
         before = git_status(work_root)
         log(f"第 {relay['rounds'] + 1} 輪：呼叫 {NAMES[worker]}")
@@ -2705,6 +2768,11 @@ def cmd_work(ws: Workspace, args):
                     state = load_state(thread)
                     remember_session(state, worker, e.session_id, e.session_id == relay.get("external_session"), opts=opts)
                     save_state(thread, state)
+            if doc_repair:
+                status = "stopped" if stop_requested(thread) else "needs_doc"
+                update_relay(thread, status=status, waiting_until=None, error=str(e)[:500])
+                append_progress(thread, "補寫提交說明未完成", str(e)[:500])
+                return
             if isinstance(e, CallError) and e.blocked:
                 # 帳務或權限問題（例如 workspace 沒有 credits）：等待也不會恢復，直接停下讓人處理
                 reason = quota.billing_reason(str(e))
@@ -2801,7 +2869,7 @@ def cmd_work(ws: Workspace, args):
             add_system_note(thread, f"⬆️ {msg}")
             append_progress(thread, "需要升級", msg)
             return
-        if has_marker(reply, "【工作完成】"):
+        if has_marker(reply, "【工作完成】") or (doc_repair and not has_marker(reply, "【已暫停】")):
             tt = targeted.dispatch_test_summary(relay) if task else None
             if task:
                 if stop_requested(thread):
@@ -2817,6 +2885,18 @@ def cmd_work(ws: Workspace, args):
                     append_progress(thread, "Agora 驗證與提交", json.dumps(
                         {k: task.get(k) for k in worktree.FIELDS}, ensure_ascii=False))
                 except (worktree.WorktreeError, snapshot.SnapshotError, OSError, subprocess.SubprocessError) as exc:
+                    if isinstance(exc, worktree.CommitDocError):
+                        if stop_requested(thread):
+                            update_relay(thread, status="stopped")
+                            return
+                        if not doc_repair_used and run_rounds < MAX_WORK_ROUNDS:
+                            doc_repair = str(exc)
+                            doc_repair_used = True
+                            task["doc_repair_used"] = True
+                            worktree.save(task)
+                            update_relay(thread, status="running", doc_defects=task["doc_defects"])
+                            append_progress(thread, "補寫提交說明", doc_repair)
+                            continue
                     if isinstance(task, dict) and task.get("manifest"):
                         try:
                             latest_meta = completions.read_object(Path(task["manifest"]))
@@ -2825,10 +2905,11 @@ def cmd_work(ws: Workspace, args):
                         except (OSError, ValueError):
                             pass
                     task.update(error=str(exc))
-                    if task.get("commit_status") not in ("check_failed", "check_failed_preexisting",
+                    if task.get("commit_status") not in ("check_failed", "check_failed_preexisting", "needs_doc",
                                                          *checkqueue.RELAY_INTERRUPTED_STATUSES):
                         task["commit_status"] = "failed"
-                    if not task.get("report_draft") and not _is_check_interrupted(task):
+                    if (task.get("commit_status") != "needs_doc" and not task.get("report_draft")
+                            and not _is_check_interrupted(task)):
                         draft_info = record_report_event(ws.control_root, _finalize_failure_event(thread, task, exc), thread=thread)
                         if draft_info:
                             task["report_draft"] = draft_info
@@ -2858,7 +2939,7 @@ def cmd_work(ws: Workspace, args):
                     if tt and tt.get("summary"):
                         add_system_note(thread, tt["summary"])
                     return
-            relay = update_relay(thread, status="done")
+            relay = update_relay(thread, status=_finalize_relay_status(thread, task, None))
             if tt and tt.get("summary"):
                 add_system_note(thread, tt["summary"])
             warning = unverified_warning(relay)
@@ -3818,7 +3899,35 @@ def checked_task_environment(ws: Workspace, *, refresh=False):
         sys.exit(f"隔離環境驗證失敗：{exc}")
 
 
+def _record_pending_acceptance(thread, state, meta, relay):
+    result = {**relay, "status": "pending", "commit_status": "pending", "updated": now_str()}
+    if (state.get("relay") or {}).get("dispatch_id") == meta["dispatch_id"]:
+        state["relay"] = result
+        save_state(thread, state)
+    if relay:
+        archive_relay(thread, result)
+
+
+def invalidate_manual_acceptance(meta):
+    root, thread = Path(meta["control_root"]), Path(meta["thread"])
+    with shares.dispatch_lock(root), thread_lock(thread):
+        current = worktree.load(meta)
+        if current.get("commit_status") != "awaiting_acceptance":
+            return
+        worktree.invalidate_acceptance(current)
+        worktree.save(current)
+        meta.clear()
+        meta.update(current)
+        state = load_state(thread)
+        relay = state.get("relay") or {}
+        if relay.get("dispatch_id") != meta["dispatch_id"]:
+            relay = completions.read_object(Path(meta["manifest"]).with_name("relay.json"))
+        _record_pending_acceptance(thread, state, meta, relay)
+
+
 def run_task_check(meta, *, manual=False):
+    if manual and meta.get("commit_status") == "awaiting_acceptance":
+        invalidate_manual_acceptance(meta)
     env = worktree.environment(meta)
     env[LOCKED_ENV] = json.dumps(meta["commands"], ensure_ascii=False)
     prefix = "manual-check" if manual else "check"
@@ -3912,6 +4021,9 @@ def cmd_check(ws: Workspace, args):
         if result.get("status") in checkqueue.INTERRUPTED:
             print(f'重跑指令：{agora_cmd()} check --task "{args.task}"')
         sys.exit(0 if result["exit_code"] == 0 else 1)
+    task = active_task(ws)
+    if task and task.get("commit_status") == "awaiting_acceptance":
+        invalidate_manual_acceptance(task)
     with checked_task_environment(ws, refresh=True):
         check_workspace(ws)
 
@@ -5611,15 +5723,24 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_changes)
 
-    p = sub.add_parser("finalize", help="接手程序結束後，重新完整驗證保留成果並由 Agora 提交")
+    p = sub.add_parser("finalize", help="接手程序結束後完整驗證，依提交政策提交或等待核准")
     p.add_argument("thread")
     p.add_argument("--dispatch-id", help="收尾指定的隔離分派；預設最近一次")
     p.add_argument("--accept-preexisting", action="store_true", help="主持方明確核准所有已證實的既有失敗；仍須完整驗證")
-    p.add_argument("--reason", help="核准既有失敗的理由（--accept-preexisting 必填）")
+    p.add_argument("--doc-exempt", action="store_true", help="主持方具名核准提交說明例外")
+    p.add_argument("--reason", help="核准既有失敗或提交說明例外的理由")
     p.add_argument("--priority", choices=checkqueue.PRIORITIES, help="驗證排隊優先序：normal 或 urgent（急件，主持方限定）")
     p.add_argument("--priority-reason", help="設定驗證優先序的理由（--priority urgent 必填）")
     p.add_argument("--from", dest="sender", choices=who, help="記錄核准或操作主持方；預設分派發起方")
     p.set_defaults(func=cmd_finalize)
+
+    p = sub.add_parser("accept", help="依使用者明確指示提交或認領已驗證成果")
+    p.add_argument("thread")
+    p.add_argument("--dispatch-id", help="指定隔離分派；預設最近一次")
+    p.add_argument("--from", dest="sender", choices=("claude", "codex", "agy", "user"), required=True)
+    p.add_argument("--instruction", required=True, help="使用者授權提交的原話")
+    p.add_argument("--claim", action="store_true", help="認領使用者已建立的提交")
+    p.set_defaults(func=cmd_accept)
 
     p = sub.add_parser("merge", help="使用者明確要求時，以 --no-ff 合併已驗證提交的分派分支、整合驗證並預設清理 worktree（保留分支）")
     p.add_argument("thread")
