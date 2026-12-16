@@ -102,6 +102,7 @@ $A check-priority <id> [--dispatch-id <分派ID>] {normal|urgent} --priority-rea
 $A recall <id> [--wait [秒數]]                       # 請接手方停止；--wait 等到真的停止（預設最多 600 秒）
 $A recall <id> --abort-check [--wait [秒數]]         # 主持方要求中止該討論串的驗證（狀態為 check_aborted，成果保留）
 $A check                                            # 工作區驗證（語法檢查＋測試）
+$A commit-check <訊息檔> | --rev <commit>            # 依 commit_doc 檢查提交訊息（可選用為 git commit-msg hook）
 $A test                                             # 隔離分派內跑相關測試（讀 test-targets.txt 或依變更自動挑選；不作為提交依據）
 $A build                                            # 專案建置（.agora/config.json 的 build 指令）
 $A quota [--refresh] [--json]                       # 三方剩餘額度
@@ -171,6 +172,13 @@ VSCode 面板分派狀態與終端皆會顯示獨立 branch、worktree 位置與
 行為變更需列可查核的證據。純文件變更每段可簡寫一句，AI 行為指引屬於行為變更。
 缺項會先請接手方補寫一次，仍不符則停在 `needs_doc`。主持方可補寫後重跑 `finalize` 或續跑分派，
 也可用 `finalize --doc-exempt --reason "理由"` 記錄例外。尚未凍結文件規則的舊分派只會提示。
+
+一般對話或本機開發可使用 `agora commit-check <訊息檔>`（比對 staged 變更）或 `agora commit-check --rev <commit>`（比對該提交變更，merge commit 取 first-parent 差異）依工作區 `commit_doc` 檢查訊息；`mode=off` 直接通過、`warn` 印出缺項但回傳 0、`enforce` 有缺項回傳 1。`agora install` **不會**自動安裝 git hook；若要自行選用，可在 `.git/hooks/commit-msg` 加入一行：
+```sh
+agora commit-check "$1"
+```
+
+`agora merge` 建立合併提交時，會從分派提交彙整摘要與「為什麼／證據／邊界」三段（舊格式無三段時註記「原提交未採用三段格式」並照常附摘要），於「證據」段標明分派驗證對應的 commit SHA 與 tree SHA（及已核准既有失敗／doc 例外），並附上 `Agora-Commit` trailer。整合驗證於 merge commit 建立後在合併結果上執行，結果與實際驗證的 `merge_sha`、`merge_tree_sha` 記錄於分派 manifest 的 `merge_record`，**不 amend 或改寫已建立的 merge commit**。
 
 `commit_policy` 預設為 `auto_on_check`。設為 `user_approved` 時，驗證完成後會停在
 `awaiting_acceptance`。使用者明確指示後執行

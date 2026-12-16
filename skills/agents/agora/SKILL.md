@@ -160,7 +160,7 @@ python D:/github/agora/agora.py watch                          # 同時有分派
 1. **先看 diff 與測試**：逐項審查接手方的變更（以 `git diff <base_sha>...<branch>` 固定基準比對），確認未超出工作單範圍，並在主工作區執行 `python D:/github/agora/agora.py check --task <討論串>`；Agora 會在任務 worktree，以它的 .venv 與分派時凍結的測試指令驗證（不要先切進 worktree 再執行）。
 2. **必要時定點查證上下文**：對關鍵邏輯改動進行定點上下文查證，避免漫無目的全局搜尋。
 3. **深入除錯交回實作者**：審查若發現問題，先釐清現象後再分派給接手方修復，不要自己動手改或替它深入除錯。
-4. **需使用者同意才合併**：審查通過後向使用者回報結果，經使用者明確同意後，於主工作區執行 `python D:/github/agora/agora.py merge <討論串> [--dispatch-id <分派ID>]` 整合分支並清理（不要自行直接 `git merge` 或自動 push）。
+4. **需使用者同意才合併**：審查通過後向使用者回報結果，經使用者明確同意後，於主工作區執行 `python D:/github/agora/agora.py merge <討論串> [--dispatch-id <分派ID>]` 整合分支並清理（不要自行直接 `git merge` 或自動 push）；合併時確認合併訊息已包含「為什麼／證據／邊界」三段與驗證對應的 commit SHA／tree SHA。
 5. **適時建議開新對話**：大段工作完成並合併後，適時建議使用者開新對話（此為建議，不保證節省 token，但可避免單一長對話消耗過大）。
 
 ## 規則
@@ -169,3 +169,4 @@ python D:/github/agora/agora.py watch                          # 同時有分派
 - **主動回報與完成通知**：發起背景討論、總結或分派時，**必須設好完成通知**：同時有分派或背景討論時，一律用 `run_in_background`（或該 CLI 等效機制）執行 `python D:/github/agora/agora.py watch`（亦可用 `wait <id>` 或 `status <id> --wait` 針對單一任務）；收到結束就向使用者回報結論、共識、分歧與下一步，再對剩下的繼續 watch。CLI 沒有背景通知能力時，依 hook 的補報在下一次互動回報。這是主要機制＋保險，不能讓對話視窗憑空冒出訊息。說了「完成後會給你看」就一定要做到。
 - **子代理非強制隔離**：子代理在同一 worktree 執行，由父代理整合驗證；文件與說明不宣稱子代理有強制隔離或獨立 worktree。
 - 其他 AI 的說法一律先查證。
+- **一般對話直接 `git commit`**：非 Agora 分派而由 AI 直接執行 `git commit` 時，也必須遵守同一文件標準（一行摘要＋`## 為什麼`／`## 證據`／`## 邊界`＋`Agora-Doc: behavior|docs-only`），並建議先執行 `python D:/github/agora/agora.py commit-check <訊息檔>` 自查（使用者手動 commit 不強制）。
