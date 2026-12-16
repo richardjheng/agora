@@ -15,7 +15,6 @@ import base64
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -231,11 +230,46 @@ def load_config(
     return AppConfig(app_id=app_id, slug=slug, private_key_path=key_path)
 
 
-def _git_install_roots_from_exec_path() -> List[Path]:
+def _resolve_executable(candidate: Path, excluded_roots: Tuple[Path, ...]) -> Optional[Path]:
+    if not candidate.is_absolute():
+        return None
+    try:
+        if any(_is_within(candidate, root) for root in excluded_roots):
+            return None
+        resolved = candidate.resolve(strict=True)
+        if any(_is_within(resolved, root) for root in excluded_roots):
+            return None
+        if resolved.is_file() and (sys.platform.startswith("win") or os.access(resolved, os.X_OK)):
+            return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
+def _find_executable_on_path(name: str, excluded_roots: Tuple[Path, ...]) -> Optional[Path]:
+    extensions = [""]
+    if sys.platform.startswith("win"):
+        pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC"
+        extensions = [ext for ext in pathext.split(";") if ext]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        directory = Path(entry)
+        if not directory.is_absolute() or any(_is_within(directory, root) for root in excluded_roots):
+            continue
+        for extension in extensions:
+            resolved = _resolve_executable(directory / (name + extension), excluded_roots)
+            if resolved is not None:
+                return resolved
+    return None
+
+
+def _git_install_roots_from_exec_path(excluded_roots: Tuple[Path, ...]) -> List[Path]:
     """從 `git --exec-path` 推得 Windows Git 安裝根目錄候選清單。"""
+    git = _find_executable_on_path("git", excluded_roots)
+    if git is None:
+        return []
     try:
         proc = subprocess.run(
-            ["git", "--exec-path"],
+            [str(git), "--exec-path"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -262,7 +296,7 @@ def _git_install_roots_from_exec_path() -> List[Path]:
     return roots
 
 
-def _windows_openssl_candidates() -> List[Path]:
+def _windows_openssl_candidates(excluded_roots: Tuple[Path, ...]) -> List[Path]:
     """依序產生 Windows Git for Windows 與 Program Files 的 openssl.exe 候選絕對路徑。"""
     candidates: List[Path] = []
     seen = set()
@@ -275,7 +309,7 @@ def _windows_openssl_candidates() -> List[Path]:
                 seen.add(key)
                 candidates.append(cand)
 
-    for root in _git_install_roots_from_exec_path():
+    for root in _git_install_roots_from_exec_path(excluded_roots):
         add_git_root(root)
 
     program_dirs: List[str] = []
@@ -296,21 +330,20 @@ def _windows_openssl_candidates() -> List[Path]:
     return candidates
 
 
-def find_openssl() -> str:
+def find_openssl(*, workspace: Optional[Union[str, Path]] = None) -> str:
     """尋找可信的 openssl 絕對路徑；找不到即丟出 GhAppError，絕不退回其他簽章方式。"""
-    found = shutil.which("openssl")
-    if found:
-        resolved = Path(found).resolve()
-        if resolved.is_absolute():
-            return str(resolved)
+    excluded_roots = (Path.cwd(),)
+    if workspace is not None:
+        excluded_roots += (Path(workspace),)
+    found = _find_executable_on_path("openssl", excluded_roots)
+    if found is not None:
+        return str(found)
 
     if sys.platform.startswith("win"):
-        for candidate in _windows_openssl_candidates():
-            try:
-                if candidate.is_absolute() and candidate.is_file():
-                    return str(candidate.resolve())
-            except OSError:
-                continue
+        for candidate in _windows_openssl_candidates(excluded_roots):
+            resolved = _resolve_executable(candidate, excluded_roots)
+            if resolved is not None:
+                return str(resolved)
 
     raise GhAppError(
         "找不到可用的 openssl 執行檔（已檢查 PATH"
@@ -361,7 +394,7 @@ def create_jwt(
     """以 openssl dgst -sha256 -sign 簽發 GitHub App RS256 JWT。"""
     validated_id = _validate_app_id(app_id)
     key_path = validate_private_key_path(private_key_path, workspace=workspace)
-    openssl_bin = openssl_path if openssl_path is not None else find_openssl()
+    openssl_bin = openssl_path if openssl_path is not None else find_openssl(workspace=workspace)
     if not openssl_bin or not Path(openssl_bin).is_absolute():
         raise GhAppError("openssl 路徑必須是絕對路徑")
 
