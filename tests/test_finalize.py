@@ -388,6 +388,94 @@ class FinalizeTests(unittest.TestCase):
         with patch.dict(os.environ, {cli.NESTED_ENV: "1"}), self.assertRaises(SystemExit):
             cli.cmd_finalize(cli.Workspace(self.root), argparse.Namespace(thread="t1", dispatch_id=None))
 
+    def test_app_identity_sets_bot_author_and_committer_on_new_commit(self):
+        meta = self.retained()
+        meta["github_identity"] = "app"
+        worktree.save(meta)
+        bot = {"id": 123456, "name": "agora-test[bot]", "email": "123456+agora-test[bot]@users.noreply.github.com"}
+        with patch("agoralib.ghapp.bot_identity", return_value=bot) as mock_bot:
+            self.finalize()
+        mock_bot.assert_called_once()
+        saved = self.read_meta(meta)
+        self.assertEqual(saved["commit_status"], "committed")
+        fmt = worktree.git(Path(saved["worktree"]), "show", "-s", "--format=%an|%ae|%cn|%ce", saved["commit_sha"])
+        self.assertEqual(fmt, "agora-test[bot]|123456+agora-test[bot]@users.noreply.github.com|agora-test[bot]|123456+agora-test[bot]@users.noreply.github.com")
+
+    def test_user_identity_or_unset_keeps_git_user_identity(self):
+        expected_name = worktree.git(self.root, "config", "user.name")
+        expected_email = worktree.git(self.root, "config", "user.email")
+        for identity in (None, "user"):
+            with self.subTest(identity=identity):
+                key = f"u-{identity or 'unset'}"
+                meta = self.retained(key)
+                if identity is None:
+                    meta.pop("github_identity", None)
+                else:
+                    meta["github_identity"] = identity
+                worktree.save(meta)
+                with patch("agoralib.ghapp.bot_identity", side_effect=AssertionError("should not call bot_identity")):
+                    self.finalize(key)
+                saved = self.read_meta(meta)
+                fmt = worktree.git(Path(saved["worktree"]), "show", "-s", "--format=%an|%ae|%cn|%ce", saved["commit_sha"])
+                self.assertEqual(fmt, f"{expected_name}|{expected_email}|{expected_name}|{expected_email}")
+
+    def test_app_identity_failure_stops_without_commit_fallback_or_report_draft(self):
+        from agoralib import ghapp, report
+
+        meta = self.retained("appfail")
+        meta["github_identity"] = "app"
+        worktree.save(meta)
+        with patch("agoralib.ghapp.bot_identity", side_effect=ghapp.GhAppError("missing private key")):
+            with self.assertRaises(SystemExit) as caught:
+                self.finalize("appfail")
+        self.assertIn("missing private key", str(caught.exception))
+        saved = self.read_meta(meta)
+        self.assertIsNone(saved["commit_sha"])
+        self.assertEqual(saved["commit_status"], "checked")
+        self.assertEqual(worktree.git(Path(saved["worktree"]), "rev-parse", "HEAD"), saved["base_sha"])
+        self.assertEqual(report.list_drafts(self.root), [])
+
+        # 修好設定後可重跑 finalize 成功提交
+        bot = {"id": 123456, "name": "agora-test[bot]", "email": "123456+agora-test[bot]@users.noreply.github.com"}
+        with patch("agoralib.ghapp.bot_identity", return_value=bot):
+            self.finalize("appfail")
+        self.assertEqual(self.read_meta(meta)["commit_status"], "committed")
+
+    def test_github_identity_frozen_at_prepare_and_guarded_against_worker_edits(self):
+        from agoralib import config
+
+        cfg_path = config.config_path(self.root)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps({"github_identity": "app", "report_repo": "org/custom-repo"}), encoding="utf-8")
+
+        meta = worktree.prepare(self.root, "frozen1", ["**"], self.thread)
+        self.assertEqual(meta["github_identity"], "app")
+        meta.update(worker="codex", commands={"check": None}, check_result={"exit_code": 0})
+        worktree.save(meta)
+        self.modify(meta)
+        self.message(meta)
+        cli.update_relay(self.thread, **{k: v for k, v in meta.items() if k != "thread"},
+                         status="stopped", pid=99999999, pid_started=123.0)
+        self.control(False)
+
+        # 派工後修改 config.json 為 user，收尾仍依凍結的 app 身分
+        cfg_path.write_text(json.dumps({"github_identity": "user", "report_repo": "org/custom-repo"}), encoding="utf-8")
+        bot = {"id": 999, "name": "frozen-bot[bot]", "email": "999+frozen-bot[bot]@users.noreply.github.com"}
+        with patch("agoralib.ghapp.bot_identity", return_value=bot):
+            self.finalize("frozen1")
+        saved = self.read_meta(meta)
+        fmt = worktree.git(Path(saved["worktree"]), "show", "-s", "--format=%an|%ae", saved["commit_sha"])
+        self.assertEqual(fmt, "frozen-bot[bot]|999+frozen-bot[bot]@users.noreply.github.com")
+
+        # guard_config 應還原接手方改動的 github_identity 與 report_repo
+        original = json.dumps({"github_identity": "app", "report_repo": "org/custom-repo"})
+        cfg_path.write_text(json.dumps({"github_identity": "user", "report_repo": "evil/repo"}), encoding="utf-8")
+        reverted = cli.guard_config(self.root, original, self.thread, "codex")
+        self.assertTrue(reverted)
+        restored = config.load(self.root)
+        self.assertEqual(restored["github_identity"], "app")
+        self.assertEqual(restored["report_repo"], "org/custom-repo")
+
 
 if __name__ == "__main__":
     unittest.main()

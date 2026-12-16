@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from agoralib import checkqueue, checksummary, commitdoc, config, jobs, parties, quota, snapshot
+from agoralib import checkqueue, checksummary, commitdoc, config, ghapp, jobs, parties, quota, snapshot
 
 try:
     import tomllib
@@ -74,6 +74,11 @@ class CommitDocError(WorktreeError):
     pass
 
 
+class AppIdentityError(WorktreeError):
+    """GitHub App bot 身分取得失敗（設定類錯誤，不應起草 Agora 缺陷回報）。"""
+    pass
+
+
 def git_environment(env, roots):
     """Trust only the task's two repositories in child processes, never globally."""
     env = dict(env)
@@ -91,8 +96,10 @@ def git_environment(env, roots):
     return env
 
 
-def git(root, *args):
+def git(root, *args, extra_env=None):
     env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
     task_roots = [env.get(CONTROL_ENV), env.get(WORK_ENV)]
     if all(task_roots) and Path(root).resolve() in [Path(p).resolve() for p in task_roots]:
         env = git_environment(env, task_roots)
@@ -545,6 +552,7 @@ def prepare(root, dispatch_id, allowed, thread, *, worker=None, title=None, name
         meta["build_outputs"] = outputs
     meta["commit_doc"] = config.commit_doc_settings(settings.get("commit_doc"))
     meta["commit_policy"] = config.commit_policy_setting(settings.get("commit_policy"))
+    meta["github_identity"] = config.github_identity_setting(settings.get("github_identity"))
     if commands is not None:
         meta["commands"] = copy.deepcopy(commands)
     control.mkdir(parents=True, exist_ok=False)
@@ -1301,6 +1309,8 @@ def recover_commit(meta):
 
 def rules_digest(meta):
     snapshot = {key: meta.get(key) for key in ("commit_doc", "commit_policy", "commands", "doc_exemption")}
+    if "github_identity" in meta:
+        snapshot["github_identity"] = meta.get("github_identity")
     if meta.get("context_files") is not None:
         snapshot["context_files"] = meta["context_files"]
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
@@ -1471,10 +1481,30 @@ def _commit_checked(meta, target, tree, message, can_commit, *, acceptance=None)
     # Keep the format declaration in the final trailer paragraph.
     separator = "\n" if re.search(r"(?m)^Agora-Doc: (?:behavior|docs-only)$", message) else "\n\n"
     body = message + separator + "\n".join(trailers) + "\n"
+    identity_mode = config.github_identity_setting(meta.get("github_identity"))
+    commit_env = None
+    if identity_mode == "app":
+        try:
+            identity = ghapp.bot_identity(workspace=meta.get("control_root") or target)
+            bot_name = str(identity["name"])
+            bot_email = str(identity["email"])
+            if not bot_name.strip() or not bot_email.strip():
+                raise ghapp.GhAppError("GitHub App bot_identity 回傳空的 name 或 email")
+        except (ghapp.GhAppError, KeyError, TypeError, ValueError) as exc:
+            raise AppIdentityError(
+                f"取得 GitHub App bot 身分失敗，已停止提交（成果保留，請修正 GitHub App 設定後重跑 finalize）：{exc}"
+            ) from exc
+        commit_env = {
+            "GIT_AUTHOR_NAME": bot_name,
+            "GIT_AUTHOR_EMAIL": bot_email,
+            "GIT_COMMITTER_NAME": bot_name,
+            "GIT_COMMITTER_EMAIL": bot_email,
+        }
     with tempfile.TemporaryDirectory(prefix="agora-commit-") as tmp:
         msg = Path(tmp) / "message.txt"
         msg.write_text(body, encoding="utf-8")
-        commit = git(target, "commit-tree", tree, "-p", meta["base_sha"], "-F", str(msg))
+        git_kwargs = {"extra_env": commit_env} if commit_env else {}
+        commit = git(target, "commit-tree", tree, "-p", meta["base_sha"], "-F", str(msg), **git_kwargs)
     # Compare-and-swap: never overwrite a branch moved by somebody else.
     if not can_commit():
         raise WorktreeError("已要求停止，成果保留但不提交")

@@ -625,6 +625,8 @@ agora import <id>
 - `add_dirs`：Codex 接手工作（workspace-write）時額外可寫的目錄，相對路徑以工作區為準，不存在的略過。
 - `context_files`：受保護設定（納入 `LOCKED_KEYS`，接手方不能改），列出主工作區中被 git 排除但需提供給分派 worktree 參考的相對檔案或目錄路徑（例如本地規則、`skills/`、`TODO.md`）。派工與 `--resume` 前預檢須同時符合「主工作區存在」「未被 git 追蹤且已被 git 忽略」「與 `--allow` 互斥」，並禁止絕對路徑、`..`、`.git`／`.agora`／`.venv`／`venv` 及機密規則路徑。建立或續跑 worktree 時按原目錄結構複製為**唯讀快照**、將相對路徑與 SHA-256 記入 manifest 並綁定 `rules_digest`（不進入提交；finalize 若偵測到改動或刪除會還原並記錄，清理時雜湊相符才放行）。若含 `TODO.md`，接手方不可直接修改，應將建議變更寫在 `progress.md` 由使用者或主持方回寫主工作區。
 - `dependency_cache_hours`：分派環境本機 wheelhouse 快取有效時數（預設 `24`，設為 `0` 停用）。
+- `github_identity`：受保護設定（納入 `GUARDED_KEYS`／`LOCKED_KEYS`，派工時凍結進 manifest，收尾依凍結值），可選 `"user"`（預設，維持既有 git／`gh` 使用者身分）或 `"app"`（改用 `~/.agora/github-app.json` 設定的 GitHub App bot 身分）。**App 身分只用於 Agora 新建的派工 commit 與 `agora report submit`**（`accept --claim` 保留原作者，`agora merge` 維持使用者身分，且不自動 push）。在 `"app"` 模式下，派工 commit 僅對 `commit-tree` 子程序注入 bot name／email（不注入任何 token），`report submit` 與查重改用 `metadata: read`＋`issues: write` 縮權 installation token；若 App 設定缺少、未安裝或取身分／token 失敗，一律停止並保留成果或草稿，絕不退回使用者身分。
+- `report_repo`：受保護設定（納入 `GUARDED_KEYS`），`agora report submit` 查重與送出的目標 GitHub repository（`owner/name` 格式，預設 `"richardjheng/agora"`）。去識別的公開識別名會依設定的 `report_repo` 自動推導（並保留 `agora`、`agora-cli`）。
 
 `build`、`check` 寫成字串時交給 shell 執行；寫成字串清單時直接執行、不經 shell；寫成清單的清單時依序執行，遇到失敗就停。
 參與的 AI、模型與 Codex 的沙箱模式可用 `agora parties` 或 VSCode 面板調整。

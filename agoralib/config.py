@@ -53,8 +53,12 @@ CHECK_FRAMEWORK_OUTPUTS = ("unittest", "pytest")
 CHECK_FRAMEWORK_TARGET_FORMATS = ("path", "module")
 DEFAULT_CHECK_TIMEOUT_SECONDS = 7200
 DEFAULT_DEPENDENCY_CACHE_HOURS = 24
+GITHUB_IDENTITIES = ("user", "app")
+DEFAULT_GITHUB_IDENTITY = "user"
+DEFAULT_REPORT_REPO = "richardjheng/agora"
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def commit_doc_settings(value, *, default_mode="enforce"):
@@ -85,6 +89,32 @@ def commit_policy_setting(value):
     if value not in ("auto_on_check", "user_approved"):
         raise ValueError("commit_policy 須為 auto_on_check 或 user_approved")
     return value
+
+
+def github_identity_setting(value) -> str:
+    """驗證 .agora/config.json 的 github_identity 設定（user 或 app，預設 user）。"""
+    if value is None:
+        return DEFAULT_GITHUB_IDENTITY
+    if not isinstance(value, str) or value not in GITHUB_IDENTITIES:
+        raise ValueError("github_identity 須為 user 或 app")
+    return value
+
+
+def report_repo_setting(value) -> str:
+    """驗證 .agora/config.json 的 report_repo 設定（owner/name 字串，預設 richardjheng/agora）。"""
+    if value is None:
+        return DEFAULT_REPORT_REPO
+    if not isinstance(value, str):
+        raise ValueError("report_repo 必須是 owner/name 字串")
+    cleaned = value.strip()
+    parts = cleaned.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"report_repo 格式無效（必須為 owner/name）：{value!r}")
+    owner, name = parts[0].strip(), parts[1].strip()
+    for seg in (owner, name):
+        if not seg or seg in (".", "..") or not _REPO_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"report_repo 格式無效（必須為 owner/name）：{value!r}")
+    return f"{owner}/{name}"
 
 
 FORBIDDEN_CONTEXT_DIRS = (".git", ".agora", ".venv", "venv")
