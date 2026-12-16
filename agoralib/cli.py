@@ -37,7 +37,7 @@ try:
 except ImportError:  # Python 3.9 and 3.10
     tomllib = None
 
-from agoralib import __version__, bridge, checkqueue, checksummary, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, worktree
+from agoralib import __version__, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, worktree
 from agoralib import baseline as failure_baseline
 from agoralib.parties import (AGORA_ROOT as AGORA_ROOT_DIR, AI_PARTIES, CALLERS, HUMAN, NAMES,
                               LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical, redact,
@@ -4027,6 +4027,22 @@ def cmd_test(ws: Workspace, args):
     return targeted.cmd_test(ws, args)
 
 
+def cmd_commit_check(ws: Workspace, args):
+    """檢查 commit 訊息是否符合 .agora/config.json 的 commit_doc 規範"""
+    try:
+        code, lines = commitdoc.run_commit_check(
+            ws.root,
+            ws.control_root,
+            message_file=getattr(args, "message_file", None),
+            rev=getattr(args, "rev", None),
+        )
+    except (ValueError, OSError) as exc:
+        sys.exit(str(exc))
+    for line in lines:
+        print(line)
+    sys.exit(code)
+
+
 def cmd_check(ws: Workspace, args):
     """工作區驗證：語法檢查 git 追蹤的 .py，再執行 .agora/config.json 的 check 指令
     （沒設定時自動偵測，見 default_check）。建置另用 agora build。
@@ -5803,6 +5819,11 @@ def main(argv=None):
 
     p = sub.add_parser("test", help="隔離分派內執行相關測試（合併 test-targets.txt 與依變更推導的候選；不作為提交依據）")
     p.set_defaults(func=cmd_test)
+
+    p = sub.add_parser("commit-check", help="檢查 commit 訊息是否符合 .agora/config.json 的 commit_doc 規範")
+    p.add_argument("message_file", nargs="?", help="提交訊息檔路徑（例如 git commit-msg hook 傳入的 .git/COMMIT_MSG）")
+    p.add_argument("--rev", help="檢查既有 commit（例如 HEAD 或 commit SHA；merge commit 取 first-parent 差異）")
+    p.set_defaults(func=cmd_commit_check)
 
     p = sub.add_parser("quota", help="三方剩餘額度")
     p.add_argument("--refresh", action="store_true", help="忽略快取重新查詢")

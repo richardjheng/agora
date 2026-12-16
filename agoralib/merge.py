@@ -24,8 +24,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from agoralib import __version__, baseline, checkqueue, completions, config, jobs, parties, quota, shares, worktree
-from agoralib.commitdoc import check_summary as _check_summary
+from agoralib import __version__, baseline, checkqueue, commitdoc, completions, config, jobs, parties, quota, shares, worktree
+_check_summary = commitdoc.check_summary
 
 FAILED_TESTS_PREVIEW_LIMIT = 20
 ENV_SUMMARY_KEYS = (
@@ -515,20 +515,70 @@ def cleanup_dispatch(
     return rec
 
 
-def build_merge_message(topic: str, worker: Optional[str], thread_name: str, meta: dict) -> str:
+def build_merge_message(topic: str, worker: Optional[str], thread_name: str, meta: dict, *, root: Optional[Path] = None) -> str:
     ai_label = parties.NAMES.get(worker or "", worker or "未知")
     title = (topic or thread_name).strip()
     header = f"合併：{title}（{ai_label}）"
-    body_lines = [
+    commit_sha = meta.get("commit_sha") or ""
+    repo_root = Path(root) if root is not None else (Path(meta["control_root"]) if meta.get("control_root") else None)
+    commit_msg = ""
+    tree_sha = ""
+    if repo_root is not None and commit_sha:
+        msg_proc = _git_run(repo_root, "log", "-1", "--format=%B", commit_sha)
+        if msg_proc.returncode == 0:
+            commit_msg = msg_proc.stdout
+        tree_proc = _git_run(repo_root, "rev-parse", f"{commit_sha}^{{tree}}")
+        if tree_proc.returncode == 0:
+            tree_sha = tree_proc.stdout.strip()
+
+    parsed = commitdoc.parse(commit_msg) if commit_msg.strip() else None
+    sections = parsed["sections"] if parsed else {}
+    has_sections = all(sections.get(field) for field in ("why", "evidence", "boundaries"))
+
+    meta_lines = [
         f"討論串：{thread_name}",
         f"原分支：{meta['branch']}",
+    ]
+    if parsed and parsed["summary"]:
+        meta_lines.append(f"原提交摘要：{parsed['summary']}")
+
+    evidence_notes = [
+        f"分派驗證對象：commit {commit_sha or '無'}／tree {tree_sha or '無'}",
         f"驗證結果摘要：{_check_summary(meta)}",
     ]
+    preexisting = meta.get("preexisting_approval")
+    if isinstance(preexisting, dict) and preexisting:
+        by = preexisting.get("by") or "未知"
+        reason = preexisting.get("reason") or "已核准"
+        evidence_notes.append(f"已核准既有失敗：{reason}（核准者：{by}）")
+    doc_exemption = meta.get("doc_exemption")
+    if isinstance(doc_exemption, dict) and doc_exemption:
+        by = doc_exemption.get("by") or "未知"
+        reason = doc_exemption.get("reason") or "已核准"
+        evidence_notes.append(f"提交說明例外：{reason}（核准者：{by}）")
+    evidence_notes.append("整合驗證：整合驗證將在合併結果上執行，結果記錄於分派 manifest 的 merge_record")
+
+    if has_sections:
+        evidence_body = sections["evidence"].rstrip() + "\n\n" + "\n".join(f"- {note}" for note in evidence_notes)
+        body_text = "\n".join(meta_lines) + "\n\n" + "\n\n".join([
+            f"## 為什麼\n{sections['why']}",
+            f"## 證據\n{evidence_body}",
+            f"## 邊界\n{sections['boundaries']}",
+        ])
+    else:
+        body_text = "\n".join([
+            *meta_lines,
+            "原提交未採用三段格式",
+            *evidence_notes,
+        ])
+
     trailers = [
         f"Agora-Dispatch: {meta['dispatch_id']}",
         f"Agora-Branch: {meta['branch']}",
     ]
-    return header + "\n\n" + "\n".join(body_lines) + "\n\n" + "\n".join(trailers) + "\n"
+    if commit_sha:
+        trailers.append(f"Agora-Commit: {commit_sha}")
+    return header + "\n\n" + body_text + "\n\n" + "\n".join(trailers) + "\n"
 
 
 def _collect_environment_summary(python: str, command, cwd: Path, env: dict) -> dict:
@@ -1032,7 +1082,7 @@ def merge_dispatch(
                     ) or []
                 except ValueError as exc:
                     raise MergeError(str(exc)) from exc
-                msg = build_merge_message(topic, worker, thread.name, meta)
+                msg = build_merge_message(topic, worker, thread.name, meta, root=root)
                 with tempfile.TemporaryDirectory(prefix="agora-merge-") as tmp:
                     msg_file = Path(tmp) / "merge-message.txt"
                     msg_file.write_text(msg, encoding="utf-8")
@@ -1056,6 +1106,7 @@ def merge_dispatch(
                         + f"（不清理 worktree／分支）：{detail}"
                     )
                 merge_sha = worktree.git(root, "rev-parse", "HEAD")
+                merge_tree_sha = worktree.git(root, "rev-parse", f"{merge_sha}^{{tree}}")
                 meta["merge_record"] = {
                     "merged": True,
                     "already_merged": False,
@@ -1064,12 +1115,15 @@ def merge_dispatch(
                     "branch": branch,
                     "commit_sha": commit_sha,
                     "merge_sha": merge_sha,
+                    "merge_tree_sha": merge_tree_sha,
                     "worker": worker,
                     "check_result": None,
                     "check_passed": None,
                     "preflight_warnings": preflight_warnings,
                 }
             elif not prior_merge.get("merged"):
+                head_sha = merge_sha or worktree.git(root, "rev-parse", "HEAD")
+                head_tree_sha = worktree.git(root, "rev-parse", f"{head_sha}^{{tree}}")
                 meta["merge_record"] = {
                     "merged": True,
                     "already_merged": True,
@@ -1077,7 +1131,8 @@ def merge_dispatch(
                     "source_branch": source_branch,
                     "branch": branch,
                     "commit_sha": commit_sha,
-                    "merge_sha": merge_sha,
+                    "merge_sha": head_sha,
+                    "merge_tree_sha": head_tree_sha,
                     "worker": worker,
                     "check_result": prior_merge.get("check_result"),
                     "check_passed": prior_merge.get("check_passed"),
@@ -1096,6 +1151,7 @@ def merge_dispatch(
                 effective_priority = checkqueue.record_priority(meta)
             if batch_id is not None:
                 integration_sha = merge_sha if not already_merged else worktree.git(root, "rev-parse", "HEAD")
+                integration_tree_sha = worktree.git(root, "rev-parse", f"{integration_sha}^{{tree}}")
                 pid = os.getpid()
                 meta["merge_record"].update({
                     "check_result": None,
@@ -1104,6 +1160,7 @@ def merge_dispatch(
                     "check_in_progress": {
                         "batch_id": batch_id,
                         "integration_sha": integration_sha,
+                        "integration_tree_sha": integration_tree_sha,
                         "host": host,
                         "pid": pid,
                         "pid_started": jobs.pid_started(pid),
@@ -1145,6 +1202,15 @@ def merge_dispatch(
                     if record is None:
                         batch_pending = False
                         raise MergeCheckBusy(f"整合驗證批次 {batch_id} 已被接手，結果已忽略。")
+                    progress = record.get("check_in_progress") or {}
+                    if not record.get("merge_sha") and progress.get("integration_sha"):
+                        record["merge_sha"] = progress["integration_sha"]
+                    if not record.get("merge_tree_sha"):
+                        tree = progress.get("integration_tree_sha")
+                        if not tree and record.get("merge_sha"):
+                            tree = worktree.git(root, "rev-parse", f"{record['merge_sha']}^{{tree}}")
+                        if tree:
+                            record["merge_tree_sha"] = tree
                     record["check_result"] = check_result
                     record["check_passed"] = check_passed
                     del record["check_in_progress"]

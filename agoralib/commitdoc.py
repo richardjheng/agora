@@ -2,8 +2,10 @@
 
 import fnmatch
 import re
+import subprocess
+from pathlib import Path
 
-from agoralib import checkqueue
+from agoralib import checkqueue, config, quota
 
 DOCS_PATHS = ("*.md", "docs/**")
 BEHAVIOR_PATHS = (
@@ -56,15 +58,12 @@ def _substantive(value):
     return any(line and not EMPTY.fullmatch(line) for line in lines)
 
 
-def check(message, paths, rules):
-    """Return structured defects. Content accuracy remains a review decision."""
+def parse(message):
+    """Parse summary, sections (why/evidence/boundaries), and Agora-Doc trailers."""
     lines = message.strip().splitlines()
     summary = lines[0].strip() if lines else ""
-    sections = {}
-    current = None
-    defects = []
-    trailers = []
     body = lines[1:]
+    trailers = []
     trailer_start = len(body)
     while trailer_start and re.fullmatch(r"[\w-]+:\s*.*", body[trailer_start - 1]):
         trailer_start -= 1
@@ -72,26 +71,50 @@ def check(message, paths, rules):
         trailers = [line.split(":", 1)[1].strip() for line in body[trailer_start:]
                     if line.startswith("Agora-Doc:")]
         body = body[:trailer_start]
-    kind = trailers[0] if len(trailers) == 1 else None
-    if kind not in ("behavior", "docs-only"):
-        defects.append({"field": "Agora-Doc", "reason": "需要唯一的 behavior 或 docs-only trailer"})
-    if not _substantive(summary) or PLACEHOLDER.search(summary) or summary.startswith("#"):
-        defects.append({"field": "summary", "reason": "缺少一行實質摘要"})
+    sections = {}
+    duplicates = []
+    current = None
     for line in body:
         match = re.fullmatch(r"##\s+(.+?)\s*", line)
         if match:
             current = HEADINGS.get(match[1].casefold())
             if current in sections:
-                defects.append({"field": current, "reason": "段落重複"})
+                duplicates.append(current)
             if current:
                 sections.setdefault(current, [])
         elif current:
             sections[current].append(line)
+    parsed_sections = {
+        field: "\n".join(sections[field]).strip()
+        for field in ("why", "evidence", "boundaries")
+        if field in sections
+    }
+    return {
+        "summary": summary,
+        "sections": parsed_sections,
+        "duplicates": duplicates,
+        "doc_trailers": trailers,
+    }
+
+
+def check(message, paths, rules):
+    """Return structured defects. Content accuracy remains a review decision."""
+    parsed = parse(message)
+    summary = parsed["summary"]
+    trailers = parsed["doc_trailers"]
+    defects = []
+    kind = trailers[0] if len(trailers) == 1 else None
+    if kind not in ("behavior", "docs-only"):
+        defects.append({"field": "Agora-Doc", "reason": "需要唯一的 behavior 或 docs-only trailer"})
+    if not _substantive(summary) or PLACEHOLDER.search(summary) or summary.startswith("#"):
+        defects.append({"field": "summary", "reason": "缺少一行實質摘要"})
+    for field in parsed["duplicates"]:
+        defects.append({"field": field, "reason": "段落重複"})
     for field in ("why", "evidence", "boundaries"):
-        paragraph = "\n".join(sections.get(field, ())).strip()
+        paragraph = parsed["sections"].get(field, "")
         if not _substantive(paragraph) or PLACEHOLDER.search(paragraph):
             defects.append({"field": field, "reason": "缺少段落、實質內容或仍有範本佔位符"})
-    evidence = "\n".join(sections.get("evidence", ()))
+    evidence = parsed["sections"].get("evidence", "")
     if kind == "behavior" and not EVIDENCE.search(evidence):
         defects.append({"field": "evidence", "reason": "需要測試名稱、數字、連結或 commit SHA"})
     for item in rules["extra_evidence"]:
@@ -128,3 +151,65 @@ def check_summary(meta, *, include_pytest=False):
     if summary_lines:
         return f"{status}；{' / '.join(summary_lines[-3:])}"
     return status
+
+
+def _git_output(root: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        **quota.NO_WINDOW,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise ValueError(f"git {' '.join(args)} 失敗：{detail or f'exit={proc.returncode}'}")
+    return proc.stdout
+
+
+def _strip_trailing_git_comments(message: str) -> str:
+    lines = message.splitlines()
+    while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
+        lines.pop()
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def run_commit_check(root: Path, control_root: Path, *, message_file=None, rev=None):
+    """Run commit-doc check on a message file (staged changes) or an existing commit (--rev)."""
+    if bool(message_file) == bool(rev):
+        raise ValueError("請指定訊息檔路徑，或使用 --rev <commit>（兩者擇一）。")
+    rules = config.commit_doc_settings(config.load(control_root, strict=True).get("commit_doc"))
+    if rules["mode"] == "off":
+        return 0, ["commit_doc 模式為 off，略過檢查。"]
+
+    if rev:
+        message = _git_output(root, "log", "-1", "--format=%B", rev)
+        raw_paths = _git_output(
+            root, "diff-tree", "-m", "--first-parent", "--no-commit-id", "--name-only", "-r", "--root", "--no-renames", "-z", rev
+        )
+    else:
+        path = Path(message_file)
+        if not path.is_absolute():
+            candidate = Path.cwd() / path
+            path = candidate if candidate.exists() else root / path
+        message = _strip_trailing_git_comments(path.read_text(encoding="utf-8"))
+        raw_paths = _git_output(root, "diff", "--cached", "--name-only", "--no-renames", "-z")
+
+    paths = [p for p in raw_paths.split("\0") if p]
+    defects = check(message, paths, rules)
+    if not defects:
+        return 0, [f"commit-check 通過（mode={rules['mode']}）。"]
+
+    output = [f"commit-check 發現 {len(defects)} 項缺項（mode={rules['mode']}）："]
+    for item in defects:
+        output.append(f"- {item['field']}: {item['reason']}")
+    output.append("")
+    output.append("參考範本：")
+    output.append(template(rules).rstrip())
+    if rules["mode"] == "warn":
+        output.append("commit_doc 模式為 warn，僅提醒不阻擋。")
+        return 0, output
+    return 1, output
