@@ -608,12 +608,16 @@ class WorktreeTests(unittest.TestCase):
         meta_ok = self.task("ok-trailers")
         self.modify(meta_ok)
         self.message(meta_ok)
+        message_path = Path(meta_ok["commit_message"])
+        message = message_path.read_text(encoding="utf-8")
+        message_path.write_text(message.replace("Agora-Doc:", "Refs #42\nAgora-Doc:"), encoding="utf-8")
         check_res = {
             "exit_code": 0,
             "output_tail": "等待驗證中（第 1 位，前面：other (PID 1)）\nRan 3 tests in 0.10s\nOK\n",
         }
         worktree.finalize(meta_ok, lambda m: check_res)
         body_ok = worktree.git(Path(meta_ok["worktree"]), "show", "-s", "--format=%B")
+        self.assertIn("Refs #42\n\nAgora-Doc: behavior\nAgora-Dispatch:", body_ok)
         self.assertNotIn("等待驗證中", body_ok)
         self.assertIn("Agora-Check-Summary: exit=0；Ran 3 tests in 0.10s / OK", body_ok)
         trailers_ok = parse_trailers(body_ok)

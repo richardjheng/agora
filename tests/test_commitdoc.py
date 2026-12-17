@@ -20,6 +20,42 @@ DOCS = (
 
 
 class CommitDocTests(unittest.TestCase):
+    def test_issue_references_before_trailers(self):
+        rules = config.commit_doc_settings(None)
+        for original, references, kind, path in (
+            (BEHAVIOR, "Refs #42", "behavior", "app.py"),
+            (DOCS, "Fixes #40\nCloses #41", "docs-only", "README.md"),
+            (BEHAVIOR, "Resolves owner/repo#3", "behavior", "app.py"),
+            (BEHAVIOR, "pArT Of Owner/repo-name#3\nSEE #42", "behavior", "app.py"),
+        ):
+            with self.subTest(references=references):
+                message = original.replace("Agora-Doc:", references + "\nAgora-Doc:")
+                parsed = commitdoc.parse(message)
+                self.assertEqual(parsed["doc_trailers"], [kind])
+                self.assertEqual(parsed["issue_references"], references.splitlines())
+                self.assertEqual(parsed["sections"], commitdoc.parse(original)["sections"])
+                self.assertEqual(commitdoc.check(message, [path], rules), [])
+
+    def test_misplaced_trailer_explains_required_blank_line(self):
+        rules = config.commit_doc_settings(None)
+        for body in ("Ordinary text", "Refs #42 with commentary", "Refs owner#42",
+                     "Ordinary text\nRefs #42"):
+            with self.subTest(body=body):
+                message = BEHAVIOR.replace("Agora-Doc:", body + "\nAgora-Doc:")
+                self.assertEqual(commitdoc.parse(message)["doc_trailers"], [])
+                defects = commitdoc.check(message, ["app.py"], rules)
+                self.assertEqual([defect["field"] for defect in defects], ["Agora-Doc"])
+                self.assertIn("最後一段", defects[0]["reason"])
+                self.assertIn("空一行", defects[0]["reason"])
+
+    def test_append_trailers_preserves_existing_issue_reference_paragraph(self):
+        message = BEHAVIOR.replace("Agora-Doc:", "Refs #42\n\nAgora-Doc:")
+        trailer = "Agora-Dispatch: sample"
+        self.assertEqual(commitdoc.append_trailers(message, [trailer]), message + trailer + "\n")
+        parsed = commitdoc.parse(message)
+        self.assertEqual(parsed["issue_references"], ["Refs #42"])
+        self.assertEqual(parsed["sections"], commitdoc.parse(BEHAVIOR)["sections"])
+
     def test_bilingual_and_path_rules(self):
         rules = config.commit_doc_settings({"docs_paths": ["handbook/*.txt"],
                                             "behavior_doc_paths": ["handbook/automation.txt"]})

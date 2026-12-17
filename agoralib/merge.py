@@ -585,7 +585,11 @@ def build_merge_message(topic: str, worker: Optional[str], thread_name: str, met
     if commit_sha:
         trailers.append(f"Agora-Commit: {commit_sha}")
     trailers.append(f"Agora-Doc: {doc_kind}")
-    return header + "\n\n" + body_text + "\n\n" + "\n".join(trailers) + "\n"
+    paragraphs = [header, body_text]
+    if parsed["issue_references"]:
+        paragraphs.append("\n".join(parsed["issue_references"]))
+    paragraphs.append("\n".join(trailers))
+    return "\n\n".join(paragraphs) + "\n"
 
 
 def _collect_environment_summary(python: str, command, cwd: Path, env: dict) -> dict:

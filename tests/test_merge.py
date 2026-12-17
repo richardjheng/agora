@@ -52,6 +52,7 @@ class MergeTestBase(unittest.TestCase):
         edit_text="VALUE = 2\n",
         build_outputs=None,
         legacy=False,
+        issue_references=None,
     ):
         cli.save_state(self.thread, {"topic": title, "parties": {}, "messages": []})
         if legacy:
@@ -67,6 +68,10 @@ class MergeTestBase(unittest.TestCase):
             worktree.save(meta)
         self.modify(meta, edit_file, edit_text)
         self.message(meta)
+        if issue_references:
+            message_path = Path(meta["commit_message"])
+            message = message_path.read_text(encoding="utf-8")
+            message_path.write_text(message.replace("Agora-Doc:", issue_references + "\nAgora-Doc:"), encoding="utf-8")
         worktree.finalize(meta, lambda m: {"exit_code": 0, "output_tail": "Ran 1 test in 0.01s\nOK"})
         cli.update_relay(
             self.thread,
@@ -290,7 +295,7 @@ class TestAgoraMerge(MergeTestBase):
         ws = cli.Workspace(self.root)
         # Untracked file in main workspace must NOT block merge pre-check
         (self.root / "local-untracked.txt").write_text("ok\n", encoding="utf-8")
-        meta = self.make_committed_dispatch()
+        meta = self.make_committed_dispatch(issue_references="Refs #42\nSee owner/repo#3")
         target = Path(meta["worktree"])
         # Add rebuildable artifacts that should be auto-cleaned
         (target / ".venv").mkdir()
@@ -320,9 +325,14 @@ class TestAgoraMerge(MergeTestBase):
         self.assertTrue(msg.startswith("合併：分派分支命名與 --no-ff 合併清理（Antigravity）"))
         self.assertIn(meta["branch"], msg)
         self.assertIn("驗證結果摘要", msg)
-        trailers = worktree.git(self.root, "show", "-s", "--format=%(trailers)", "HEAD")
+        self.assertIn("\n\nRefs #42\nSee owner/repo#3\n\nAgora-Dispatch:", msg)
+        trailers = subprocess.run(
+            ["git", "interpret-trailers", "--parse"],
+            cwd=self.root, input=msg + "\n", capture_output=True, text=True, encoding="utf-8", check=True,
+        ).stdout.splitlines()
         self.assertIn(f"Agora-Dispatch: {meta['dispatch_id']}", trailers)
         self.assertIn(f"Agora-Branch: {meta['branch']}", trailers)
+        self.assertIn("Agora-Doc: behavior", trailers)
 
         # Worktree removed, branch kept by default, control records preserved
         self.assertFalse(target.exists())
