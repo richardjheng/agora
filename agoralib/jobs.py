@@ -74,13 +74,41 @@ def pid_started(pid: Optional[int]) -> Optional[float]:
         return None
 
 
+BOOT_TIME_TOLERANCE = 2.0
+
+
+def _boot_time() -> Optional[float]:
+    """系統開機時間（epoch 秒）；取不到時回傳 None"""
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetTickCount64.restype = ctypes.c_uint64
+            return time.time() - (kernel32.GetTickCount64() / 1000.0)
+        except (OSError, AttributeError):
+            return None
+    try:
+        for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        uptime = Path("/proc/uptime").read_text(encoding="utf-8", errors="replace").split()[0]
+        return time.time() - float(uptime)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def pid_alive(pid: Optional[int], started: Optional[float] = None) -> bool:
     """程序是否還在；有記錄建立時間時一併比對，PID 被別的程序重複使用（Windows 很常見）視為已結束"""
     if not pid:
         return False
+    win_no_created = False
     if sys.platform.startswith("win"):
         try:
             exists, created = _win_process(pid)
+            win_no_created = exists and created is None
         except (OSError, AttributeError):
             from agoralib.quota import NO_WINDOW   # 以腳本執行 launch 時用不到，不在開頭匯入
             out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
@@ -93,9 +121,25 @@ def pid_alive(pid: Optional[int], started: Optional[float] = None) -> bool:
         except OSError:
             exists = False
         created = pid_started(pid) if exists else None
-    if exists and started is not None and created is not None:
-        return abs(created - started) < 2
-    return exists
+    if not exists:
+        return False
+    if started is not None:
+        if created is not None:
+            return abs(created - started) < 2
+        boot = _boot_time()
+        if boot is not None and started < boot - BOOT_TIME_TOLERANCE:
+            return False
+        if win_no_created:
+            return False
+    return True
+
+
+def pid_matches(pid: Optional[int], started: Optional[float]) -> bool:
+    """確認目前執行的程序確實是當初記錄的那一個（必須有 started 且建立時間吻合，才能安全終止）"""
+    if not pid or started is None:
+        return False
+    created = pid_started(pid)
+    return created is not None and abs(created - started) < 2
 
 
 def alive(record: dict) -> bool:
