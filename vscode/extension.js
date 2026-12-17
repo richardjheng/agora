@@ -4,6 +4,7 @@
 const vscode = require("vscode");
 const cp = require("child_process");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const editorCtx = require("./context");
 const { syncCore, readBuild } = require("./core");
@@ -48,15 +49,175 @@ function agoraRoot() {
   return candidates.find((c) => c && fs.existsSync(path.join(c, "agora.py")));
 }
 
-function findOnPath(name) {
-  const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
-  for (const dir of (process.env.PATH || "").split(path.delimiter).filter(Boolean)) {
+function resolveRealPath(targetPath) {
+  if (typeof fs.realpathSync !== "function") return path.resolve(targetPath);
+  try {
+    return fs.realpathSync.native ? fs.realpathSync.native(targetPath) : fs.realpathSync(targetPath);
+  } catch {
+    return undefined;
+  }
+}
+
+function executableExtensions() {
+  return process.platform === "win32"
+    ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC").split(";").filter(Boolean)
+    : [""];
+}
+
+function isExecutableFile(candidate) {
+  if (typeof fs.statSync === "function") {
+    try {
+      if (!fs.statSync(candidate).isFile()) return false;
+    } catch {
+      return false;
+    }
+  } else if (!fs.existsSync(candidate)) {
+    return false;
+  }
+  const real = resolveRealPath(candidate);
+  if (!real) return false;
+  if (process.platform !== "win32" && typeof fs.accessSync === "function") {
+    try {
+      fs.accessSync(real, fs.constants.X_OK);
+    } catch {
+      return false;
+    }
+  }
+  return real;
+}
+
+function normalizeForCompare(targetPath) {
+  const resolved = path.resolve(targetPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isUnderAny(targetPath, roots) {
+  const candidate = normalizeForCompare(targetPath);
+  for (const root of roots) {
+    const normalizedRoot = normalizeForCompare(root);
+    const rel = path.relative(normalizedRoot, candidate);
+    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) return true;
+  }
+  return false;
+}
+
+function isSameDirAny(targetDir, dirs) {
+  const candidate = normalizeForCompare(targetDir);
+  for (const dir of dirs) {
+    if (candidate === normalizeForCompare(dir)) return true;
+  }
+  return false;
+}
+
+function collectExactExcludedDirs() {
+  if (typeof process.cwd !== "function") return [];
+  const dirs = new Set();
+  const abs = path.resolve(process.cwd());
+  dirs.add(abs);
+  const real = resolveRealPath(abs);
+  if (real) dirs.add(real);
+  return [...dirs];
+}
+
+function addEnclosingWorkspaceRoots(cwd, addDir) {
+  const homeDirs = new Set();
+  const addHome = (dir) => {
+    if (dir) homeDirs.add(normalizeForCompare(dir));
+  };
+  if (typeof os.homedir === "function") addHome(os.homedir());
+  addHome(process.env.HOME);
+  addHome(process.env.USERPROFILE);
+  if (process.env.HOMEDRIVE && process.env.HOMEPATH) {
+    addHome(path.join(process.env.HOMEDRIVE, process.env.HOMEPATH));
+  }
+  let current = path.resolve(cwd);
+  while (current) {
+    const base = path.basename(current);
+    const parent = path.dirname(current);
+    if (path.basename(parent) === "worktrees" && path.basename(path.dirname(parent)) === ".agora") {
+      addDir(path.dirname(path.dirname(parent)));
+    }
+    const dotAgora = path.join(current, ".agora");
+    if (!homeDirs.has(normalizeForCompare(current))
+        && (fs.existsSync(path.join(dotAgora, "config.json"))
+            || fs.existsSync(path.join(dotAgora, "threads"))
+            || fs.existsSync(path.join(dotAgora, "worktrees")))) {
+      addDir(current);
+    }
+    if (parent === current || !base) break;
+    current = parent;
+  }
+}
+
+function collectExcludedRoots(...extraDirs) {
+  const dirs = new Set();
+  const addDir = (dir) => {
+    if (!dir) return;
+    const abs = path.resolve(dir);
+    dirs.add(abs);
+    dirs.add(path.join(abs, ".agora", "worktrees"));
+    const real = resolveRealPath(abs);
+    if (real) {
+      dirs.add(real);
+      dirs.add(path.join(real, ".agora", "worktrees"));
+    }
+  };
+  if (typeof process.cwd === "function") addEnclosingWorkspaceRoots(process.cwd(), addDir);
+  for (const folder of vscode.workspace.workspaceFolders || []) {
+    if (folder?.uri?.scheme === "file" && folder.uri.fsPath) addDir(folder.uri.fsPath);
+  }
+  for (const envName of ["AGORA_WORKSPACE", "AGORA_WORKTREE", "AGORA_CONTROL_ROOT"]) {
+    if (process.env[envName]) addDir(process.env[envName]);
+  }
+  for (const dir of extraDirs) addDir(dir);
+  const all = [];
+  for (const d of dirs) {
+    all.push(d);
+    const real = resolveRealPath(d);
+    if (real && !dirs.has(real)) all.push(real);
+  }
+  return all;
+}
+
+function hasExecutableInExcludedRoots(name, extraExcludedDirs = []) {
+  const roots = collectExcludedRoots(...extraExcludedDirs);
+  const exactDirs = collectExactExcludedDirs();
+  const exts = executableExtensions();
+  for (const dir of new Set([...roots, ...exactDirs])) {
     for (const ext of exts) {
-      const file = path.join(dir, name + ext);
-      if (fs.existsSync(file)) return file;
+      const candidate = path.join(dir, name + ext);
+      const real = isExecutableFile(candidate);
+      if (real && (isUnderAny(real, roots) || isSameDirAny(path.dirname(real), exactDirs)
+          || isUnderAny(candidate, roots) || isSameDirAny(path.dirname(candidate), exactDirs))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function resolveTrustedExecutable(name, extraExcludedDirs = []) {
+  const roots = collectExcludedRoots(...extraExcludedDirs);
+  const exactDirs = collectExactExcludedDirs();
+  const exts = executableExtensions();
+  const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") || "PATH";
+  for (const dir of (process.env[pathKey] || "").split(path.delimiter).filter(Boolean)) {
+    if (!path.isAbsolute(dir) || isUnderAny(dir, roots) || isSameDirAny(dir, exactDirs)) continue;
+    const realDir = resolveRealPath(dir);
+    if (!realDir || isUnderAny(realDir, roots) || isSameDirAny(realDir, exactDirs)) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, name + ext);
+      if (isUnderAny(candidate, roots) || isSameDirAny(path.dirname(candidate), exactDirs)) continue;
+      const real = isExecutableFile(candidate);
+      if (!real || isUnderAny(real, roots) || isSameDirAny(path.dirname(real), exactDirs)) continue;
+      return real;
     }
   }
   return undefined;
+}
+
+function findOnPath(name, extraExcludedDirs = []) {
+  return resolveTrustedExecutable(name, extraExcludedDirs);
 }
 
 /** 執行 Agora 的方式，依序：設定 agora.root → PATH 上的 agora 指令（pip install -e）→ 擴充套件內建的核心 */
@@ -112,7 +273,15 @@ function runAgora(args, { input, token, onProgress, log = true, captureOutput = 
   if (!ws) {
     return Promise.reject(new AgoraError("請先開啟一個資料夾。"));
   }
-  const cmd = agora.cmd;
+  let cmd = agora.cmd;
+  if (!path.isAbsolute(cmd)) {
+    const resolved = resolveTrustedExecutable(cmd, [ws]);
+    if (resolved) {
+      cmd = resolved;
+    } else if (!agora.python || hasExecutableInExcludedRoots(cmd, [ws])) {
+      return Promise.reject(new AgoraError(`找不到可用的 ${cmd} 執行檔（已排除工作區與 .agora/worktrees）。`));
+    }
+  }
   const fullArgs = [...agora.prefix, "--workspace", ws, ...args];
   if (log) {
     output.appendLine(`$ agora ${args.join(" ")}`);
@@ -701,9 +870,13 @@ class BaselineProvider {
     const q = new URLSearchParams(uri.query);
     if (q.get("empty")) return "";
     const ws = workspaceRoot();
+    const gitExe = resolveTrustedExecutable("git", ws ? [ws] : []);
+    if (!gitExe) {
+      return Promise.reject(new Error(`找不到可用的 git 執行檔（已排除工作區與 .agora/worktrees），無法讀取分派基準中的 ${q.get("path")}`));
+    }
     return new Promise((resolve, reject) => {
       // sha:./路徑 以工作區（git 的 cwd）為準，工作區是 repo 子資料夾時也正確
-      cp.execFile("git", ["show", `${q.get("sha")}:./${q.get("path")}`], { cwd: ws, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
+      cp.execFile(gitExe, ["show", `${q.get("sha")}:./${q.get("path")}`], { cwd: ws, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
         (err, stdout, stderr) => (err
           ? reject(new Error(`無法讀取分派基準中的 ${q.get("path")}：${(stderr || err.message).trim()}`))
           : resolve(stdout)));
@@ -1738,4 +1911,14 @@ function activate(context) {
 
 function deactivate() {}
 
-module.exports = { activate, deactivate };
+module.exports = {
+  activate,
+  deactivate,
+  findOnPath,
+  resolveTrustedExecutable,
+  collectExcludedRoots,
+  collectExactExcludedDirs,
+  agoraCommand,
+  runAgora,
+  BaselineProvider,
+};

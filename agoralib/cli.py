@@ -41,7 +41,7 @@ from agoralib import __version__, bridge, checkqueue, checksummary, commitdoc, c
 from agoralib import baseline as failure_baseline
 from agoralib import executables
 from agoralib.parties import (AGORA_ROOT as AGORA_ROOT_DIR, AI_PARTIES, CALLERS, HUMAN, NAMES,
-                              LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical, redact,
+                              LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical, find_agora, redact,
                               STREAM_INTERRUPTED, no_space_path, quote_path, AGY_SUBAGENT_TOOLS)
 
 TIMEOUT = int(os.getenv("AGORA_TIMEOUT", "600"))
@@ -4680,7 +4680,8 @@ def cmd_quota(ws: Workspace, args):
     if args.unblock:
         quota.main(["--unblock", canonical(args.unblock)])
         return
-    quota.main([f for f, on in (("--refresh", args.refresh), ("--json", args.json)) if on])
+    workspace = ws.root if getattr(ws, "root", None) else None
+    quota.main([f for f, on in (("--refresh", args.refresh), ("--json", args.json)) if on], workspace=workspace)
 
 
 def core_info() -> dict:
@@ -5198,7 +5199,7 @@ def _is_agora_hook_group(group) -> bool:
     return any(_is_agora_hook_command(cmd) for cmd in _all_commands(group))
 
 
-def install_plan() -> dict:
+def install_plan(workspace: Optional[Path] = None) -> dict:
     """install 要寫入的指令：
     - hook（Codex）與 agy_hook（Antigravity）：寫進可能納入版控的 .codex/hooks.json、.agents/hooks.json，
       使用跨機器一致的單行指令，沿 AGORA_CONTROL_ROOT／cwd／上層目錄尋找 .agora/hook.py，找不到時 exit 0 靜默略過。
@@ -5211,7 +5212,7 @@ def install_plan() -> dict:
             "hook": CODEX_HOOK_CMD,
             "agy_hook": AGY_HOOK_CMD,
             "claude_hook": f"python {quote_path(hook_file.as_posix())}",
-            "cmd": "agora" if agora_cmd() == "agora" or shutil.which("agora") else legacy}
+            "cmd": "agora" if agora_cmd() == "agora" or find_agora(workspace=workspace) else legacy}
 
 
 def plan_for_root(plan: dict, root: Path) -> dict:
@@ -5311,7 +5312,7 @@ def install_status(ws: Workspace) -> dict:
     標記殘缺時另列在 manual（install 不會動它，要人工處理）。
     不論是否勾選都要裝：使用者可能在沒被勾選的 AI 對話框下指令，由它轉達給被勾選的 AI（見 routing.py）。
     只有 .agora/config.json（例如在面板調整過設定）不算安裝。"""
-    plan = install_plan()
+    plan = install_plan(ws.root)
     roots = installed_roots(ws)
     others = [r for r in roots if not same_root(r, plan["root"])]
     # 另一份 Agora（不同位置）安裝的：用目前的範本、換成它的位置來比對；內容一致只算「安裝來源不同」，不算舊版。
@@ -5413,7 +5414,7 @@ def cmd_install(ws: Workspace, args):
             print("執行 agora install 安裝或更新。")
         return
     guard_nested()   # 被 Agora 呼叫的 AI（接手方）不能改 hook 與說明檔
-    plan = install_plan()
+    plan = install_plan(ws.root)
     root, hook, legacy, cmd = plan["root"], plan["hook"], plan["legacy"], plan["cmd"]
     done = []
     changed: List[Path] = []   # 這次實際改寫的檔案

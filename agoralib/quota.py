@@ -26,9 +26,9 @@ from pathlib import Path
 
 # quota.py is also launched directly by refresh_in_background.
 if __package__:
-    from agoralib import sandbox
+    from agoralib import executables, sandbox
 else:
-    import sandbox
+    import executables, sandbox
 
 if sys.platform.startswith("win"):
     try:
@@ -112,9 +112,27 @@ def _read_json(path: Path) -> dict | None:
         return None
 
 
-def find_claude() -> str:
-    if os.getenv("CLAUDE_PATH"):
-        return os.environ["CLAUDE_PATH"]
+def _cli_excluded_roots(workspace=None) -> tuple[Path, ...]:
+    dirs = (Path(workspace),) if workspace is not None else ()
+    return executables.excluded_roots(*dirs)
+
+
+def _resolve_cli(name: str, env_var: str, candidates: list[Path], workspace=None) -> str:
+    excluded = _cli_excluded_roots(workspace)
+    override = os.environ.get(env_var)
+    if override:
+        return str(executables.resolve_configured_executable(override, excluded, env_name=env_var))
+    for candidate in candidates:
+        resolved = executables.resolve_executable(candidate, excluded)
+        if resolved is not None:
+            return str(resolved)
+    found = executables.resolve_trusted_executable(name, excluded)
+    if found is not None:
+        return str(found)
+    raise FileNotFoundError(f"找不到 {name} CLI（已排除工作區與受控目錄）")
+
+
+def find_claude(workspace=None) -> str:
     target_name = "claude.exe" if sys.platform.startswith("win") else "claude"
     ext_dir = Path.home() / ".vscode" / "extensions"
     candidates = [p for p in ext_dir.glob("anthropic.claude-code-*/resources/native-binary/*") if p.name == target_name]
@@ -123,9 +141,8 @@ def find_claude() -> str:
         m = re.search(r"claude-code-([\d.]+)", str(p))
         return tuple(int(x) for x in m.group(1).split(".")) if m else ()
 
-    if candidates:
-        return str(max(candidates, key=version))
-    return shutil.which("claude") or "claude"
+    candidates.sort(key=version, reverse=True)
+    return _resolve_cli("claude", "CLAUDE_PATH", candidates, workspace=workspace)
 
 
 # ───────────────────────── Claude ─────────────────────────
@@ -148,15 +165,24 @@ def write_claude_snapshot(windows: dict, source: str) -> bool:
     return True
 
 
-def probe_claude(timeout: int = 90) -> bool:
+_LAST_CLAUDE_ERROR: str | None = None
+
+
+def probe_claude(timeout: int = 90, workspace=None) -> bool:
     """用 Haiku 發一個不帶工具的極短請求，從 rate_limit_event 取得用量"""
+    global _LAST_CLAUDE_ERROR
+    _LAST_CLAUDE_ERROR = None
     if sandbox.network_restricted():
         return False
-    cmd = [find_claude(), "-p", "ok", "--model", "haiku", "--output-format", "stream-json", "--verbose",
-           "--tools", "", "--no-session-persistence", "--settings", '{"disableAllHooks": true}']
     try:
+        claude_bin = find_claude(workspace=workspace) if workspace is not None else find_claude()
+        cmd = [claude_bin, "-p", "ok", "--model", "haiku", "--output-format", "stream-json",
+               "--verbose", "--tools", "", "--no-session-persistence", "--settings", '{"disableAllHooks": true}']
         proc = subprocess.run(cmd, cwd=AGORA_HOME, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout, env={**os.environ, PROBE_ENV: "1"}, **NO_WINDOW)
+    except FileNotFoundError as exc:
+        _LAST_CLAUDE_ERROR = str(exc) or "找不到 claude CLI"
+        return False
     except Exception:
         return False
     for line in proc.stdout.splitlines():
@@ -211,9 +237,7 @@ CODEX_SESSIONS = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex") / "sess
 CODEX_SNAPSHOT = AGORA_HOME / "codex_quota.json"
 
 
-def find_codex() -> str:
-    if os.getenv("CODEX_PATH"):
-        return os.environ["CODEX_PATH"]
+def find_codex(workspace=None) -> str:
     target_name = "codex.exe" if sys.platform.startswith("win") else "codex"
     ext_dir = Path.home() / ".vscode" / "extensions"
     candidates = [p for p in ext_dir.glob("openai.chatgpt-*/bin/*/codex*") if p.name == target_name]
@@ -222,9 +246,8 @@ def find_codex() -> str:
         m = re.search(r"chatgpt-([\d.]+)", str(p))
         return tuple(int(x) for x in m.group(1).split(".") if x.isdigit()) if m else ()
 
-    if candidates:
-        return str(max(candidates, key=version))
-    return shutil.which("codex") or "codex"
+    candidates.sort(key=version, reverse=True)
+    return _resolve_cli("codex", "CODEX_PATH", candidates, workspace=workspace)
 
 
 def _codex_limits_from_file(path: Path) -> dict | None:
@@ -447,14 +470,15 @@ def _configured_agy_model() -> str | None:
     return None
 
 
-def query_antigravity() -> dict | None:
+def query_antigravity(workspace=None) -> dict | None:
     """以 agy usage 查詢雙視窗額度。"""
     global _LAST_AGY_ERROR
     _LAST_AGY_ERROR = None
     if sandbox.network_restricted() or os.getenv("AGORA_INVOKED"):
         return None
     try:
-        proc = subprocess.run([find_agy(), "usage", "--json"], capture_output=True, text=True,
+        agy_bin = find_agy(workspace=workspace) if workspace is not None else find_agy()
+        proc = subprocess.run([agy_bin, "usage", "--json"], capture_output=True, text=True,
                               encoding="utf-8", timeout=20, stdin=subprocess.DEVNULL, **NO_WINDOW)
         if proc.returncode:
             _LAST_AGY_ERROR = f"agy usage 失敗（exit {proc.returncode}）"
@@ -462,6 +486,8 @@ def query_antigravity() -> dict | None:
         pools = _parse_agy_pools(json.loads(proc.stdout))
     except subprocess.TimeoutExpired:
         _LAST_AGY_ERROR = "agy usage 逾時"
+    except FileNotFoundError as exc:
+        _LAST_AGY_ERROR = str(exc) or "找不到 agy CLI"
     except OSError:
         _LAST_AGY_ERROR = "無法執行 agy usage"
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
@@ -471,14 +497,10 @@ def query_antigravity() -> dict | None:
     return None
 
 
-def find_agy() -> str:
-    if os.getenv("AGY_PATH"):
-        return os.environ["AGY_PATH"]
+def find_agy(workspace=None) -> str:
     name = "agy.exe" if sys.platform.startswith("win") else "agy"
     default = Path.home() / ".gemini" / "bin" / name
-    if default.exists():
-        return str(default)
-    return shutil.which("agy") or str(default)
+    return _resolve_cli("agy", "AGY_PATH", [default], workspace=workspace)
 
 
 def _agy_pool_usage(usage: dict, key: str, *, for_dispatch: bool = False) -> dict:
@@ -530,7 +552,7 @@ def _record_agy_error(error: str) -> None:
     _try_write_json(AGY_CACHE, cache)
 
 
-def refresh(force: bool = False, min_interval: int = 60) -> None:
+def refresh(force: bool = False, min_interval: int = 60, workspace=None) -> None:
     """重新查詢兩方並寫入快取；多個呼叫者同時觸發時只跑一次"""
     if sandbox.network_restricted():
         return
@@ -542,13 +564,16 @@ def refresh(force: bool = False, min_interval: int = 60) -> None:
         REFRESH_LOCK.write_text(str(os.getpid()))
     except OSError:
         return
-    agy = query_antigravity()
+    agy = query_antigravity(workspace=workspace) if workspace is not None else query_antigravity()
     if agy:
         _try_write_json(AGY_CACHE, agy)
     elif _LAST_AGY_ERROR:
         _record_agy_error(_LAST_AGY_ERROR)
     update_codex_snapshot_from_session()
-    probe_claude()
+    if workspace is not None:
+        probe_claude(workspace=workspace)
+    else:
+        probe_claude()
 
 
 def is_stale(usage: dict | None, max_age: int) -> bool:
@@ -713,7 +738,7 @@ def all_usage() -> dict:
     return {p: usage(p) for p in USAGE}
 
 
-def main(argv=None):
+def main(argv=None, workspace=None):
     argv = sys.argv[1:] if argv is None else argv
     if "--unblock" in argv:
         party = argv[argv.index("--unblock") + 1] if argv.index("--unblock") + 1 < len(argv) else ""
@@ -723,13 +748,13 @@ def main(argv=None):
         return
     refreshed = False
     if "--refresh" in argv:
-        refresh(force=True)
+        refresh(force=True, workspace=workspace) if workspace is not None else refresh(force=True)
         refreshed = True
         if "--quiet" in argv:
             return
     usages = all_usage()
     if "--refresh" not in argv and any(is_stale(usages[p], 600) for p in ("claude", "antigravity")):
-        refresh(force=True)
+        refresh(force=True, workspace=workspace) if workspace is not None else refresh(force=True)
         refreshed = True
         usages = all_usage()
     if "--json" in argv:
@@ -739,6 +764,8 @@ def main(argv=None):
         print(describe(LABELS[party], u))
         if party == "antigravity" and refreshed and _LAST_AGY_ERROR:
             print(f"  （更新失敗：{_LAST_AGY_ERROR}）")
+        if party == "claude" and refreshed and _LAST_CLAUDE_ERROR:
+            print(f"  （更新失敗：{_LAST_CLAUDE_ERROR}）")
         if party != "antigravity" and u and u.get("windows") and len(u["windows"]) > 1:
             details = "、".join(f"{w.get('full_label') or w['label']} 剩 {w['remaining_pct']:.0f}%（{fmt_time(w.get('resets_at'))} 重置）"
                                for w in u["windows"].values())
