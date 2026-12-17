@@ -4830,13 +4830,20 @@ def cmd_stop(ws: Workspace, args):
     if not job:
         print("此討論串沒有進行中的討論。分派的工作請用 recall。")
         return
-    if job.get("pid"):
-        jobs.kill_tree(job["pid"])
+    pid = job.get("pid")
+    killed = True
+    if pid:
+        if jobs.pid_matches(pid, job.get("pid_started")):
+            jobs.kill_tree(pid)
+        else:
+            killed = False
+            print(f"⚠️ 無法確認 PID {pid} 的程序身分（可能已結束或被重用），未強制終止程序，僅更新紀錄為已停止。", file=sys.stderr)
     jobs.update(thread, status="stopped", current=None, finished=now_str())
     (thread / ".lock").unlink(missing_ok=True)
     live_path(thread, "discussion").unlink(missing_ok=True)   # 被終止的程序來不及清掉進行中的內容
     current = job.get("current")
-    add_system_note(thread, "⏹ 已停止背景討論" + (f"（當時在等 {NAMES[current]} 回覆，未完成的回覆不寫入逐字稿）" if current else "") + "。")
+    note_suffix = "（未確認 PID 身分，僅更新紀錄）" if not killed else ""
+    add_system_note(thread, "⏹ 已停止背景討論" + (f"（當時在等 {NAMES[current]} 回覆，未完成的回覆不寫入逐字稿）" if current else "") + note_suffix + "。")
     print("已停止。")
 
 
