@@ -1478,9 +1478,7 @@ def _commit_checked(meta, target, tree, message, can_commit, *, acceptance=None)
         trailers.append(f"Agora-Doc-Exempt: {meta['doc_exemption']['reason']}")
     if acceptance:
         trailers.append(f"Agora-Accepted-By: {acceptance['by']}")
-    # Keep the format declaration in the final trailer paragraph.
-    separator = "\n" if re.search(r"(?m)^Agora-Doc: (?:behavior|docs-only)$", message) else "\n\n"
-    body = message + separator + "\n".join(trailers) + "\n"
+    body = commitdoc.append_trailers(message, trailers)
     identity_mode = config.github_identity_setting(meta.get("github_identity"))
     commit_env = None
     if identity_mode == "app":

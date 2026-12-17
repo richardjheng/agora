@@ -28,6 +28,12 @@ PYTEST_SUMMARY = re.compile(
     r"(?:, \d+ (?:passed|failed|skipped|errors?|deselected|xfailed|xpassed|warnings?))*"
     r"(?: in \d+(?:\.\d+)?s(?: \(\d+:\d+:\d+\))?)?"
 )
+TRAILER_LINE = re.compile(r"[\w-]+:\s*.*")
+ISSUE_REFERENCE = re.compile(
+    r"(?:fix(?:es|ed)?|clos(?:e|es|ed)|resolv(?:e|es|ed)|refs?|see|part[ \t]+of)"
+    r"[ \t]+(?:[a-z0-9-]+/[a-z0-9_.-]+)?#[0-9]+[ \t]*",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 def template(rules):
@@ -58,23 +64,59 @@ def _substantive(value):
     return any(line and not EMPTY.fullmatch(line) for line in lines)
 
 
+def _issue_start(lines, end):
+    while end > 1 and ISSUE_REFERENCE.fullmatch(lines[end - 1]):
+        end -= 1
+    return end
+
+
+def _trailer_block(lines):
+    """Return the starts of the issue references and trailers in the final block."""
+    trailer_start = len(lines)
+    while trailer_start > 1 and TRAILER_LINE.fullmatch(lines[trailer_start - 1]):
+        trailer_start -= 1
+    if trailer_start < len(lines):
+        issue_start = _issue_start(lines, trailer_start)
+        if issue_start == 1 or not lines[issue_start - 1].strip():
+            return issue_start, trailer_start
+    return len(lines), len(lines)
+
+
+def append_trailers(message, trailers):
+    """Append trailers, separating any preceding issue references for Git."""
+    message = message.rstrip()
+    lines = message.splitlines()
+    issue_start, trailer_start = _trailer_block(lines)
+    if issue_start < trailer_start:
+        original_lines = message.splitlines(keepends=True)
+        prefix = "".join(original_lines[:trailer_start])
+        newline = "\r\n" if prefix.endswith("\r\n") else "\n"
+        message = prefix + newline + "".join(original_lines[trailer_start:])
+    separator = "\n" if trailer_start < len(lines) else "\n\n"
+    return message + separator + "\n".join(trailers) + "\n"
+
+
 def parse(message):
     """Parse summary, sections (why/evidence/boundaries), and Agora-Doc trailers."""
     lines = message.strip().splitlines()
     summary = lines[0].strip() if lines else ""
-    body = lines[1:]
-    trailers = []
-    trailer_start = len(body)
-    while trailer_start and re.fullmatch(r"[\w-]+:\s*.*", body[trailer_start - 1]):
-        trailer_start -= 1
-    if trailer_start == 0 or not body[trailer_start - 1].strip():
-        trailers = [line.split(":", 1)[1].strip() for line in body[trailer_start:]
-                    if line.startswith("Agora-Doc:")]
-        body = body[:trailer_start]
+    issue_start, trailer_start = _trailer_block(lines)
+    trailers = [line.split(":", 1)[1].strip() for line in lines[trailer_start:]
+                if line.startswith("Agora-Doc:")]
+    references = lines[issue_start:trailer_start]
+    if issue_start == trailer_start < len(lines):
+        # Finalize writes references as a separate paragraph. Recover them for merge.
+        ref_end = trailer_start
+        while ref_end > 1 and not lines[ref_end - 1].strip():
+            ref_end -= 1
+        ref_start = _issue_start(lines, ref_end)
+        if ref_start < ref_end and (ref_start == 1 or not lines[ref_start - 1].strip()):
+            issue_start = ref_start
+            references = lines[ref_start:ref_end]
     sections = {}
     duplicates = []
     current = None
-    for line in body:
+    for line in lines[1:issue_start]:
         match = re.fullmatch(r"##\s+(.+?)\s*", line)
         if match:
             current = HEADINGS.get(match[1].casefold())
@@ -94,6 +136,7 @@ def parse(message):
         "sections": parsed_sections,
         "duplicates": duplicates,
         "doc_trailers": trailers,
+        "issue_references": references,
     }
 
 
@@ -105,7 +148,10 @@ def check(message, paths, rules):
     defects = []
     kind = trailers[0] if len(trailers) == 1 else None
     if kind not in ("behavior", "docs-only"):
-        defects.append({"field": "Agora-Doc", "reason": "需要唯一的 behavior 或 docs-only trailer"})
+        reason = "需要唯一的 behavior 或 docs-only trailer"
+        if not trailers and any(line.lstrip().startswith("Agora-Doc:") for line in message.splitlines()):
+            reason = "Agora-Doc 需位於訊息末尾的 trailer 區塊。請將它放在最後一段，並在 trailer 區塊上方空一行。"
+        defects.append({"field": "Agora-Doc", "reason": reason})
     if not _substantive(summary) or PLACEHOLDER.search(summary) or summary.startswith("#"):
         defects.append({"field": "summary", "reason": "缺少一行實質摘要"})
     for field in parsed["duplicates"]:
