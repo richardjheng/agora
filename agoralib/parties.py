@@ -23,7 +23,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
 
-from agoralib import quota, sandbox
+from agoralib import executables, quota, sandbox
 from agoralib.quota import find_agy
 
 AGORA_ROOT = Path(__file__).resolve().parents[1]
@@ -149,13 +149,18 @@ def _installed_here(exe: Path) -> bool:
 _CMD = None
 
 
+def find_agora(workspace: Optional[Path] = None) -> Optional[Path]:
+    dirs = (workspace,) if workspace is not None else ()
+    return executables.resolve_trusted_executable("agora", executables.excluded_roots(*dirs))
+
+
 def agora_cmd() -> str:
     """給 AI 執行的 Agora 指令（Antigravity 的權限是完整比對，所以要固定）：
     已用 pip install -e 安裝、指向這份程式時為 agora，否則為 python <路徑>/agora.py"""
     global _CMD
     if _CMD is None:
-        exe = shutil.which("agora")
-        _CMD = "agora" if exe and _installed_here(Path(exe)) else LEGACY_CMD
+        exe = find_agora()
+        _CMD = "agora" if exe and _installed_here(exe) else LEGACY_CMD
     return _CMD
 
 
@@ -554,10 +559,15 @@ def _run(cmd: list, workspace: Path, stdin_text: Optional[str], timeout: int,
     env.pop(LOCKED_ENV, None)    # 只有接手工作時由呼叫端明確帶入
     env.update(extra_env or {})
     env[NESTED_ENV] = "1"
+    if not cmd or not cmd[0]:
+        raise CallError("找不到要執行的 CLI 指令")
     started = time.monotonic()
-    proc = subprocess.Popen(cmd, cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env,
-                            **quota.NO_WINDOW)
+    try:
+        proc = subprocess.Popen(cmd, cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env,
+                                **quota.NO_WINDOW)
+    except FileNotFoundError as exc:
+        raise CallError(f"找不到 CLI 執行檔：{cmd[0]}（{exc}）") from exc
     import queue
     from agoralib.jobs import kill_tree
 
@@ -1003,7 +1013,11 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
             overflow = scratch / f"long_message_{os.getpid()}.md"
             overflow.write_text(prompt, encoding="utf-8")
             prompt = f"這則訊息較長，完整內容在 {overflow}，請先讀取該檔再照內容回覆。"
-        cmd = [find_agy(), "-p", prompt, "--output-format", "stream-json", "--print-timeout", f"{timeout}s"]
+        try:
+            agy_exe = find_agy(workspace=workspace)
+        except FileNotFoundError as exc:
+            raise CallError(f"無法執行 Antigravity：{exc}", session_id=session_id, kind="missing_cli") from exc
+        cmd = [agy_exe, "-p", prompt, "--output-format", "stream-json", "--print-timeout", f"{timeout}s"]
         add_dirs = []
         if work and opts.get("control_dir"):
             add_dirs.append(opts["control_dir"])
@@ -1109,7 +1123,11 @@ def call_claude(prompt: str, session_id: Optional[str], opts: dict, work: bool, 
     stats = _CallStats(opts, "claude", resumed=bool(session_id))
     if session_id:
         stats.data["session_id"] = session_id
-    cmd = [quota.find_claude(), "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+    try:
+        claude_exe = quota.find_claude(workspace=workspace)
+    except FileNotFoundError as exc:
+        raise CallError(f"無法執行 Claude Code：{exc}", session_id=session_id, kind="missing_cli") from exc
+    cmd = [claude_exe, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
     if work and opts.get("control_dir"):
         cmd += ["--add-dir", opts["control_dir"]]
     if work:
@@ -1184,7 +1202,11 @@ def call_codex(prompt: str, session_id: Optional[str], opts: dict, work: bool, w
         stats.data["session_id"] = session_id
     # 討論與總結一律唯讀；工作模式預設只能寫工作區（Codex 沙箱），可由專案設定改為其他模式
     sandbox_mode = (opts.get("sandbox") or "workspace-write") if work else "read-only"
-    cmd = [quota.find_codex(), "exec", "--json", "-s", sandbox_mode, "-C", str(workspace), "--skip-git-repo-check"]
+    try:
+        codex_exe = quota.find_codex(workspace=workspace)
+    except FileNotFoundError as exc:
+        raise CallError(f"無法執行 Codex：{exc}", session_id=session_id, kind="missing_cli") from exc
+    cmd = [codex_exe, "exec", "--json", "-s", sandbox_mode, "-C", str(workspace), "--skip-git-repo-check"]
     if work and sandbox_mode == "workspace-write":
         # 專案設定的額外可寫目錄；不存在的略過，不替使用者建立
         for extra in opts.get("add_dirs") or []:

@@ -1730,7 +1730,7 @@ class TestInstall(unittest.TestCase):
             shutil.copytree(cli.AGORA_ROOT_DIR / "skills", custom_root / "skills")
             (custom_root / "agoralib").mkdir()
             with patch.object(Path, "home", return_value=Path(home)), patch.object(cli, "AGORA_ROOT_DIR", custom_root), \
-                    patch.object(parties, "_CMD", parties.LEGACY_CMD), patch.object(cli.shutil, "which", return_value=None):
+                    patch.object(parties, "_CMD", parties.LEGACY_CMD), patch.object(cli, "find_agora", return_value=None):
                 cli.cmd_install(cli.Workspace(Path(tmp)), None)
             quoted = f'python "{custom_root.as_posix()}/agora.py"'
             skill = (Path(tmp) / ".claude" / "skills" / "agora" / "SKILL.md").read_text(encoding="utf-8")
@@ -1805,11 +1805,11 @@ class TestInstall(unittest.TestCase):
     def test_skill_command_is_stable(self):
         """PATH 上有 agora 就固定寫 agora（不論由哪一份 Agora 執行 install）；沒有時寫完整路徑"""
         with patch.object(parties, "_CMD", parties.LEGACY_CMD):
-            with patch.object(cli.shutil, "which", return_value="C:/x/agora.exe"):
+            with patch.object(cli, "find_agora", return_value=Path("C:/x/agora.exe")):
                 plan = cli.install_plan()
                 self.assertEqual(plan["cmd"], "agora")
                 self.assertIn("agora new", cli.render_template(plan, "agents", "agora", "SKILL.md"))
-            with patch.object(cli.shutil, "which", return_value=None):
+            with patch.object(cli, "find_agora", return_value=None):
                 plan = cli.install_plan()
                 self.assertEqual(plan["cmd"], plan["legacy"])
                 self.assertIn(f"{plan['legacy']} new", cli.render_template(plan, "agents", "agora", "SKILL.md"))
@@ -2300,20 +2300,38 @@ class TestRelayStatus(unittest.TestCase):
 
 
 class TestCliResolvers(unittest.TestCase):
+    @staticmethod
+    def _make_override(directory: Path, name: str) -> Path:
+        path = directory / (f"{name}.cmd" if os.name == "nt" else name)
+        path.write_text("#!/bin/sh\nexit 0\n" if os.name != "nt" else "@echo off\n", encoding="ascii")
+        if os.name != "nt":
+            path.chmod(0o755)
+        return path
+
     def test_find_codex_env_override(self):
-        with patch.dict(os.environ, {"CODEX_PATH": "/custom/codex"}):
-            self.assertEqual(quota.find_codex(), "/custom/codex")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = self._make_override(Path(tmp), "codex")
+            with patch.dict(os.environ, {"CODEX_PATH": str(exe)}):
+                self.assertEqual(Path(quota.find_codex()), exe.resolve())
+        with patch.dict(os.environ, {"CODEX_PATH": "relative/codex"}):
+            with self.assertRaises(FileNotFoundError):
+                quota.find_codex()
 
     def test_find_claude_env_override(self):
-        with patch.dict(os.environ, {"CLAUDE_PATH": "/custom/claude"}):
-            self.assertEqual(quota.find_claude(), "/custom/claude")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = self._make_override(Path(tmp), "claude")
+            with patch.dict(os.environ, {"CLAUDE_PATH": str(exe)}):
+                self.assertEqual(Path(quota.find_claude()), exe.resolve())
+        with patch.dict(os.environ, {"CLAUDE_PATH": "relative/claude"}):
+            with self.assertRaises(FileNotFoundError):
+                quota.find_claude()
 
     def test_agora_cmd_falls_back_to_script_path(self):
         from agoralib import parties
-        with patch.object(parties, "_CMD", None), patch.object(parties.shutil, "which", return_value=None):
+        with patch.object(parties, "_CMD", None), patch.object(parties, "find_agora", return_value=None):
             self.assertEqual(parties.agora_cmd(), parties.LEGACY_CMD)
         with patch.object(parties, "_CMD", None), \
-                patch.object(parties.shutil, "which", return_value=str(Path(tempfile.gettempdir()) / "agora.exe")):
+                patch.object(parties, "find_agora", return_value=Path(tempfile.gettempdir()) / "agora.exe"):
             self.assertEqual(parties.agora_cmd(), parties.LEGACY_CMD)   # 不在目前 Python 的 Scripts 底下
 
     def test_agora_cmd_requires_editable_install_of_this_copy(self):
@@ -2338,8 +2356,13 @@ class TestCliResolvers(unittest.TestCase):
 
     def test_find_agy_env_override(self):
         from agoralib import parties
-        with patch.dict(os.environ, {"AGY_PATH": "/custom/agy"}):
-            self.assertEqual(parties.find_agy(), "/custom/agy")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = self._make_override(Path(tmp), "agy")
+            with patch.dict(os.environ, {"AGY_PATH": str(exe)}):
+                self.assertEqual(Path(parties.find_agy()), exe.resolve())
+        with patch.dict(os.environ, {"AGY_PATH": "relative/agy"}):
+            with self.assertRaises(FileNotFoundError):
+                parties.find_agy()
 
 
 class TestLock(unittest.TestCase):
