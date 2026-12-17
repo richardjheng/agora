@@ -305,7 +305,11 @@ class TestFindOpensslAndJwt(GhAppTestBase):
         git_bin = git_root / "cmd" / "git.exe"
         git_bin.parent.mkdir()
         git_bin.touch()
-        git_env = {"PATH": str(git_bin.parent), "PATHEXT": ".exe"}
+        control = self.base / "control"
+        target = control / ".agora" / "worktrees" / "target"
+        target.mkdir(parents=True)
+        (control / "git.exe").touch()
+        git_env = {"PATH": os.pathsep.join([str(control), str(git_bin.parent)]), "PATHEXT": ".exe"}
 
         fake_git = subprocess.CompletedProcess(
             [str(git_bin), "--exec-path"], 0, stdout=str(exec_path) + "\n", stderr=""
@@ -313,7 +317,7 @@ class TestFindOpensslAndJwt(GhAppTestBase):
         with patch.object(sys, "platform", "win32"), \
                 patch.dict(os.environ, git_env, clear=True), \
                 patch.object(subprocess, "run", return_value=fake_git) as run_mock:
-            found = ghapp.find_openssl()
+            found = ghapp.find_openssl(workspace=target)
         self.assertEqual(found, str(usr_openssl.resolve()))
         run_mock.assert_called_once()
         self.assertEqual(run_mock.call_args.args[0], [str(git_bin.resolve()), "--exec-path"])
@@ -326,7 +330,7 @@ class TestFindOpensslAndJwt(GhAppTestBase):
         with patch.object(sys, "platform", "win32"), \
                 patch.dict(os.environ, git_env, clear=True), \
                 patch.object(subprocess, "run", return_value=fake_git):
-            found = ghapp.find_openssl()
+            found = ghapp.find_openssl(workspace=target)
         self.assertEqual(found, str(mingw_openssl.resolve()))
 
         # git --exec-path 失敗時，查 ProgramFiles 下的 Git

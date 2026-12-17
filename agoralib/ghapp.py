@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple, Union
 
-from agoralib import parties, quota
+from agoralib import executables, parties, quota
 
 CONFIG_ENV = "AGORA_GITHUB_APP_CONFIG"
 DEFAULT_CONFIG_FILENAME = "github-app.json"
@@ -100,23 +100,6 @@ def config_path(path: Optional[Union[str, Path]] = None) -> Path:
     return Path.home() / ".agora" / DEFAULT_CONFIG_FILENAME
 
 
-def _is_within(child: Path, parent: Path) -> bool:
-    """檢查 child 是否位於 parent 內（同時比對字面路徑與真實路徑，防 symlink 繞過）。"""
-    checks = (
-        (os.path.abspath(os.fspath(child)), os.path.abspath(os.fspath(parent))),
-        (os.path.realpath(os.fspath(child)), os.path.realpath(os.fspath(parent))),
-    )
-    for c_path, p_path in checks:
-        try:
-            c_norm = os.path.normcase(c_path)
-            p_norm = os.path.normcase(p_path)
-            if os.path.commonpath([c_norm, p_norm]) == p_norm:
-                return True
-        except ValueError:
-            continue
-    return False
-
-
 def validate_private_key_path(
     raw_path: Union[str, Path],
     *,
@@ -141,7 +124,7 @@ def validate_private_key_path(
 
     if workspace is not None:
         ws_path = Path(workspace)
-        if _is_within(key_path, ws_path):
+        if executables.is_within(key_path, ws_path):
             raise GhAppError("private_key_path 不可位於工作區內，請移至工作區外（例如 ~/.agora/github-app/）")
 
     try:
@@ -158,7 +141,7 @@ def validate_private_key_path(
     except OSError as exc:
         raise GhAppError(f"無法解析 private_key_path：{exc}") from exc
 
-    if workspace is not None and _is_within(resolved, Path(workspace)):
+    if workspace is not None and executables.is_within(resolved, Path(workspace)):
         raise GhAppError("private_key_path 解析後位於工作區內，請移至工作區外（例如 ~/.agora/github-app/）")
 
     return resolved
@@ -230,41 +213,9 @@ def load_config(
     return AppConfig(app_id=app_id, slug=slug, private_key_path=key_path)
 
 
-def _resolve_executable(candidate: Path, excluded_roots: Tuple[Path, ...]) -> Optional[Path]:
-    if not candidate.is_absolute():
-        return None
-    try:
-        if any(_is_within(candidate, root) for root in excluded_roots):
-            return None
-        resolved = candidate.resolve(strict=True)
-        if any(_is_within(resolved, root) for root in excluded_roots):
-            return None
-        if resolved.is_file() and (sys.platform.startswith("win") or os.access(resolved, os.X_OK)):
-            return resolved
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return None
-
-
-def _find_executable_on_path(name: str, excluded_roots: Tuple[Path, ...]) -> Optional[Path]:
-    extensions = [""]
-    if sys.platform.startswith("win"):
-        pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC"
-        extensions = [ext for ext in pathext.split(";") if ext]
-    for entry in os.environ.get("PATH", "").split(os.pathsep):
-        directory = Path(entry)
-        if not directory.is_absolute() or any(_is_within(directory, root) for root in excluded_roots):
-            continue
-        for extension in extensions:
-            resolved = _resolve_executable(directory / (name + extension), excluded_roots)
-            if resolved is not None:
-                return resolved
-    return None
-
-
 def _git_install_roots_from_exec_path(excluded_roots: Tuple[Path, ...]) -> List[Path]:
     """從 `git --exec-path` 推得 Windows Git 安裝根目錄候選清單。"""
-    git = _find_executable_on_path("git", excluded_roots)
+    git = executables.resolve_trusted_executable("git", executables.git_excluded_roots(*excluded_roots))
     if git is None:
         return []
     try:
@@ -335,13 +286,13 @@ def find_openssl(*, workspace: Optional[Union[str, Path]] = None) -> str:
     excluded_roots = (Path.cwd(),)
     if workspace is not None:
         excluded_roots += (Path(workspace),)
-    found = _find_executable_on_path("openssl", excluded_roots)
+    found = executables.resolve_trusted_executable("openssl", excluded_roots)
     if found is not None:
         return str(found)
 
     if sys.platform.startswith("win"):
         for candidate in _windows_openssl_candidates(excluded_roots):
-            resolved = _resolve_executable(candidate, excluded_roots)
+            resolved = executables.resolve_executable(candidate, excluded_roots)
             if resolved is not None:
                 return str(resolved)
 

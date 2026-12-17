@@ -545,10 +545,11 @@ def find_root(start: Path) -> Optional[Path]:
 
 def _git_root(start: Path) -> Optional[Path]:
     import subprocess
-    from agoralib import quota
+    from agoralib import executables, quota
+    git_executable = executables.git(start)
     try:
         top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            [git_executable, "rev-parse", "--show-toplevel"],
             cwd=start,
             capture_output=True,
             text=True,

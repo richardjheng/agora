@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from agoralib import __version__, baseline, checkqueue, commitdoc, completions, config, jobs, parties, quota, shares, worktree
+from agoralib import __version__, baseline, checkqueue, commitdoc, completions, config, executables, jobs, parties, quota, shares, worktree
 _check_summary = commitdoc.check_summary
 
 FAILED_TESTS_PREVIEW_LIMIT = 20
@@ -68,7 +68,7 @@ def _git_run(root: Path, *args: str) -> subprocess.CompletedProcess:
     if all(task_roots) and Path(root).resolve() in [Path(p).resolve() for p in task_roots]:
         env = worktree.git_environment(env, task_roots)
     return subprocess.run(
-        ["git", *args],
+        [executables.git(root), *args],
         cwd=root,
         capture_output=True,
         text=True,

@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from agoralib import checkqueue, checksummary, commitdoc, config, ghapp, jobs, parties, quota, snapshot
+from agoralib import checkqueue, checksummary, commitdoc, config, executables, ghapp, jobs, parties, quota, snapshot
 
 try:
     import tomllib
@@ -103,7 +103,7 @@ def git(root, *args, extra_env=None):
     task_roots = [env.get(CONTROL_ENV), env.get(WORK_ENV)]
     if all(task_roots) and Path(root).resolve() in [Path(p).resolve() for p in task_roots]:
         env = git_environment(env, task_roots)
-    proc = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
+    proc = subprocess.run([executables.git(root), *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=300, env=env, **quota.NO_WINDOW)
     if proc.returncode:
         raise WorktreeError(f"git {' '.join(args[:2])}: {(proc.stderr or proc.stdout).strip()[:500]}")
@@ -334,7 +334,7 @@ def _git_check_ignored(root: Path, paths: list) -> set:
     if not paths:
         return set()
     proc = subprocess.run(
-        ["git", "check-ignore", "--stdin", "-z"],
+        [executables.git(root), "check-ignore", "--stdin", "-z"],
         cwd=root,
         input="\0".join(paths) + "\0",
         capture_output=True,

@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from agoralib import consent, ghapp, parties, quota
+from agoralib import consent, executables, ghapp, parties, quota
 
 REMOTE_PARTIES_ENV = "AGORA_REMOTE_PARTIES_CONFIG"
 DEFAULT_REMOTE_PARTIES_FILENAME = "remote-parties.json"
@@ -380,7 +380,7 @@ def check_code_references(text: str, workspace: Path) -> Dict[str, Any]:
     for sha in shas:
         try:
             proc = subprocess.run(
-                ["git", "branch", "-r", "--contains", sha],
+                [executables.git(workspace), "branch", "-r", "--contains", sha],
                 cwd=workspace,
                 capture_output=True,
                 text=True,
@@ -403,7 +403,7 @@ def check_code_references(text: str, workspace: Path) -> Dict[str, Any]:
     dirty_lines: List[str] = []
     try:
         status_proc = subprocess.run(
-            ["git", "status", "--porcelain"],
+            [executables.git(workspace), "status", "--porcelain"],
             cwd=workspace,
             capture_output=True,
             text=True,
