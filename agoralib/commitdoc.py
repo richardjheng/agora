@@ -5,7 +5,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from agoralib import checkqueue, config, quota
+from agoralib import checkqueue, config, executables, quota
 
 DOCS_PATHS = ("*.md", "docs/**")
 BEHAVIOR_PATHS = (
@@ -155,7 +155,7 @@ def check_summary(meta, *, include_pytest=False):
 
 def _git_output(root: Path, *args: str) -> str:
     proc = subprocess.run(
-        ["git", *args],
+        [executables.git(root), *args],
         cwd=root,
         capture_output=True,
         text=True,

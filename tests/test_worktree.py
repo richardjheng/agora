@@ -49,11 +49,16 @@ class TestGitEnvironment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             control, task, other = Path(tmp) / "control", Path(tmp) / "task", Path(tmp) / "other"
             env = {worktree.CONTROL_ENV: str(control), worktree.WORK_ENV: str(task)}
-            with patch.dict(os.environ, env, clear=True), patch.object(worktree.subprocess, "run") as run:
+            git_executable = str(Path(tmp).resolve() / "host" / "git")
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(worktree.executables, "git", return_value=git_executable), \
+                    patch.object(worktree.subprocess, "run") as run:
                 run.return_value = subprocess.CompletedProcess([], 0, "ok", "")
                 worktree.git(control, "status")
+                self.assertEqual(run.call_args.args[0], [git_executable, "status"])
                 self.assertEqual(run.call_args.kwargs["env"]["GIT_CONFIG_COUNT"], "2")
                 worktree.git(other, "status")
+                self.assertEqual(run.call_args.args[0], [git_executable, "status"])
                 self.assertNotIn("GIT_CONFIG_COUNT", run.call_args.kwargs["env"])
                 self.assertNotIn("GIT_CONFIG_COUNT", os.environ)
 

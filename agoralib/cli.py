@@ -39,6 +39,7 @@ except ImportError:  # Python 3.9 and 3.10
 
 from agoralib import __version__, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, worktree
 from agoralib import baseline as failure_baseline
+from agoralib import executables
 from agoralib.parties import (AGORA_ROOT as AGORA_ROOT_DIR, AI_PARTIES, CALLERS, HUMAN, NAMES,
                               LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical, redact,
                               STREAM_INTERRUPTED, no_space_path, quote_path, AGY_SUBAGENT_TOOLS)
@@ -228,8 +229,9 @@ def thread_lock(thread: Path, wait: int = 30):
 
 
 def git_status(root: Path) -> str:
+    git_executable = executables.git(root)
     try:
-        return subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True,
+        return subprocess.run([git_executable, "status", "--porcelain"], cwd=root, capture_output=True, text=True,
                               encoding="utf-8", timeout=30, **quota.NO_WINDOW).stdout
     except Exception:
         return ""
@@ -2487,7 +2489,7 @@ PROTECTED_FILES = (".claude/settings.json", ".claude/settings.local.json", ".age
 
 def git_hooks_dir(root: Path) -> Optional[Path]:
     try:
-        out = subprocess.run(["git", "rev-parse", "--git-path", "hooks"], cwd=root, capture_output=True, text=True,
+        out = subprocess.run([executables.git(root), "rev-parse", "--git-path", "hooks"], cwd=root, capture_output=True, text=True,
                              encoding="utf-8", timeout=30, **quota.NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -4113,9 +4115,10 @@ def check_workspace(ws: Workspace):
     if check:   # 第一行：實際執行的指令與 Python，方便判斷環境問題
         python = command_python(check)
         print(f"驗證指令：{command_label(check)}（Python：{python or '指令未直接指定'}；來源：{source}）")
-    files = subprocess.run(["git", "ls-files", "-z", "*.py"], cwd=ws.root, capture_output=True, text=True,
+    git_executable = executables.git(ws.root)
+    files = subprocess.run([git_executable, "ls-files", "-z", "*.py"], cwd=ws.root, capture_output=True, text=True,
                            encoding="utf-8", **quota.NO_WINDOW).stdout.split("\0")
-    files += subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "--exclude=.venv/", "-z", "*.py"], cwd=ws.root,
+    files += subprocess.run([git_executable, "ls-files", "--others", "--exclude-standard", "--exclude=.venv/", "-z", "*.py"], cwd=ws.root,
                             capture_output=True, text=True, encoding="utf-8", **quota.NO_WINDOW).stdout.split("\0")
     files = [f for f in files if f and not any(p in (".venv", "venv") for p in Path(f).parts)]
     errors = []
@@ -5651,7 +5654,7 @@ def git_tracked_files(root: Path, paths: List[str]) -> List[str]:
     if not paths:
         return []
     try:
-        proc = subprocess.run(["git", "ls-files", "--", *paths], cwd=root, capture_output=True, text=True,
+        proc = subprocess.run([executables.git(root), "ls-files", "--", *paths], cwd=root, capture_output=True, text=True,
                               encoding="utf-8", timeout=30, **quota.NO_WINDOW)
         if proc.returncode != 0:
             return []
@@ -5668,7 +5671,7 @@ def git_exclude(root: Path, paths: List[str], remove: List[str] = ()):
     remove 是要從 Agora 區段撤除的項目（Agora 不再管理的檔案）。區段外（使用者或其他工具）的規則不動。
     回傳 (exclude 檔路徑或 None（不是 git repo）, 已被 git 追蹤的路徑)"""
     def git(*args):
-        proc = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        proc = subprocess.run([executables.git(root), *args], cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=30,
                               **quota.NO_WINDOW)
         return proc.stdout.strip() if proc.returncode == 0 else None
     try:

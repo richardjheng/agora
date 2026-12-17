@@ -163,14 +163,16 @@ class BridgeTestBase(unittest.TestCase):
         sha_map = dict(sha_results or {})
 
         def fake_run(cmd, **kwargs):
-            if cmd[:3] == ["git", "branch", "-r"] and "--contains" in cmd:
+            executable = Path(cmd[0])
+            is_git = executable.is_absolute() and executable.stem.lower() == "git"
+            if is_git and cmd[1:4] == ["branch", "-r", "--contains"] and len(cmd) == 5:
                 sha = cmd[-1]
                 res = sha_map.get(sha, (0, "  origin/main\n", ""))
                 if isinstance(res, BaseException):
                     raise res
                 rc, stdout, stderr = res
                 return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr=stderr)
-            if cmd[:2] == ["git", "status"]:
+            if is_git and cmd[1:] == ["status", "--porcelain"]:
                 return subprocess.CompletedProcess(cmd, 0, stdout=dirty_output, stderr="")
             raise AssertionError(f"Unexpected subprocess command: {cmd}")
 
