@@ -2231,6 +2231,8 @@ def cmd_finalize(ws: Workspace, args):
             finish_finalize(thread, relay, meta, exc)
         else:
             append_progress(thread, "finalize", f"未提交：{exc}")
+        if isinstance(exc, worktree.AppIdentityError):
+            sys.exit(f"finalize 未提交：{exc}")
         hint = resume_scope_hint(thread, relay)
         sys.exit(f"finalize 未提交：{exc}。成果保留；請修正上述原因後重新執行 finalize，停止時請先確認可重新收尾。"
                  + (f"\n建議續跑指令（不自動核准）：{hint}" if hint else ""))

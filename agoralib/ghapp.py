@@ -12,9 +12,11 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -36,6 +38,9 @@ API_BASE = "https://api.github.com"
 API_VERSION = "2022-11-28"
 USER_AGENT = "agora"
 DEFAULT_TIMEOUT = 30
+# 四次各最多 7 秒，加上 2、4、8 秒退避，名義預算 42 秒。
+BOT_IDENTITY_TIMEOUT = 7
+BOT_IDENTITY_RETRY_DELAYS = (2, 4, 8)
 OPENSSL_TIMEOUT = 30
 TOKEN_REFRESH_MARGIN_SECONDS = 300  # 快取到 expires_at 前 5 分鐘
 
@@ -76,8 +81,10 @@ def _sanitize_message(message: str, *secrets: Optional[str]) -> str:
 class GhAppError(RuntimeError):
     """GitHub App 設定、簽章或 API 失敗。所有訊息皆經去敏處理。"""
 
-    def __init__(self, message: str, *, status_code: Optional[int] = None, secrets: Tuple[str, ...] = ()):
+    def __init__(self, message: str, *, status_code: Optional[int] = None, secrets: Tuple[str, ...] = (),
+                 transient: bool = False):
         self.status_code = status_code
+        self.transient = transient or (status_code is not None and 500 <= status_code < 600)
         super().__init__(_sanitize_message(message, *secrets))
 
 
@@ -470,6 +477,13 @@ def _http_error_message(
     return f"GitHub API 請求失敗（HTTP {status}）{suffix}。"
 
 
+def _is_transient_network_error(error: Any) -> bool:
+    return isinstance(error, (socket.gaierror, TimeoutError, ConnectionRefusedError, ConnectionResetError)) or (
+        isinstance(error, OSError)
+        and error.errno in (errno.ETIMEDOUT, errno.ECONNREFUSED, errno.ECONNRESET, 10060, 10061, 10054)
+    )
+
+
 def _request_json(
     method: str,
     path: str,
@@ -507,7 +521,8 @@ def _request_json(
         with resp:
             raw_bytes = resp.read()
     except urllib.error.HTTPError as exc:
-        detail = _extract_http_error_detail(exc, *secrets)
+        with exc:
+            detail = _extract_http_error_detail(exc, *secrets)
         msg = _http_error_message(
             exc.code,
             context=context,
@@ -521,11 +536,13 @@ def _request_json(
         raise GhAppError(
             f"無法連線至 GitHub API：{exc.reason}",
             secrets=secrets,
+            transient=_is_transient_network_error(exc.reason),
         ) from exc
     except (TimeoutError, OSError) as exc:
         raise GhAppError(
             f"GitHub API 請求發生網路錯誤：{exc}",
             secrets=secrets,
+            transient=_is_transient_network_error(exc),
         ) from exc
 
     try:
@@ -696,14 +713,22 @@ def _fetch_bot_identity(
 
     bot_login = f"{cfg.slug}[bot]"
     user_q = urllib.parse.quote(bot_login, safe="")
-    data = _request_json(
-        "GET",
-        f"/users/{user_q}",
-        timeout=timeout,
-        opener=opener,
-        context="bot_identity",
-        slug=cfg.slug,
-    )
+    for delay in (*BOT_IDENTITY_RETRY_DELAYS, None):
+        try:
+            data = _request_json(
+                "GET",
+                f"/users/{user_q}",
+                timeout=min(timeout, BOT_IDENTITY_TIMEOUT),
+                opener=opener,
+                context="bot_identity",
+                slug=cfg.slug,
+            )
+        except GhAppError as exc:
+            if not exc.transient or delay is None:
+                raise
+            time.sleep(delay)
+        else:
+            break
     bot_id = data.get("id")
     if type(bot_id) is not int or bot_id <= 0:
         raise GhAppError("GitHub API 回應的 bot user id 無效")
