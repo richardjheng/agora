@@ -181,3 +181,45 @@ def git(cwd: Path) -> str:
     if found is None:
         raise RuntimeError("找不到可信的 Git 執行檔。請檢查 Git 安裝與 PATH 是否包含工作區外的絕對安裝路徑。")
     return str(found)
+
+
+def _windows_system32_dir() -> Path:
+    """Return the Windows System32 directory from SystemRoot, GetSystemDirectoryW, or C:\\Windows."""
+    system_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT")
+    if system_root and system_root.strip():
+        candidate = Path(system_root.strip())
+        if candidate.is_absolute():
+            return candidate / "System32"
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(260)
+        length = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+        if 0 < length < len(buf):
+            candidate = Path(buf.value)
+            if candidate.is_absolute():
+                return candidate
+        elif length >= len(buf):
+            buf = ctypes.create_unicode_buffer(length)
+            if ctypes.windll.kernel32.GetSystemDirectoryW(buf, length) > 0:
+                candidate = Path(buf.value)
+                if candidate.is_absolute():
+                    return candidate
+    except (OSError, AttributeError):
+        pass
+    return Path("C:/Windows/System32")
+
+
+def resolve_windows_system_executable(name: str) -> Optional[Path]:
+    """Return the existing absolute path of a Windows System32 executable without searching PATH."""
+    filename = name if name.lower().endswith(".exe") else f"{name}.exe"
+    candidate = _windows_system32_dir() / filename
+    if not candidate.is_absolute():
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if resolved.is_file():
+        return resolved
+    return None

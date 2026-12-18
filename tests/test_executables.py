@@ -92,6 +92,14 @@ class TrustedGitTests(unittest.TestCase):
         cli_names = set()
         for cmd in ("claude", "codex", "agy", "agora"):
             cli_names.update((cmd, f"{cmd}.exe", f"{cmd}.cmd", f"{cmd}.bat"))
+        sys_names = set()
+        for cmd in (
+            "tasklist", "taskkill", "cmd", "where", "powershell", "pwsh", "wmic",
+            "net", "sc", "reg", "findstr", "xcopy", "robocopy", "whoami",
+            "hostname", "ipconfig", "systeminfo", "schtasks", "icacls", "attrib",
+            "cscript", "wscript", "mshta", "rundll32",
+        ):
+            sys_names.update((cmd, f"{cmd}.exe", f"{cmd}.cmd", f"{cmd}.bat"))
         # 非 subprocess 參數的既有名稱清單（各附明確理由）
         non_argv_whitelist = {
             ("cli.py", ("agora", "relay")),                   # install 檢查/安裝的 skill 名稱
@@ -116,13 +124,13 @@ class TrustedGitTests(unittest.TestCase):
                     arg0 = node.args[0]
                     if callee in subprocess_callees and isinstance(arg0, (ast.List, ast.Tuple)) and arg0.elts:
                         first = arg0.elts[0]
-                        if isinstance(first, ast.Constant) and first.value in (*git_names, *cli_names):
+                        if isinstance(first, ast.Constant) and first.value in (*git_names, *cli_names, *sys_names):
                             violations.append(f"{path.name}:{node.lineno}:call({first.value})")
                 if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
                     first = node.elts[0]
                     if not isinstance(first, ast.Constant):
                         continue
-                    if first.value in git_names:
+                    if first.value in git_names or first.value in sys_names:
                         violations.append(f"{path.name}:{node.lineno}:{first.value}")
                     elif first.value in cli_names:
                         if (all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts)
@@ -408,3 +416,76 @@ class TrustedCliResolverTests(unittest.TestCase):
                 self.assertTrue(resolved.is_absolute())
                 self.assertNotEqual(os.path.normcase(str(resolved.parent)),
                                     os.path.normcase(os.path.abspath(real_home)))
+
+
+class WindowsSystemExecutableTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.cwd_dir = self.base / "cwd"
+        self.cwd_dir.mkdir()
+        self.sysroot = self.base / "Windows"
+        self.system32 = self.sysroot / "System32"
+        self.system32.mkdir(parents=True)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.cwd_dir)
+
+    def test_resolves_system32_and_ignores_cwd_and_path_fakes(self):
+        for name in ("tasklist", "taskkill"):
+            executable_stub(self.cwd_dir, name)
+            (self.cwd_dir / f"{name}.exe").write_text("MZ", encoding="ascii")
+            expected = self.system32 / f"{name}.exe"
+            expected.write_text("MZ", encoding="ascii")
+            with patch.dict(os.environ, {"SystemRoot": str(self.sysroot), "PATH": str(self.cwd_dir)}):
+                resolved = executables.resolve_windows_system_executable(name)
+            self.assertEqual(resolved, expected.resolve())
+            self.assertTrue(resolved.is_absolute())
+            self.assertEqual(resolved.parent.name.lower(), "system32")
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows System32 executables")
+    def test_missing_system_root_falls_back_to_windows_api_or_c_windows(self):
+        with patch.dict(os.environ, {"SystemRoot": "", "SYSTEMROOT": ""}):
+            for name in ("tasklist", "taskkill"):
+                resolved = executables.resolve_windows_system_executable(name)
+                self.assertIsNotNone(resolved)
+                self.assertTrue(resolved.is_absolute())
+                self.assertTrue(resolved.is_file())
+                self.assertEqual(resolved.parent.name.lower(), "system32")
+                self.assertEqual(resolved.name.lower(), f"{name}.exe")
+
+        with patch.dict(os.environ, {"SystemRoot": "", "SYSTEMROOT": ""}), \
+                patch("ctypes.windll", None, create=True):
+            # ctypes.windll.kernel32.GetSystemDirectoryW 不可用時應退回 C:\Windows\System32
+            self.assertEqual(
+                os.path.normcase(str(executables._windows_system32_dir())),
+                os.path.normcase(r"C:\Windows\System32"),
+            )
+
+    def test_returns_none_when_system_executable_missing(self):
+        with patch.dict(os.environ, {"SystemRoot": str(self.sysroot)}):
+            self.assertIsNone(executables.resolve_windows_system_executable("taskkill"))
+
+    def test_prune_delete_codex_passes_workspace_and_preserves_one_arg_signature(self):
+        from agoralib import prune, quota
+
+        ws = self.base / "ws"
+        thread = ws / ".agora" / "threads" / "20261218-000000-test"
+        thread.mkdir(parents=True)
+        (thread / "state.json").write_text('{"topic": "t", "parties": {}, "messages": []}', encoding="utf-8")
+
+        fake_codex = str(self.base / "host" / "codex.exe")
+        with patch.object(quota, "find_codex", return_value=fake_codex) as find_codex, \
+                patch.object(prune.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                patch.object(prune.snapshot, "delete"):
+            self.assertEqual(prune.delete_codex("sid-1"), "codex delete")
+            find_codex.assert_called_once_with(workspace=None)
+
+            find_codex.reset_mock()
+            res = prune.delete_thread(
+                thread,
+                {"sessions": [{"party": "codex", "id": "sid-2"}]},
+                with_sessions=True,
+            )
+            self.assertEqual(res["errors"], [])
+            find_codex.assert_called_once_with(workspace=ws)
