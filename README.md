@@ -168,6 +168,9 @@ VSCode 面板分派狀態與終端皆會顯示獨立 branch、worktree 位置與
 
 `.agora/config.json` 的 `commit_doc` 支援 `mode`（預設 `enforce`，亦可選 `warn` 或 `off`）、
 `lang`（預設 `zh`，也接受 `en`）、`docs_paths`、`behavior_doc_paths` 與 `extra_evidence`。
+未明確設定 `commit_doc.mode` 時，Agora 會唯讀查看主工作區的 `.agents/project.md`。
+若「專案限制」中的 `- Commit 規範：` 填了自訂規範，分派與 `commit-check` 都會印出規範值並採用 `warn`，分派 manifest 會凍結來源與規範值。
+檔案或欄位缺少、值為空白或「無」時維持 `enforce`。讀取或解碼失敗時也維持 `enforce`，並印出提醒。
 派工範本要求「為什麼／證據／邊界」三段及 `Agora-Doc: behavior` 或 `Agora-Doc: docs-only`。
 行為變更需列可查核的證據。純文件變更每段可簡寫一句，AI 行為指引屬於行為變更。
 缺項會先請接手方補寫一次，仍不符則停在 `needs_doc`。主持方可補寫後重跑 `finalize` 或續跑分派，

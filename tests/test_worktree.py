@@ -134,6 +134,21 @@ class WorktreeTests(unittest.TestCase):
     def task(self, key="one", allowed=None):
         return worktree.prepare(self.root, key, allowed or ["app.py", "demo/*"], self.thread)
 
+    def test_prepare_freezes_zhanlu_commit_spec_from_control_root(self):
+        project = self.root / ".agents" / "project.md"
+        project.parent.mkdir()
+        project.write_text("## 專案限制\n- Commit 規範：公司提交手冊\n", encoding="utf-8")
+        with patch("builtins.print") as output:
+            meta = self.task()
+        output.assert_any_call("偵測到 zhanlu Commit 規範「公司提交手冊」，commit_doc 降為提醒（warn）。")
+        self.assertFalse((Path(meta["worktree"]) / ".agents").exists())
+
+        project.write_text("## 專案限制\n- Commit 規範：無\n", encoding="utf-8")
+        rules = worktree.load(meta)["commit_doc"]
+        self.assertEqual(rules["mode"], "warn")
+        self.assertEqual(rules["source"], "zhanlu-project")
+        self.assertEqual(rules["zhanlu_commit_spec"], "公司提交手冊")
+
     def message(self, meta):
         Path(meta["commit_message"]).write_text(
             "Fix app value\n\n## Why\nExercise the changed app value.\n"

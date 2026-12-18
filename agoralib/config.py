@@ -83,6 +83,34 @@ def commit_doc_settings(value, *, default_mode="enforce"):
     return result
 
 
+def effective_commit_doc_settings(control_root: Path, value):
+    """Resolve commit-doc rules and diagnostics for the control workspace."""
+    rules = commit_doc_settings(value)
+    if value is not None and "mode" in value:
+        return rules, []
+
+    try:
+        project = (control_root / ".agents" / "project.md").read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return rules, []
+    except (OSError, UnicodeError) as exc:
+        return rules, [f"⚠️ 無法讀取 zhanlu .agents/project.md（{exc}），commit_doc 維持 enforce。"]
+
+    in_limits = False
+    for line in project.splitlines():
+        if re.match(r"^ {0,3}#{1,6}(?:[ \t]|$)", line):
+            in_limits = bool(re.fullmatch(r" {0,3}##[ \t]+專案限制(?:[ \t]+#+)?[ \t]*", line))
+        if in_limits:
+            field = re.match(r"^- Commit 規範：(.*)$", line)
+            if field:
+                spec = field[1].strip()
+                if spec and spec != "無":
+                    rules.update(mode="warn", source="zhanlu-project", zhanlu_commit_spec=spec)
+                    return rules, [f"偵測到 zhanlu Commit 規範「{spec}」，commit_doc 降為提醒（warn）。"]
+                break
+    return rules, []
+
+
 def commit_policy_setting(value):
     if value is None:
         return "auto_on_check"

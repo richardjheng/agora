@@ -550,7 +550,7 @@ def prepare(root, dispatch_id, allowed, thread, *, worker=None, title=None, name
     outputs = normalize_build_outputs(build_outputs)
     if outputs:
         meta["build_outputs"] = outputs
-    meta["commit_doc"] = config.commit_doc_settings(settings.get("commit_doc"))
+    meta["commit_doc"], doc_notices = config.effective_commit_doc_settings(root, settings.get("commit_doc"))
     meta["commit_policy"] = config.commit_policy_setting(settings.get("commit_policy"))
     meta["github_identity"] = config.github_identity_setting(settings.get("github_identity"))
     if commands is not None:
@@ -571,6 +571,8 @@ def prepare(root, dispatch_id, allowed, thread, *, worker=None, title=None, name
         meta.update(commit_status="setup_failed", error=str(exc))
         save(meta)
         raise
+    for notice in doc_notices:
+        print(notice)
     return meta
 
 
