@@ -44,6 +44,7 @@ FIELDS = ("dispatch_id", "source_branch", "base_sha", "branch", "branch_naming_v
           "commit_sha", "commit_status", "environment_status", "baseline_comparison", "baseline_classification",
           "preexisting_approval", "merge_record", "cleanup_record", "report_draft",
           "recovery_command", "check_priority", "doc_defects", "acceptance", "doc_exemption",
+          "doc_submitted_sha", "doc_edit", "doc_confirmation",
           "context_files", "context_restorations")
 AI_BRANCH_PREFIX = {"claude": "claude", "codex": "codex", "antigravity": "agy", "agy": "agy"}
 BRANCH_PREFIXES = ("claude", "codex", "agy")
@@ -72,6 +73,14 @@ class WorktreeError(RuntimeError):
 
 
 class CommitDocError(WorktreeError):
+    pass
+
+
+class DocEditError(WorktreeError):
+    pass
+
+
+class DocConfirmationRequired(WorktreeError):
     pass
 
 
@@ -1373,8 +1382,110 @@ def _commit_identity_env(meta, target, *, retry_command):
     }
 
 
+DOC_EDITORS = ("claude", "codex", "agy", "user")
+
+
+def normalize_doc_editor(value):
+    if not isinstance(value, str):
+        return None
+    key = value.strip().lower()
+    if key == "antigravity":
+        return "agy"
+    if key in ("human", "richard"):
+        return "user"
+    return key if key in DOC_EDITORS else None
+
+
+def commit_message_sha(meta):
+    text = _read_commit_message(meta).replace("\r\n", "\n")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def record_doc_submission(meta):
+    meta["doc_submitted_sha"] = commit_message_sha(meta)
+    meta.pop("doc_edit", None)
+    meta.pop("doc_confirmation", None)
+    save(meta)
+    return meta["doc_submitted_sha"]
+
+
+def _check_doc_edit_and_confirmation(meta, message, paths, *, doc_edited_by=None, doc_adopt=False,
+                                     reason=None, sender="human"):
+    from agoralib import baseline
+
+    submitted_sha = meta.get("doc_submitted_sha")
+    if submitted_sha is None:
+        if doc_edited_by is not None or doc_adopt:
+            print("ℹ️ 舊分派未記錄提交說明原稿雜湊（doc_submitted_sha），略過補寫具名與確認檢查。")
+        _enforce_doc(meta, message, paths)
+        return
+    current_sha = commit_message_sha(meta)
+    if current_sha == submitted_sha:
+        meta.pop("doc_edit", None)
+        meta.pop("doc_confirmation", None)
+        _enforce_doc(meta, message, paths)
+        return
+    editor = normalize_doc_editor(doc_edited_by) if doc_edited_by is not None else None
+    if doc_edited_by is not None and not editor:
+        raise DocEditError(f"無效的補寫者身分：{doc_edited_by}（可用：{', '.join(DOC_EDITORS)}）")
+    existing_edit = meta.get("doc_edit") if isinstance(meta.get("doc_edit"), dict) else {}
+    if not editor:
+        if existing_edit.get("edited_sha") == current_sha and normalize_doc_editor(existing_edit.get("by")):
+            editor = normalize_doc_editor(existing_edit.get("by"))
+        else:
+            thread_name = Path(meta["thread"]).name if meta.get("thread") else "<討論串>"
+            raise DocEditError(
+                f"提交說明已被修改（與接手方原稿不符），請加上 --doc-edited-by <claude|codex|agy|user> 具名補寫者。\n"
+                f"用法：agora finalize \"{thread_name}\" --dispatch-id {meta['dispatch_id']} "
+                "--doc-edited-by <claude|codex|agy|user>"
+            )
+    if existing_edit.get("edited_sha") != current_sha or existing_edit.get("by") != editor:
+        meta["doc_edit"] = {
+            "by": editor,
+            "original_sha": submitted_sha,
+            "edited_sha": current_sha,
+            "time": baseline.now(),
+        }
+        existing_conf = meta.get("doc_confirmation") if isinstance(meta.get("doc_confirmation"), dict) else {}
+        if existing_conf.get("edited_sha") != current_sha:
+            meta.pop("doc_confirmation", None)
+    _enforce_doc(meta, message, paths)
+    conf = meta.get("doc_confirmation") if isinstance(meta.get("doc_confirmation"), dict) else {}
+    if doc_adopt:
+        norm_sender = (sender or "").strip().lower()
+        if norm_sender not in ("user", "human", "richard"):
+            raise DocEditError("只有使用者（--from user）可以採認補寫的提交說明，AI 不能代替使用者採認。")
+        if not reason or not reason.strip():
+            raise DocEditError("--doc-adopt 必須提供非空的 --reason（使用者原話或理由）")
+        meta["doc_confirmation"] = {
+            "method": "user_adopted",
+            "status": "confirmed",
+            "by": "user",
+            "reason": " ".join(reason.split()),
+            "time": baseline.now(),
+            "original_sha": submitted_sha,
+            "edited_sha": current_sha,
+        }
+        meta.pop("error", None)
+        save(meta)
+        return
+    if (conf.get("status") == "confirmed"
+            and conf.get("edited_sha") == current_sha
+            and conf.get("original_sha") == submitted_sha):
+        return
+    meta["commit_status"] = "needs_doc_confirmation"
+    meta.pop("report_draft", None)
+    save(meta)
+    thread_name = Path(meta["thread"]).name if meta.get("thread") else "<討論串>"
+    raise DocConfirmationRequired(
+        f"提交說明已由 {editor} 補寫，需由原接手方確認技術主張（或由使用者執行 "
+        f'agora finalize "{thread_name}" --dispatch-id {meta["dispatch_id"]} '
+        f'--doc-edited-by {editor} --doc-adopt --reason "<使用者原話或理由>"）。'
+    )
+
+
 def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=False, reason=None, sender="human",
-             doc_exempt=False):
+             doc_exempt=False, doc_edited_by=None, doc_adopt=False):
     """Called only after the CLI process has exited; commit the exact checked tree.
 
     Failed checks require complete base evidence and explicit host approval.
@@ -1385,6 +1496,8 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         raise WorktreeError("--accept-preexisting 必須提供非空的 --reason")
     if doc_exempt and (not reason or not reason.strip()):
         raise WorktreeError("--doc-exempt 必須提供非空的 --reason")
+    if doc_adopt and (not reason or not reason.strip()):
+        raise DocEditError("--doc-adopt 必須提供非空的 --reason（使用者原話或理由）")
     recover_commit(meta)
     target = validate(meta)
     if meta.get("commit_sha"):
@@ -1401,7 +1514,10 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         meta["doc_exemption"] = {"by": sender, "reason": " ".join(reason.split()), "time": baseline.now()}
         meta.pop("doc_defects", None)
     else:
-        _enforce_doc(meta, message, paths)
+        _check_doc_edit_and_confirmation(
+            meta, message, paths,
+            doc_edited_by=doc_edited_by, doc_adopt=doc_adopt, reason=reason, sender=sender,
+        )
     if not message:
         raise WorktreeError("缺少提交說明：請交代任務目的與測試範圍")
     tree = task_tree(meta)
@@ -1501,6 +1617,14 @@ def _commit_checked(meta, target, tree, message, can_commit, *, commit_env, acce
         ])
     if meta.get("doc_exemption"):
         trailers.append(f"Agora-Doc-Exempt: {meta['doc_exemption']['reason']}")
+    doc_edit = meta.get("doc_edit") if isinstance(meta.get("doc_edit"), dict) else {}
+    doc_conf = meta.get("doc_confirmation") if isinstance(meta.get("doc_confirmation"), dict) else {}
+    if doc_edit.get("by") and doc_conf.get("status") == "confirmed" and not meta.get("doc_exemption"):
+        confirmed_val = "user-adopted" if doc_conf.get("method") == "user_adopted" else "worker"
+        trailers.extend([
+            f"Agora-Doc-Edited-By: {doc_edit['by']}",
+            f"Agora-Doc-Confirmed: {confirmed_val}",
+        ])
     if acceptance:
         trailers.append(f"Agora-Accepted-By: {acceptance['by']}")
     body = commitdoc.append_trailers(message, trailers)
