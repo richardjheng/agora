@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import cli, config
+from agoralib import atomicfile, cli, config
 
 
 def _update_in_process(root, shares, started, resume=None):
@@ -91,9 +91,10 @@ class ConfigWriteTests(unittest.TestCase):
                     raise error
                 replace(source, target)
 
-            with patch.object(config.os, "replace", side_effect=replace_after_violation) as replace_mock:
-                with patch.object(config.time, "sleep"):
-                    config.save(root, {"new": True})
+            with patch.object(atomicfile, "_WINDOWS", True), \
+                    patch.object(atomicfile.os, "replace", side_effect=replace_after_violation) as replace_mock, \
+                    patch.object(atomicfile.time, "sleep"):
+                config.save(root, {"new": True})
                 self.assertEqual(replace_mock.call_count, 2)
             self.assertEqual(config.load(root), {"new": True})
 

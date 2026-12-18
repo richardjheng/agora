@@ -40,6 +40,7 @@ except ImportError:  # Python 3.9 and 3.10
 from agoralib import __version__, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, worktree
 from agoralib import baseline as failure_baseline
 from agoralib import executables
+from agoralib.atomicfile import atomic_write_text
 from agoralib.parties import (AGORA_ROOT as AGORA_ROOT_DIR, AI_PARTIES, CALLERS, HUMAN, NAMES,
                               LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical, find_agora, redact,
                               STREAM_INTERRUPTED, no_space_path, quote_path, AGY_SUBAGENT_TOOLS)
@@ -194,9 +195,7 @@ def load_state(thread: Path) -> dict:
 
 
 def save_state(thread: Path, state: dict):
-    tmp = thread / "state.json.tmp"
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(thread / "state.json")
+    atomic_write_text(thread / "state.json", json.dumps(state, ensure_ascii=False, indent=2))
 
 
 LOCK_STALE = TIMEOUT + 120        # 鎖只包住讀改寫 state.json，留這麼久表示持有者已被強制結束

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
 
 from agoralib import executables, quota, sandbox
+from agoralib.atomicfile import atomic_write_text
 from agoralib.quota import find_agy
 
 AGORA_ROOT = Path(__file__).resolve().parents[1]
@@ -491,11 +492,9 @@ class Live:
                 + "".join(f"- {a}\n" for a in self.actions[-30:]) + ("\n" if self.actions else "") + self.text)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(body, encoding="utf-8")
-            tmp.replace(self.path)
+            atomic_write_text(self.path, body)
         except OSError:
-            pass   # 預覽視窗剛好在讀檔時（Windows）可能取代失敗，下一次再寫
+            pass   # 預覽寫入失敗時，保留既有內容並等待下一次更新
 
     def close(self):
         if self.path:

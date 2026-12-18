@@ -15,7 +15,7 @@ from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agoralib import models, quota, sandbox, shares  # noqa: E402
+from agoralib import atomicfile, models, quota, sandbox, shares  # noqa: E402
 
 
 SAMPLE_USAGE = {"command": {"data": {"groups": [
@@ -48,11 +48,14 @@ class TestAtomicQuotaWrite(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "cache" / "usage_snapshot.json"
+        windows = patch.object(atomicfile, "_WINDOWS", True)
+        windows.start()
+        self.addCleanup(windows.stop)
         quota._write_json(self.path, {"old": True})
 
     @staticmethod
     def windows_error(code):
-        error = PermissionError("replace failed")
+        error = OSError("replace failed")
         error.winerror = code
         return error
 
@@ -78,16 +81,16 @@ class TestAtomicQuotaWrite(unittest.TestCase):
                 self.assert_snapshot(contents)
 
     def test_replace_failure_preserves_snapshot_and_cleans_temp_file(self):
-        for error, attempts in ((self.windows_error(5), 6), (self.windows_error(2), 1),
-                                (PermissionError("denied"), 1), (OSError("disk error"), 1)):
-            with self.subTest(error=error, attempts=attempts):
+        for error, delays in ((self.windows_error(5), atomicfile._RETRY_DELAYS),
+                              (self.windows_error(2), ()), (OSError("disk error"), ())):
+            with self.subTest(error=error):
                 with patch.object(os, "replace", side_effect=error) as replace, \
                         patch.object(time, "sleep") as sleep:
                     with self.assertRaises(OSError) as caught:
                         quota._write_json(self.path, {"new": True})
                 self.assertIs(caught.exception, error)
-                self.assertEqual(replace.call_count, attempts)
-                self.assertEqual(sleep.call_args_list, [call(0.05 * n) for n in range(1, attempts)])
+                self.assertEqual(replace.call_count, len(delays) + 1)
+                self.assertEqual(sleep.call_args_list, [call(delay) for delay in delays])
                 self.assert_snapshot({"old": True})
 
     def test_overlapping_writers_use_distinct_temp_files(self):

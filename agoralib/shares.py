@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Dict, Iterable, Optional
 
 from agoralib import quota
+from agoralib.atomicfile import atomic_write_text
 
 SHARE_DAYS = float(os.getenv("AGORA_SHARE_DAYS", "7"))
 ACTIVE_RELAY = ("starting", "running", "waiting")
@@ -75,12 +76,7 @@ def dispatch_state(root: Path) -> dict:
 def save_dispatch_state(root: Path, data: dict):
     """呼叫者持有 dispatch_lock；先同步暫存檔，再原子替換。"""
     path = dispatch_path(root)
-    tmp = path.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2), fsync=True)
 
 
 def quota_info(usage: Optional[dict]) -> dict:

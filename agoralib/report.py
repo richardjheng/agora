@@ -53,7 +53,6 @@ import os
 import platform
 import re
 import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -65,6 +64,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple, Union
 
 from agoralib import __version__, config, ghapp, parties, quota
+from agoralib.atomicfile import atomic_write_text
 
 TARGET_REPO = config.DEFAULT_REPORT_REPO
 HISTORY_ENV = "AGORA_REPORT_HISTORY"
@@ -227,31 +227,7 @@ def _utc_now() -> str:
 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temp_path = Path(handle.name)
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        for attempt in range(6):
-            try:
-                os.replace(temp_path, path)
-                return
-            except PermissionError as exc:
-                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-    finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+    atomic_write_text(path, text, fsync=True, mode=0o600)
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:

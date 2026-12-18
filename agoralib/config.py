@@ -35,12 +35,12 @@ import math
 import os
 import posixpath
 import re
-import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
+from agoralib.atomicfile import atomic_write_text
 from agoralib.parties import AI_PARTIES
 
 FIELDS = ("model", "effort")
@@ -206,26 +206,7 @@ def _config_lock(path: Path, timeout: float = 5.0):
 
 def _write_config(path: Path, data: dict):
     content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as tmp:
-            temp_path = Path(tmp.name)
-            tmp.write(content)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        for attempt in range(6):
-            try:
-                os.replace(temp_path, path)
-                return
-            except PermissionError as exc:
-                # A Windows reader or scanner may briefly hold the destination open.
-                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-    finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+    atomic_write_text(path, content, fsync=True, mode=0o600)
 
 
 def save(root: Path, data: dict):

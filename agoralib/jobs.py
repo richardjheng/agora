@@ -22,6 +22,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
+from agoralib.atomicfile import atomic_write_text
+
 JOB_ENV = "AGORA_JOB"          # 背景程序內設為討論串路徑
 RUNNING = ("starting", "running")
 FLAGS = 0
@@ -560,9 +562,7 @@ def read(thread: Path) -> dict:
 
 def update(thread: Path, **fields) -> dict:
     job = {**read(thread), **fields, "updated": now_str()}
-    tmp = thread / "job.json.tmp"
-    tmp.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(job_path(thread))
+    atomic_write_text(job_path(thread), json.dumps(job, ensure_ascii=False, indent=2))
     # Lazy import: completions also uses process-liveness helpers from this module.
     from agoralib import completions
     if job.get("status") in completions.TERMINAL:
