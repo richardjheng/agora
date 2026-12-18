@@ -394,7 +394,11 @@ class FinalizeTests(unittest.TestCase):
         worktree.save(meta)
         bot = {"id": 123456, "name": "agora-test[bot]", "email": "123456+agora-test[bot]@users.noreply.github.com"}
         with patch("agoralib.ghapp.bot_identity", return_value=bot) as mock_bot:
-            self.finalize()
+            def check(meta):
+                mock_bot.assert_called_once()
+                return {"exit_code": 0}
+
+            self.finalize(check=check)
         mock_bot.assert_called_once()
         saved = self.read_meta(meta)
         self.assertEqual(saved["commit_status"], "committed")
@@ -425,15 +429,23 @@ class FinalizeTests(unittest.TestCase):
         meta = self.retained("appfail")
         meta["github_identity"] = "app"
         worktree.save(meta)
-        with patch("agoralib.ghapp.bot_identity", side_effect=ghapp.GhAppError("missing private key")):
-            with self.assertRaises(SystemExit) as caught:
-                self.finalize("appfail")
-        self.assertIn("missing private key", str(caught.exception))
-        saved = self.read_meta(meta)
-        self.assertIsNone(saved["commit_sha"])
-        self.assertEqual(saved["commit_status"], "checked")
-        self.assertEqual(worktree.git(Path(saved["worktree"]), "rev-parse", "HEAD"), saved["base_sha"])
-        self.assertEqual(report.list_drafts(self.root), [])
+        cases = (
+            ("missing private key", False, "GitHub App 設定錯誤，請檢查設定後重跑 finalize"),
+            ("getaddrinfo failed", True, "GitHub 網路暫時失敗，稍後重跑 finalize"),
+        )
+        for detail, transient, hint in cases:
+            with self.subTest(detail=detail), patch(
+                "agoralib.ghapp.bot_identity", side_effect=ghapp.GhAppError(detail, transient=transient)
+            ):
+                def check(meta):
+                    self.fail("身分預檢失敗後仍執行驗證")
+
+                self.refused(f"{hint}：{detail}", "appfail", check)
+                saved = self.read_meta(meta)
+                self.assertIsNone(saved["commit_sha"])
+                self.assertNotIn(saved["commit_status"], {"checking", "checked"})
+                self.assertEqual(worktree.git(Path(saved["worktree"]), "rev-parse", "HEAD"), saved["base_sha"])
+                self.assertEqual(report.list_drafts(self.root), [])
 
         # 修好設定後可重跑 finalize 成功提交
         bot = {"id": 123456, "name": "agora-test[bot]", "email": "123456+agora-test[bot]@users.noreply.github.com"}

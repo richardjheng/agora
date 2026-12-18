@@ -75,7 +75,7 @@ class CommitDocError(WorktreeError):
 
 
 class AppIdentityError(WorktreeError):
-    """GitHub App bot 身分取得失敗（設定類錯誤，不應起草 Agora 缺陷回報）。"""
+    """GitHub App bot 身分取得失敗（不應起草 Agora 缺陷回報）。"""
     pass
 
 
@@ -1351,6 +1351,29 @@ def _read_commit_message(meta):
     return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
 
 
+def _commit_identity_env(meta, target, *, retry_command):
+    if config.github_identity_setting(meta.get("github_identity")) != "app":
+        return None
+    try:
+        identity = ghapp.bot_identity(workspace=meta.get("control_root") or target)
+        bot_name = identity["name"]
+        bot_email = identity["email"]
+        if not all(isinstance(value, str) and value.strip() for value in (bot_name, bot_email)):
+            raise ghapp.GhAppError("GitHub App bot 身分缺少有效的 name 或 email")
+    except (ghapp.GhAppError, KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, ghapp.GhAppError) and exc.transient:
+            hint = f"GitHub 網路暫時失敗，稍後重跑 {retry_command}"
+        else:
+            hint = f"GitHub App 設定錯誤，請檢查設定後重跑 {retry_command}"
+        raise AppIdentityError(f"取得 GitHub App bot 身分失敗，成果已保留。{hint}：{exc}") from exc
+    return {
+        "GIT_AUTHOR_NAME": bot_name,
+        "GIT_AUTHOR_EMAIL": bot_email,
+        "GIT_COMMITTER_NAME": bot_name,
+        "GIT_COMMITTER_EMAIL": bot_email,
+    }
+
+
 def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=False, reason=None, sender="human",
              doc_exempt=False):
     """Called only after the CLI process has exited; commit the exact checked tree.
@@ -1383,6 +1406,7 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
     if not message:
         raise WorktreeError("缺少提交說明：請交代任務目的與測試範圍")
     tree = task_tree(meta)
+    commit_env = _commit_identity_env(meta, target, retry_command="finalize")
     previous_tree = meta.get("checked_tree")
     previous_comparison = meta.get("baseline_comparison")
     meta.pop("preexisting_approval", None)
@@ -1458,10 +1482,10 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         meta.update(commit_status="awaiting_acceptance", checked_rules_sha256=rules_digest(meta))
         save(meta)
         return meta
-    return _commit_checked(meta, target, tree, message, can_commit)
+    return _commit_checked(meta, target, tree, message, can_commit, commit_env=commit_env)
 
 
-def _commit_checked(meta, target, tree, message, can_commit, *, acceptance=None):
+def _commit_checked(meta, target, tree, message, can_commit, *, commit_env, acceptance=None):
     result = meta["check_result"]
     check_hash = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
     trailers = [
@@ -1481,25 +1505,6 @@ def _commit_checked(meta, target, tree, message, can_commit, *, acceptance=None)
     if acceptance:
         trailers.append(f"Agora-Accepted-By: {acceptance['by']}")
     body = commitdoc.append_trailers(message, trailers)
-    identity_mode = config.github_identity_setting(meta.get("github_identity"))
-    commit_env = None
-    if identity_mode == "app":
-        try:
-            identity = ghapp.bot_identity(workspace=meta.get("control_root") or target)
-            bot_name = str(identity["name"])
-            bot_email = str(identity["email"])
-            if not bot_name.strip() or not bot_email.strip():
-                raise ghapp.GhAppError("GitHub App bot_identity 回傳空的 name 或 email")
-        except (ghapp.GhAppError, KeyError, TypeError, ValueError) as exc:
-            raise AppIdentityError(
-                f"取得 GitHub App bot 身分失敗，已停止提交（成果保留，請修正 GitHub App 設定後重跑 finalize）：{exc}"
-            ) from exc
-        commit_env = {
-            "GIT_AUTHOR_NAME": bot_name,
-            "GIT_AUTHOR_EMAIL": bot_email,
-            "GIT_COMMITTER_NAME": bot_name,
-            "GIT_COMMITTER_EMAIL": bot_email,
-        }
     with tempfile.TemporaryDirectory(prefix="agora-commit-") as tmp:
         msg = Path(tmp) / "message.txt"
         msg.write_text(body, encoding="utf-8")
@@ -1568,7 +1573,8 @@ def accept(meta, *, sender, instruction, claim=False, can_commit=lambda: True):
     if not can_commit():
         raise WorktreeError("已要求停止，請重新收尾")
     if not claim:
-        return _commit_checked(meta, target, tree, message, can_commit, acceptance=acceptance)
+        commit_env = _commit_identity_env(meta, target, retry_command="accept")
+        return _commit_checked(meta, target, tree, message, can_commit, commit_env=commit_env, acceptance=acceptance)
     validate(meta, claim_head=head)
     meta.update(commit_sha=head, commit_status="committed", acceptance={**acceptance, "sha": head})
     save(meta)

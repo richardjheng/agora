@@ -10,6 +10,7 @@ import builtins
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -557,6 +558,53 @@ class TestGitHubRestAndCaching(GhAppTestBase):
 
 
 class TestErrorHandlingAndNoUserFallback(GhAppTestBase):
+    def test_bot_identity_retries_transient_errors_then_caches_success(self):
+        errors = (
+            urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed")),
+            urllib.error.URLError(ConnectionRefusedError("connection refused")),
+            ConnectionResetError("connection reset"),
+            TimeoutError("timed out"),
+            _http_error(ghapp.API_BASE, 503, '{"message":"Unavailable"}'),
+        )
+        for error in errors:
+            ghapp.clear_cache()
+            with self.subTest(error=error), patch(
+                "urllib.request.urlopen", side_effect=[error, _FakeResponse({"id": 123})]
+            ) as opener, patch.object(ghapp.time, "sleep") as sleep:
+                self.assertEqual(ghapp.bot_identity(workspace=self.workspace)["id"], 123)
+                self.assertEqual(ghapp.bot_identity(workspace=self.workspace)["id"], 123)
+                self.assertEqual(opener.call_count, 2)
+                sleep.assert_called_once_with(2)
+
+    def test_bot_identity_stops_after_three_retries(self):
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")) as opener, \
+                patch.object(ghapp.time, "sleep") as sleep:
+            with self.assertRaises(ghapp.GhAppError) as caught:
+                ghapp.bot_identity(workspace=self.workspace)
+        self.assertTrue(caught.exception.transient)
+        self.assertEqual([call.kwargs["timeout"] for call in opener.call_args_list], [7, 7, 7, 7])
+        self.assertEqual([call.args for call in sleep.call_args_list], [(2,), (4,), (8,)])
+
+    def test_bot_identity_does_not_retry_configuration_errors(self):
+        with patch("urllib.request.urlopen") as opener, patch.object(ghapp.time, "sleep") as sleep:
+            self.key_path.unlink()
+            with self.assertRaises(ghapp.GhAppError) as caught:
+                ghapp.bot_identity(workspace=self.workspace)
+            self.assertFalse(caught.exception.transient)
+            opener.assert_not_called()
+            self.key_path.touch()
+
+            for status in (401, 403):
+                with self.subTest(status=status):
+                    opener.reset_mock(side_effect=True)
+                    opener.side_effect = _http_error(ghapp.API_BASE, status, "")
+                    with self.assertRaises(ghapp.GhAppError) as caught:
+                        ghapp.bot_identity(workspace=self.workspace)
+                    self.assertFalse(caught.exception.transient)
+                    self.assertEqual(caught.exception.status_code, status)
+                    opener.assert_called_once()
+            sleep.assert_not_called()
+
     def test_http_401_403_404_messages_are_actionable_and_never_leak_secrets(self):
         fake_run, _ = self._fake_openssl_run()
         leaked_ghs = "ghs_SecretInstallationToken_1234567890_abcdef"
