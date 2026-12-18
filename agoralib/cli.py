@@ -15,12 +15,14 @@ live/discussion.md、live/work.md（回覆進行中的內容，完成後刪除�
 """
 
 import argparse
+import errno
 import json
 import os
 import posixpath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -5719,6 +5721,41 @@ def add_message_args(p):
     p.add_argument("--allow-lossy", action="store_true", help="允許原樣送出含大量問號、疑似編碼損壞的訊息")
 
 
+class _CliStdout:
+    """Handle pipe errors at the stdout operation that raised them."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def write(self, text):
+        return self._output(self.stream.write, text)
+
+    def flush(self):
+        return self._output(self.stream.flush)
+
+    def _output(self, operation, *args):
+        try:
+            return operation(*args)
+        except OSError as exc:
+            if not isinstance(exc, BrokenPipeError):
+                # The Windows CRT can report a closed pipe as EINVAL.
+                if sys.platform != "win32" or exc.errno != errno.EINVAL:
+                    raise
+                try:
+                    is_pipe = stat.S_ISFIFO(os.fstat(self.stream.fileno()).st_mode)
+                except (AttributeError, OSError, ValueError):
+                    is_pipe = False
+                if not is_pipe:
+                    raise
+            # Keep the underlying stream usable for Python's shutdown flush.
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), self.stream.fileno())
+            raise SystemExit(1) from None
+
+
 def main(argv=None):
     if sys.platform.startswith("win"):
         for stream in (sys.stdout, sys.stderr, sys.stdin):
@@ -5726,6 +5763,21 @@ def main(argv=None):
                 stream.reconfigure(encoding="utf-8")
             except Exception:
                 pass
+    original_stdout = sys.stdout
+    if original_stdout is None:
+        return _main(argv)
+    sys.stdout = _CliStdout(original_stdout)
+    try:
+        _main(argv)
+    except SystemExit as exc:
+        if exc.code == 0:  # argparse help and version also write to stdout
+            sys.stdout.flush()
+        raise
+    finally:
+        sys.stdout = original_stdout
+
+
+def _main(argv):
     parser = argparse.ArgumentParser(prog="agora", description="Claude Code ⇄ Antigravity ⇄ Codex 討論與分派工作")
     parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--workspace", help="工作區（預設：往上找最近的 .agora 專案，找不到再退回 git 根目錄或目前資料夾）")
@@ -6010,6 +6062,8 @@ def main(argv=None):
         if job_thread and args.command in ("send", "reply", "auto", "summarize"):
             jobs.run(Path(job_thread), lambda: args.func(ws, args))
         args.func(ws, args)
+        if sys.stdout is not None:
+            sys.stdout.flush()
     except Exception as exc:
         record_report_event(
             ws.control_root,
