@@ -9,12 +9,12 @@ import hashlib
 import json
 import os
 import time
-import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 from agoralib import checkqueue, jobs
+from agoralib.atomicfile import atomic_write_text
 
 RELAY_ACTIVE = ("starting", "running", "waiting", "checking")
 TERMINAL = {"done", "failed", "stopped", "interrupted", "blocked", "needs_upgrade", "max_rounds",
@@ -33,12 +33,7 @@ def read_object(path):
 
 def atomic_write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
 def event(thread, kind, record, topic=""):

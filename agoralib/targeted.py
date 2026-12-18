@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from agoralib import baseline, checkqueue, config, jobs, quota, worktree
+from agoralib.atomicfile import atomic_write_text
 
 TARGETS_FILENAME = "test-targets.txt"
 LAST_RESULT_FILENAME = "test-last.json"
@@ -569,12 +570,7 @@ def _parse_tests_count(framework: str, output: str) -> Optional[int]:
 def _write_last_result(dispatch_dir: Path, record: Dict[str, object]) -> Path:
     """將最後一次局部測試摘要以原子寫入方式存成小型 JSON，供 status／結案摘要輕量讀取。"""
     path = dispatch_dir / LAST_RESULT_FILENAME
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    atomic_write_text(path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
     return path
 
 

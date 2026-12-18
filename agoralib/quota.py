@@ -19,7 +19,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,8 +26,10 @@ from pathlib import Path
 # quota.py is also launched directly by refresh_in_background.
 if __package__:
     from agoralib import executables, sandbox
+    from agoralib.atomicfile import atomic_write_text
 else:
     import executables, sandbox
+    from atomicfile import atomic_write_text
 
 if sys.platform.startswith("win"):
     try:
@@ -72,27 +73,7 @@ except OSError:  # 沙箱內的接手方可能無權建立
 
 def _write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent,
-            prefix=f".{path.name}.", suffix=".tmp", delete=False,
-        ) as handle:
-            temp_path = Path(handle.name)
-            json.dump(data, handle, ensure_ascii=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        for attempt in range(6):
-            try:
-                os.replace(temp_path, path)
-                return
-            except PermissionError as exc:
-                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-    finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False), fsync=True, mode=0o600)
 
 
 def _try_write_json(path: Path, data: dict) -> bool:

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agoralib import statusline  # noqa: E402
+from agoralib import atomicfile, statusline  # noqa: E402
 
 
 class TestStatusline(unittest.TestCase):
@@ -53,9 +53,11 @@ class TestStatusline(unittest.TestCase):
         self.snapshot.write_text('{"old": true}', encoding="utf-8")
         error = PermissionError("file busy")
         error.winerror = 5
-        with patch.object(os, "replace", side_effect=error) as replace, patch.object(statusline.time, "sleep") as sleep:
+        with patch.object(atomicfile, "_WINDOWS", True), \
+                patch.object(os, "replace", side_effect=error) as replace, \
+                patch.object(atomicfile.time, "sleep") as sleep:
             self.run_statusline()
-        self.assertEqual(replace.call_count, 6)
-        self.assertEqual(sleep.call_count, 5)
+        self.assertEqual(replace.call_count, len(atomicfile._RETRY_DELAYS) + 1)
+        self.assertEqual(sleep.call_count, len(atomicfile._RETRY_DELAYS))
         self.assertEqual(json.loads(self.snapshot.read_text(encoding="utf-8")), {"old": True})
         self.assertEqual(list(self.snapshot.parent.iterdir()), [self.snapshot])

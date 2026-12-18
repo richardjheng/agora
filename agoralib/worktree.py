@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from agoralib import checkqueue, checksummary, commitdoc, config, executables, ghapp, jobs, parties, quota, snapshot
+from agoralib.atomicfile import atomic_write_text
 
 try:
     import tomllib
@@ -175,9 +176,7 @@ def extend_scope(meta, values, reason, by, at=""):
 
 def save(meta):
     path = Path(meta["manifest"])
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
 
 
 def branch_prefix(worker):

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from agoralib import config, jobs
+from agoralib.atomicfile import atomic_write_text
 
 SLOTS_DIRNAME = "check-slots"
 TEST_SLOTS_DIRNAME = "test-slots"
@@ -218,9 +219,7 @@ def _read_entry(path: Path) -> Optional[dict]:
 
 
 def _write_entry(path: Path, data: dict):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False))
 
 
 def _next_seq(directory: Path) -> int:
@@ -236,9 +235,7 @@ def _next_seq(directory: Path) -> int:
             if entry and isinstance(entry.get("seq"), int) and entry["seq"] > current:
                 current = entry["seq"]
     nxt = current + 1
-    tmp = directory / "seq.tmp"
-    tmp.write_text(str(nxt), encoding="utf-8")
-    tmp.replace(seq_file)
+    atomic_write_text(seq_file, str(nxt))
     return nxt
 
 
