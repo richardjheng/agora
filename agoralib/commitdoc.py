@@ -227,7 +227,9 @@ def run_commit_check(root: Path, control_root: Path, *, message_file=None, rev=N
     """Run commit-doc check on a message file (staged changes) or an existing commit (--rev)."""
     if bool(message_file) == bool(rev):
         raise ValueError("請指定訊息檔路徑，或使用 --rev <commit>（兩者擇一）。")
-    rules = config.commit_doc_settings(config.load(control_root, strict=True).get("commit_doc"))
+    rules, output = config.effective_commit_doc_settings(
+        control_root, config.load(control_root, strict=True).get("commit_doc")
+    )
     if rules["mode"] == "off":
         return 0, ["commit_doc 模式為 off，略過檢查。"]
 
@@ -247,9 +249,9 @@ def run_commit_check(root: Path, control_root: Path, *, message_file=None, rev=N
     paths = [p for p in raw_paths.split("\0") if p]
     defects = check(message, paths, rules)
     if not defects:
-        return 0, [f"commit-check 通過（mode={rules['mode']}）。"]
+        return 0, [*output, f"commit-check 通過（mode={rules['mode']}）。"]
 
-    output = [f"commit-check 發現 {len(defects)} 項缺項（mode={rules['mode']}）："]
+    output.append(f"commit-check 發現 {len(defects)} 項缺項（mode={rules['mode']}）：")
     for item in defects:
         output.append(f"- {item['field']}: {item['reason']}")
     output.append("")

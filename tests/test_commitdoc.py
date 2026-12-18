@@ -136,6 +136,61 @@ class CommitCheckCliTests(unittest.TestCase):
     def test_commit_check_not_in_agent_commands(self):
         self.assertNotIn("commit-check", cli.AGENT_COMMANDS)
 
+    def test_zhanlu_commit_spec_and_explicit_mode_precedence(self):
+        msg_file = self.root / "COMMIT_MSG"
+        msg_file.write_text("Incomplete\n", encoding="utf-8")
+        project = self.root / ".agents" / "project.md"
+        code, out = self._run_cli("commit-check", str(msg_file))
+        self.assertEqual(code, 1)
+        self.assertNotIn("zhanlu", out)
+
+        project.parent.mkdir()
+        for field in ("", "- Commit 規範：無\n", "- Commit 規範：  \n"):
+            with self.subTest(field=field):
+                project.write_text(
+                    f"## 專案限制\n{field}\n### 欄位說明\n- Commit 規範：填寫方式\n",
+                    encoding="utf-8",
+                )
+                code, out = self._run_cli("commit-check", str(msg_file))
+                self.assertEqual(code, 1)
+                self.assertNotIn("zhanlu", out)
+
+        project.write_text("## 專案限制\n- Commit 規範： 公司提交手冊  \n", encoding="utf-8-sig")
+        config.save(self.root, {"commit_doc": {"lang": "en"}})
+        code, out = self._run_cli("commit-check", str(msg_file))
+        self.assertEqual(code, 0)
+        self.assertIn("偵測到 zhanlu Commit 規範「公司提交手冊」", out)
+        self.assertIn("mode=warn", out)
+
+        msg_file.write_text(BEHAVIOR, encoding="utf-8")
+        code, out = self._run_cli("commit-check", str(msg_file))
+        self.assertEqual(code, 0)
+        self.assertIn("偵測到 zhanlu Commit 規範「公司提交手冊」", out)
+
+        msg_file.write_text("Incomplete\n", encoding="utf-8")
+        for mode, expected in (("enforce", 1), ("warn", 0), ("off", 0)):
+            with self.subTest(mode=mode):
+                config.save(self.root, {"commit_doc": {"mode": mode}})
+                code, out = self._run_cli("commit-check", str(msg_file))
+                self.assertEqual(code, expected)
+                self.assertNotIn("zhanlu", out)
+
+    def test_zhanlu_project_read_errors_keep_enforce(self):
+        msg_file = self.root / "COMMIT_MSG"
+        msg_file.write_text("Incomplete\n", encoding="utf-8")
+        project = self.root / ".agents" / "project.md"
+        project.parent.mkdir()
+        project.mkdir()
+        for invalid_encoding in (False, True):
+            with self.subTest(invalid_encoding=invalid_encoding):
+                if invalid_encoding:
+                    project.rmdir()
+                    project.write_bytes(b"\xff")
+                code, out = self._run_cli("commit-check", str(msg_file))
+                self.assertEqual(code, 1)
+                self.assertIn("無法讀取 zhanlu .agents/project.md", out)
+                self.assertIn("mode=enforce", out)
+
     def test_message_file_modes_and_docs_only_blocks_skills(self):
         msg_file = self.root / "COMMIT_MSG"
         (self.root / "app.py").write_text("print(1)\n", encoding="utf-8")
