@@ -41,13 +41,16 @@ class TestPidAliveReuseAndBootTime(unittest.TestCase):
 
     def test_tasklist_fallback_checks_boot_time(self):
         tasklist_hit = subprocess.CompletedProcess([], 0, "python.exe                    4852 Console                    1     10,000 K\n", "")
+        expected_tasklist = Path(r"C:\Windows\System32\tasklist.exe")
         with patch.object(sys, "platform", "win32"), \
                 patch.object(jobs, "_win_process", side_effect=OSError("no win32")), \
-                patch.object(jobs.subprocess, "run", return_value=tasklist_hit), \
+                patch("agoralib.executables.resolve_windows_system_executable", return_value=expected_tasklist), \
+                patch.object(jobs.subprocess, "run", return_value=tasklist_hit) as run, \
                 patch.object(jobs, "_boot_time", return_value=1000.0):
             self.assertFalse(jobs.pid_alive(4852, 900.0))
             self.assertTrue(jobs.pid_alive(4852, 1100.0))
             self.assertTrue(jobs.pid_alive(4852, None))
+            self.assertEqual(run.call_args.args[0][0], str(expected_tasklist))
 
     def test_non_windows_boot_time_from_proc_stat_and_uptime(self):
         real_read_text = Path.read_text

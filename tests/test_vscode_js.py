@@ -195,6 +195,38 @@ const ext = require(path.join(process.env.TEST_VSCODE_DIR, "extension.js"));
     /找不到可用的 git 執行檔/
   );
   assert.strictEqual(execFileCalls.length, 2);
+
+  if (process.platform === "win32") {
+    const fakeTaskkillCwd = path.join(cwdDir, "taskkill.exe");
+    fs.writeFileSync(fakeTaskkillCwd, "MZ");
+    process.env.PATH = [cwdDir, hostDir].join(path.delimiter);
+    const resolvedTaskkill = ext.resolveWindowsSystemExecutable("taskkill");
+    assert.ok(resolvedTaskkill, "應解析到 System32\\taskkill.exe");
+    assert.ok(path.isAbsolute(resolvedTaskkill));
+    assert.notStrictEqual(path.resolve(resolvedTaskkill).toLowerCase(), path.resolve(fakeTaskkillCwd).toLowerCase());
+    assert.strictEqual(path.basename(path.dirname(resolvedTaskkill)).toLowerCase(), "system32");
+
+    const prevSysRoot = process.env.SystemRoot;
+    delete process.env.SystemRoot;
+    const fallbackTaskkill = ext.resolveWindowsSystemExecutable("taskkill");
+    assert.ok(fallbackTaskkill, "SystemRoot 缺失時應退回 C:\\Windows\\System32\\taskkill.exe");
+    assert.strictEqual(path.basename(path.dirname(fallbackTaskkill)).toLowerCase(), "system32");
+
+    const spawnBefore = spawnCalls.length;
+    ext.killTree({ pid: 4321, kill: () => {} });
+    assert.strictEqual(spawnCalls.length, spawnBefore + 1);
+    assert.strictEqual(path.resolve(spawnCalls[spawnBefore].cmd), path.resolve(fallbackTaskkill));
+    assert.deepStrictEqual(spawnCalls[spawnBefore].args, ["/pid", "4321", "/T", "/F"]);
+
+    process.env.SystemRoot = path.join(cwdDir, "missing-windows-root");
+    assert.strictEqual(ext.resolveWindowsSystemExecutable("taskkill"), undefined);
+    let killedByFallback = false;
+    ext.killTree({ pid: 4321, kill: () => { killedByFallback = true; } });
+    assert.strictEqual(killedByFallback, true, "找不到 taskkill.exe 時應退回 proc.kill()");
+    assert.strictEqual(spawnCalls.length, spawnBefore + 1);
+    if (prevSysRoot !== undefined) process.env.SystemRoot = prevSysRoot;
+    else delete process.env.SystemRoot;
+  }
 })().catch((err) => {
   console.error(err);
   process.exit(1);

@@ -220,6 +220,18 @@ function findOnPath(name, extraExcludedDirs = []) {
   return resolveTrustedExecutable(name, extraExcludedDirs);
 }
 
+function resolveWindowsSystemExecutable(name) {
+  const filename = /\.exe$/i.test(name) ? name : `${name}.exe`;
+  const sysRootKey = Object.keys(process.env).find((k) => k.toUpperCase() === "SYSTEMROOT");
+  const rawRoot = sysRootKey ? process.env[sysRootKey] : "";
+  const sysRoot = rawRoot && rawRoot.trim() && path.isAbsolute(rawRoot.trim())
+    ? rawRoot.trim()
+    : "C:\\Windows";
+  const candidate = path.join(sysRoot, "System32", filename);
+  if (!path.isAbsolute(candidate)) return undefined;
+  return isExecutableFile(candidate) || undefined;
+}
+
 /** 執行 Agora 的方式，依序：設定 agora.root → PATH 上的 agora 指令（pip install -e）→ 擴充套件內建的核心 */
 function agoraCommand() {
   const python = findPython({ configured: vscode.workspace.getConfiguration("agora").get("pythonPath") });
@@ -257,7 +269,23 @@ class AgoraError extends Error {}
 
 function killTree(proc) {
   if (process.platform === "win32") {
-    cp.spawn("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { windowsHide: true });
+    const taskkill = resolveWindowsSystemExecutable("taskkill");
+    if (!taskkill) {
+      const msg = "終止失敗：找不到 System32\\taskkill.exe，改用 proc.kill() 終止程序";
+      if (output && typeof output.appendLine === "function") output.appendLine(msg);
+      else console.error(msg);
+      try { proc.kill(); } catch {}
+      return;
+    }
+    const killer = cp.spawn(taskkill, ["/pid", String(proc.pid), "/T", "/F"], { windowsHide: true });
+    if (killer && typeof killer.on === "function") {
+      killer.on("error", (err) => {
+        const msg = `終止失敗：taskkill 啟動失敗（${err.message}），改用 proc.kill()`;
+        if (output && typeof output.appendLine === "function") output.appendLine(msg);
+        else console.error(msg);
+        try { proc.kill(); } catch {}
+      });
+    }
   } else {
     proc.kill();
   }
@@ -1916,6 +1944,8 @@ module.exports = {
   deactivate,
   findOnPath,
   resolveTrustedExecutable,
+  resolveWindowsSystemExecutable,
+  killTree,
   collectExcludedRoots,
   collectExactExcludedDirs,
   agoraCommand,

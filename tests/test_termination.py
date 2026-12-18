@@ -21,20 +21,42 @@ DENIED = subprocess.CompletedProcess(["taskkill"], 1, "", "Access is denied (san
 
 class TestTermination(unittest.TestCase):
     def test_taskkill_success_does_not_use_fallback(self):
+        expected_taskkill = Path(r"C:\Windows\System32\taskkill.exe")
         with patch.object(sys, "platform", "win32"), \
+                patch("agoralib.executables.resolve_windows_system_executable", return_value=expected_taskkill) as res_exe, \
                 patch.object(jobs.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
                 patch.object(jobs, "_kill_windows_fallback") as fallback:
             self.assertEqual(jobs.kill_tree(123), "")
+        res_exe.assert_called_once_with("taskkill")
         fallback.assert_not_called()
-        self.assertEqual(run.call_args.args[0], ["taskkill", "/pid", "123", "/T", "/F"])
+        argv = run.call_args.args[0]
+        self.assertEqual(argv, [str(expected_taskkill), "/pid", "123", "/T", "/F"])
+        self.assertTrue(Path(argv[0]).is_absolute())
+        self.assertEqual(Path(argv[0]).parent.name.lower(), "system32")
         self.assertEqual(run.call_args.kwargs["timeout"], 2)
 
+    def test_taskkill_missing_uses_fallback_with_diagnostic(self):
+        proc = Mock()
+        with patch.object(sys, "platform", "win32"), \
+                patch("agoralib.executables.resolve_windows_system_executable", return_value=None), \
+                patch.object(jobs.subprocess, "run") as run, \
+                patch.object(jobs, "_kill_windows_fallback", return_value=[]) as fallback, \
+                patch("sys.stderr", io.StringIO()) as err:
+            detail = jobs.kill_tree(123, proc)
+        run.assert_not_called()
+        fallback.assert_called_once_with(123, proc)
+        self.assertIn("找不到 System32\\taskkill.exe", detail)
+        self.assertIn("備援終止", detail)
+        self.assertEqual(err.getvalue().strip(), detail)
+
     def test_taskkill_errors_are_preserved_and_fallback_is_called(self):
+        expected_taskkill = Path(r"C:\Windows\System32\taskkill.exe")
         for failure in (DENIED, FileNotFoundError("taskkill missing"), subprocess.TimeoutExpired("taskkill", 2)):
             with self.subTest(failure=failure):
                 kwargs = {"side_effect": failure} if isinstance(failure, Exception) else {"return_value": failure}
                 proc = Mock()
                 with patch.object(sys, "platform", "win32"), \
+                        patch("agoralib.executables.resolve_windows_system_executable", return_value=expected_taskkill), \
                         patch.object(jobs.subprocess, "run", **kwargs), \
                         patch.object(jobs, "_kill_windows_fallback", return_value=[]) as fallback, \
                         patch("sys.stderr", io.StringIO()) as err:

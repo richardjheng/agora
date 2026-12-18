@@ -110,10 +110,16 @@ def pid_alive(pid: Optional[int], started: Optional[float] = None) -> bool:
             exists, created = _win_process(pid)
             win_no_created = exists and created is None
         except (OSError, AttributeError):
+            from agoralib import executables
             from agoralib.quota import NO_WINDOW   # 以腳本執行 launch 時用不到，不在開頭匯入
-            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
-                                 encoding="utf-8", errors="replace", **NO_WINDOW).stdout
-            exists, created = str(pid) in out.split(), None
+            tasklist_exe = executables.resolve_windows_system_executable("tasklist")
+            if tasklist_exe is None:
+                print("警告：無法確認程序存活（找不到 System32\\tasklist.exe）", file=sys.stderr)
+                exists, created = False, None
+            else:
+                out = subprocess.run([str(tasklist_exe), "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", **NO_WINDOW).stdout
+                exists, created = str(pid) in out.split(), None
     else:
         try:
             os.kill(pid, 0)
@@ -303,15 +309,20 @@ def kill_tree(pid: int, proc=None, *, process_group=False, windows_job=None) -> 
         return ""
     diagnostics = []
     if sys.platform.startswith("win"):
+        from agoralib import executables
         from agoralib.quota import NO_WINDOW
-        try:
-            result = subprocess.run(["taskkill", "/pid", str(pid), "/T", "/F"], capture_output=True,
-                                    text=True, errors="replace", timeout=2, **NO_WINDOW)
-            if result.returncode:
-                diagnostics.append(f"終止失敗：taskkill PID {pid} exit={result.returncode}："
-                                   f"{(result.stderr or result.stdout).strip()}")
-        except (OSError, subprocess.TimeoutExpired) as e:
-            diagnostics.append(f"終止失敗：taskkill PID {pid}：{e}")
+        taskkill_exe = executables.resolve_windows_system_executable("taskkill")
+        if taskkill_exe is None:
+            diagnostics.append(f"終止失敗：taskkill PID {pid}：找不到 System32\\taskkill.exe")
+        else:
+            try:
+                result = subprocess.run([str(taskkill_exe), "/pid", str(pid), "/T", "/F"], capture_output=True,
+                                        text=True, errors="replace", timeout=2, **NO_WINDOW)
+                if result.returncode:
+                    diagnostics.append(f"終止失敗：taskkill PID {pid} exit={result.returncode}："
+                                       f"{(result.stderr or result.stdout).strip()}")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                diagnostics.append(f"終止失敗：taskkill PID {pid}：{e}")
         if diagnostics:
             try:
                 failures = _kill_windows_fallback(pid, proc)
