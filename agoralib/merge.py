@@ -558,6 +558,23 @@ def build_merge_message(topic: str, worker: Optional[str], thread_name: str, met
         by = doc_exemption.get("by") or "未知"
         reason = doc_exemption.get("reason") or "已核准"
         evidence_notes.append(f"提交說明例外：{reason}（核准者：{by}）")
+    doc_edit = meta.get("doc_edit") if isinstance(meta.get("doc_edit"), dict) else {}
+    doc_conf = meta.get("doc_confirmation") if isinstance(meta.get("doc_confirmation"), dict) else {}
+    doc_edited_by = doc_edit.get("by") if (doc_edit.get("by") and doc_conf.get("status") == "confirmed") else None
+    doc_confirmed = (
+        ("user-adopted" if doc_conf.get("method") == "user_adopted" else "worker")
+        if doc_edited_by else None
+    )
+    if not doc_edited_by and commit_msg:
+        for line in commit_msg.splitlines():
+            if line.startswith("Agora-Doc-Edited-By:"):
+                doc_edited_by = line.split(":", 1)[1].strip() or None
+            elif line.startswith("Agora-Doc-Confirmed:"):
+                doc_confirmed = line.split(":", 1)[1].strip() or None
+    if doc_edited_by:
+        conf_label = doc_confirmed or "worker"
+        reason_part = f"；理由：{doc_conf['reason']}" if doc_conf.get("reason") else ""
+        evidence_notes.append(f"提交說明補寫：{doc_edited_by}（確認：{conf_label}{reason_part}）")
     evidence_notes.append("整合驗證：整合驗證將在合併結果上執行，結果記錄於分派 manifest 的 merge_record")
 
     summary = parsed["summary"]
@@ -585,6 +602,10 @@ def build_merge_message(topic: str, worker: Optional[str], thread_name: str, met
     if commit_sha:
         trailers.append(f"Agora-Commit: {commit_sha}")
     trailers.append(f"Agora-Doc: {doc_kind}")
+    if doc_edited_by:
+        trailers.append(f"Agora-Doc-Edited-By: {doc_edited_by}")
+    if doc_confirmed:
+        trailers.append(f"Agora-Doc-Confirmed: {doc_confirmed}")
     paragraphs = [header, body_text]
     if parsed["issue_references"]:
         paragraphs.append("\n".join(parsed["issue_references"]))

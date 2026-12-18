@@ -476,7 +476,7 @@ def _is_check_interrupted(meta: Optional[dict]) -> bool:
 
 def _finalize_relay_status(thread: Path, meta: Optional[dict], error) -> str:
     status = (meta or {}).get("commit_status")
-    if status in ("needs_doc", "awaiting_acceptance"):
+    if status in ("needs_doc", "needs_doc_confirmation", "doc_disputed", "awaiting_acceptance"):
         return status
     if not error:
         return "done"
@@ -1673,7 +1673,7 @@ def _cmd_resume_locked(ws: Workspace, args):
             else:
                 added_paths = []
                 if meta.get("commit_status") in ("failed", "check_failed", "check_failed_preexisting", "needs_doc",
-                                                 *checkqueue.RELAY_INTERRUPTED_STATUSES, "no_changes"):
+                                                 "doc_disputed", *checkqueue.RELAY_INTERRUPTED_STATUSES, "no_changes"):
                     meta["commit_status"] = "pending"
                     meta.pop("error", None)
             if (meta.get("commands") or {}).get("context_files"):
@@ -2120,16 +2120,87 @@ def finish_finalize(thread: Path, relay: dict, meta: dict, error=None, *, finali
         add_system_note(thread, tt["summary"])
 
 
+def _start_doc_confirmation_resume(ws: Workspace, thread: Path, meta: dict, relay: dict, *, owner: str) -> dict:
+    """Resume the original worker for one round to confirm host-edited commit-message.md."""
+    worker = meta.get("worker") or (relay or {}).get("worker") or meta.get("initial_worker")
+    editor = (meta.get("doc_edit") or {}).get("by") or "主持方"
+    if not worker or worker not in ws.enabled():
+        raise worktree.WorktreeError(f"原接手方 {worker or '未知'} 未啟用或不存在，無法續跑確認。")
+    if sandbox.network_restricted():
+        raise worktree.WorktreeError("目前處於離線／網路受限沙箱，無法續跑原接手方確認。")
+    plan = {"level": relay.get("tier"), "model": relay.get("model"), "effort": relay.get("effort"),
+            "source": relay.get("model_source") or "沿用原分派", "model_known": bool(relay.get("model_known"))}
+    u = party_usage(worker, plan.get("model"))
+    if not shares.eligible([worker], {worker: 1}, {worker: u}):
+        raise worktree.WorktreeError(f"原接手方 {NAMES[worker]} 額度不足或不合格，無法續跑確認。")
+    mark = quota.blocked(worker)
+    if mark:
+        raise worktree.WorktreeError(f"原接手方 {NAMES[worker]} 目前被標記為無法使用（{mark.get('reason')}），無法續跑確認。")
+    guard_agy_assignment(worker, meta.get("commands") or {})
+    paths = relay_paths(thread)
+    with shares.dispatch_lock(ws.control_root), thread_lock(thread, wait=WORKER_LOCK_WAIT):
+        state = load_state(thread)
+        key = meta["dispatch_id"]
+        meta["commit_status"] = "needs_doc_confirmation"
+        meta.pop("error", None)
+        worktree.save(meta)
+        if (state.get("finalizer") or {}).get("finalize_id") == relay.get("finalize_id"):
+            state.pop("finalizer", None)
+        resume_count = int(relay.get("resume_count") or 0) + 1
+        resume_id = uuid.uuid4().hex
+        resumed_relay = {**relay}
+        for stale_key in ("finalize_id", "finalize_passed", "finalize_previous_pid", "finalize_previous_pid_started"):
+            resumed_relay.pop(stale_key, None)
+        resumed_relay.update({
+            "from": owner,
+            "worker": worker,
+            "status": "starting",
+            "rounds": int(relay.get("rounds") or 0),
+            **{k: meta.get(k) for k in worktree.FIELDS},
+            "allowed_paths": meta["allowed_paths"],
+            "dispatch_id": key,
+            "dispatch_created": False,
+            "started": now_str(),
+            "started_ts": time.time(),
+            "updated": now_str(),
+            "error": None,
+            "waiting_until": None,
+            "blocked_reason": None,
+            "resume_count": resume_count,
+            "resume_id": resume_id,
+            "run_id": resume_id,
+            "doc_confirm_mode": True,
+        })
+        add_message(thread, state, owner, f"【提交說明確認 → {NAMES[worker]}】\n提交說明已由 {editor} 補寫，請確認技術主張。")
+        state["relay"] = resumed_relay
+        save_state(thread, state)
+        archive_relay(thread, resumed_relay)
+        append_progress(thread, f"提交說明確認（續跑第 {resume_count} 次）", f"由 {editor} 補寫，請 {NAMES[worker]} 確認。")
+    entry = AGORA_ROOT_DIR / "agora.py"
+    pid = jobs.spawn([sys.executable, str(entry), "--workspace", str(ws.root), "_work", thread.name,
+                      "--dispatch-id", key, "--run-id", resume_id],
+                     ws.root, paths["log"], paths["log"], append=True)
+    return update_relay(thread, pid=pid, pid_started=jobs.pid_started(pid), dispatch_created=True)
+
+
 def cmd_finalize(ws: Workspace, args):
     """Host-only recovery of retained work, always through the checked commit path."""
     guard_nested()
     accept = getattr(args, "accept_preexisting", False)
     doc_exempt = getattr(args, "doc_exempt", False)
+    doc_edited_by = getattr(args, "doc_edited_by", None)
+    doc_adopt = getattr(args, "doc_adopt", False)
     reason = getattr(args, "reason", None)
     if doc_exempt:
         guard_user_only("finalize --doc-exempt", ws)
         if not (reason or "").strip():
             sys.exit("--doc-exempt 必須提供非空的 --reason")
+    if doc_adopt:
+        guard_user_only("finalize --doc-adopt", ws)
+        if getattr(args, "sender", None) and canonical(args.sender) != HUMAN:
+            sys.exit("只有使用者（--from user）可以採認補寫的提交說明，AI 不能代替使用者採認。")
+        if not (reason or "").strip():
+            sys.exit("--doc-adopt 必須提供非空的 --reason（使用者原話或理由）")
     raw_priority = getattr(args, "priority", None)
     raw_priority_reason = getattr(args, "priority_reason", None)
     if raw_priority is not None or raw_priority_reason is not None:
@@ -2140,8 +2211,8 @@ def cmd_finalize(ws: Workspace, args):
         sys.exit(str(exc))
     if accept and not (reason or "").strip():
         sys.exit("--accept-preexisting 必須提供非空的 --reason")
-    if reason and not (accept or doc_exempt):
-        sys.exit("--reason 必須搭配 --accept-preexisting 或 --doc-exempt")
+    if reason and not (accept or doc_exempt or doc_adopt):
+        sys.exit("--reason 必須搭配 --accept-preexisting、--doc-exempt 或 --doc-adopt")
     thread = ws.resolve_thread(args.thread)
     started = False
     recovered_commit = False
@@ -2207,14 +2278,40 @@ def cmd_finalize(ws: Workspace, args):
             append_progress(thread, "驗證優先序", priority_note)
         if started:
             extra = {"doc_exempt": True} if doc_exempt else {}
-            meta = worktree.finalize(meta, run_task_check, lambda: not stop_requested(thread),
-                                    accept_preexisting=accept, reason=reason, **extra,
-                                    sender=getattr(args, "sender", None) or relay.get("from") or HUMAN)
+            if doc_edited_by:
+                extra["doc_edited_by"] = doc_edited_by
+            if doc_adopt:
+                extra["doc_adopt"] = True
+            effective_sender = HUMAN if doc_adopt else (getattr(args, "sender", None) or relay.get("from") or HUMAN)
+            try:
+                meta = worktree.finalize(meta, run_task_check, lambda: not stop_requested(thread),
+                                         accept_preexisting=accept, reason=reason, **extra,
+                                         sender=effective_sender)
+            except worktree.DocConfirmationRequired as exc:
+                owner = getattr(args, "sender", None) or relay.get("from") or HUMAN
+                try:
+                    resumed = _start_doc_confirmation_resume(ws, thread, meta, relay, owner=owner)
+                except (worktree.WorktreeError, OSError, ValueError, CallError, SystemExit) as resume_exc:
+                    editor = (meta.get("doc_edit") or {}).get("by") or doc_edited_by or "<party>"
+                    hint_msg = (
+                        f"{resume_exc} 若接手方缺席或無法續跑，可由使用者具名採認：\n"
+                        f'agora finalize "{thread.name}" --dispatch-id {meta["dispatch_id"]} '
+                        f'--doc-edited-by {editor} --doc-adopt --reason "<使用者原話或理由>"'
+                    )
+                    finish_finalize(thread, relay, meta, hint_msg)
+                    sys.exit(f"finalize 未提交：{hint_msg}")
+                print(
+                    f"提交說明已由 {(meta.get('doc_edit') or {}).get('by') or doc_edited_by} 補寫，"
+                    f"已續跑原接手方 {NAMES[resumed['worker']]} 確認技術主張（背景程序 PID {resumed['pid']}）。"
+                )
+                print(f"查詢：{agora_cmd()} status {thread.name} --wait 540")
+                return
         finish_finalize(thread, relay, meta, finalize_passed=started or recovered_commit)
     except (worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         draft_info = (meta or {}).get("report_draft") if isinstance(meta, dict) else None
         if (not draft_info and not isinstance(exc, worktree.AppIdentityError)
-                and (meta or {}).get("commit_status") != "needs_doc" and not _is_check_interrupted(meta)):
+                and (meta or {}).get("commit_status") not in ("needs_doc", "needs_doc_confirmation", "doc_disputed")
+                and not _is_check_interrupted(meta)):
             draft_info = record_report_event(
                 ws.control_root,
                 _finalize_failure_event(thread, meta if isinstance(meta, dict) else None, exc),
@@ -2754,7 +2851,22 @@ def cmd_work(ws: Workspace, args):
                 update_relay(thread, status="stopped", error="零權重實作未取得使用者明確覆寫。")
                 return
         denial_note = ""
-        if doc_repair:
+        doc_confirm_mode = bool(
+            task and task.get("commit_status") == "needs_doc_confirmation"
+            and isinstance(task.get("doc_edit"), dict)
+            and not relay.get("resume_added_paths")
+        )
+        if doc_confirm_mode:
+            doc_editor = (task.get("doc_edit") or {}).get("by") or "主持方"
+            prompt += (
+                f"\n\n【提交說明確認】主持方（{doc_editor}）已補寫控制目錄的提交說明（{task['commit_message']}）。\n"
+                "請讀取該提交說明與你的程式碼變更（`git diff`），確認其中的技術主張、測試證據與影響範圍是否符合實際實作。\n"
+                "不要修改程式碼或 `commit-message.md`。\n"
+                "請在回覆的最後一行寫：\n"
+                "- 同意時：`【確認提交說明】`\n"
+                "- 有異議時：`【異議】<具體理由>`"
+            )
+        elif doc_repair:
             prompt += ("\n\n【提交說明補寫】只修改控制目錄的 commit-message.md，"
                        "逐項補齊以下缺項，再回覆【工作完成】。\n" + doc_repair)
         state = load_state(thread)
@@ -2901,12 +3013,82 @@ def cmd_work(ws: Workspace, args):
             add_system_note(thread, f"⬆️ {msg}")
             append_progress(thread, "需要升級", msg)
             return
-        if has_marker(reply, "【工作完成】") or (doc_repair and not has_marker(reply, "【已暫停】")):
+        if doc_confirm_mode:
+            if has_marker(reply, "【異議】"):
+                dispute_lines = []
+                capturing = False
+                for line in reply.splitlines():
+                    if "【異議】" in line:
+                        capturing = True
+                        after = line.split("【異議】", 1)[1].strip(" ：:")
+                        if after:
+                            dispute_lines.append(after)
+                    elif capturing:
+                        dispute_lines.append(line)
+                dispute_reason = "\n".join(dispute_lines).strip() or "接手方未提供具體理由"
+                doc_edit = task.get("doc_edit") or {}
+                task["doc_confirmation"] = {
+                    "method": "worker_disputed",
+                    "status": "disputed",
+                    "by": worker,
+                    "reason": dispute_reason,
+                    "time": now_str(),
+                    "original_sha": doc_edit.get("original_sha"),
+                    "edited_sha": doc_edit.get("edited_sha"),
+                }
+                task["commit_status"] = "doc_disputed"
+                task["error"] = f"{NAMES[worker]} 對補寫的提交說明提出異議：{dispute_reason}"
+                worktree.save(task)
+                update_relay(thread, status="doc_disputed", error=task["error"],
+                             **{k: task.get(k) for k in worktree.FIELDS})
+                append_progress(thread, "提交說明確認：接手方異議", dispute_reason)
+                add_system_note(thread, f"⚠️ {NAMES[worker]} 對補寫的提交說明提出異議：{dispute_reason}")
+                return
+            if has_marker(reply, "【確認提交說明】"):
+                doc_edit = task.get("doc_edit") or {}
+                if worktree.commit_message_sha(task) != doc_edit.get("edited_sha"):
+                    msg = "確認期間 commit-message.md 內容已變動，舊確認無效，請重新執行 finalize。"
+                    task["commit_status"] = "needs_doc_confirmation"
+                    task.pop("doc_confirmation", None)
+                    task["error"] = msg
+                    worktree.save(task)
+                    update_relay(thread, status="needs_doc_confirmation", error=msg,
+                                 **{k: task.get(k) for k in worktree.FIELDS})
+                    append_progress(thread, "提交說明確認失效", msg)
+                    return
+                task["doc_confirmation"] = {
+                    "method": "worker_confirmed",
+                    "status": "confirmed",
+                    "by": worker,
+                    "reason": "",
+                    "time": now_str(),
+                    "original_sha": doc_edit.get("original_sha"),
+                    "edited_sha": doc_edit.get("edited_sha"),
+                }
+                task["commit_status"] = "pending"
+                task.pop("error", None)
+                worktree.save(task)
+                append_progress(thread, "提交說明確認：接手方已確認", f"{NAMES[worker]} 已確認補寫的提交說明。")
+                add_system_note(thread, f"✅ {NAMES[worker]} 已確認補寫的提交說明，繼續執行驗證與提交。")
+            elif has_marker(reply, "【已暫停】"):
+                update_relay(thread, status="stopped")
+                return
+            else:
+                msg = f"{NAMES[worker]} 未回覆【確認提交說明】或【異議】，停在 needs_doc_confirmation。"
+                task["error"] = msg
+                worktree.save(task)
+                update_relay(thread, status="needs_doc_confirmation", error=msg,
+                             **{k: task.get(k) for k in worktree.FIELDS})
+                append_progress(thread, "提交說明確認未完成", msg)
+                return
+        if (doc_confirm_mode and has_marker(reply, "【確認提交說明】")) or has_marker(reply, "【工作完成】") or (doc_repair and not has_marker(reply, "【已暫停】")):
             tt = targeted.dispatch_test_summary(relay) if task else None
             if task:
                 if stop_requested(thread):
                     update_relay(thread, status="stopped")
                     return
+                if not doc_confirm_mode:
+                    worktree.record_doc_submission(task)
                 update_relay(thread, status="checking")
                 try:
                     # A successful CLI return must include confirmed process exit.
@@ -2941,7 +3123,8 @@ def cmd_work(ws: Workspace, args):
                                                          *checkqueue.RELAY_INTERRUPTED_STATUSES):
                         task["commit_status"] = "failed"
                     if (not isinstance(exc, worktree.AppIdentityError)
-                            and task.get("commit_status") != "needs_doc" and not task.get("report_draft")
+                            and task.get("commit_status") not in ("needs_doc", "needs_doc_confirmation", "doc_disputed")
+                            and not task.get("report_draft")
                             and not _is_check_interrupted(task)):
                         draft_info = record_report_event(ws.control_root, _finalize_failure_event(thread, task, exc), thread=thread)
                         if draft_info:
@@ -5807,7 +5990,11 @@ def main(argv=None):
     p.add_argument("--dispatch-id", help="收尾指定的隔離分派；預設最近一次")
     p.add_argument("--accept-preexisting", action="store_true", help="主持方明確核准所有已證實的既有失敗；仍須完整驗證")
     p.add_argument("--doc-exempt", action="store_true", help="主持方具名核准提交說明例外")
-    p.add_argument("--reason", help="核准既有失敗或提交說明例外的理由")
+    p.add_argument("--doc-edited-by", choices=("claude", "codex", "agy", "user"),
+                   help="主持方補寫 commit-message.md 時具名補寫者")
+    p.add_argument("--doc-adopt", action="store_true",
+                   help="接手方缺席或無法續跑時，由使用者具名採認補寫的提交說明（須搭配 --reason）")
+    p.add_argument("--reason", help="核准既有失敗、提交說明例外或使用者採認的理由")
     p.add_argument("--priority", choices=checkqueue.PRIORITIES, help="驗證排隊優先序：normal 或 urgent（急件，主持方限定）")
     p.add_argument("--priority-reason", help="設定驗證優先序的理由（--priority urgent 必填）")
     p.add_argument("--from", dest="sender", choices=who, help="記錄核准或操作主持方；預設分派發起方")

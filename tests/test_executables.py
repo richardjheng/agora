@@ -102,6 +102,7 @@ class TrustedGitTests(unittest.TestCase):
             ("quota.py", ("claude", "antigravity")),          # main() 過期刷新對象
             ("quota_hook.py", ("claude", "antigravity")),     # hook 過期刷新對象
             ("worktree.py", ("claude", "codex", "agy")),      # BRANCH_PREFIXES 分支前綴
+            ("worktree.py", ("claude", "codex", "agy", "user")),  # DOC_EDITORS 補寫者代號
         }
         subprocess_callees = {
             "run", "Popen", "call", "check_call", "check_output",

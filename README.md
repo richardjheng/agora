@@ -170,15 +170,14 @@ VSCode 面板分派狀態與終端皆會顯示獨立 branch、worktree 位置與
 `lang`（預設 `zh`，也接受 `en`）、`docs_paths`、`behavior_doc_paths` 與 `extra_evidence`。
 派工範本要求「為什麼／證據／邊界」三段及 `Agora-Doc: behavior` 或 `Agora-Doc: docs-only`。
 行為變更需列可查核的證據。純文件變更每段可簡寫一句，AI 行為指引屬於行為變更。
-缺項會先請接手方補寫一次，仍不符則停在 `needs_doc`。主持方可補寫後重跑 `finalize` 或續跑分派，
-也可用 `finalize --doc-exempt --reason "理由"` 記錄例外。尚未凍結文件規則的舊分派只會提示。
+缺項會先請接手方補寫一次，仍不符則停在 `needs_doc`。接手方宣告完成或補寫完成時會在 manifest 記錄 `doc_submitted_sha`；主持方若修改控制目錄的 `commit-message.md`（內容雜湊與 `doc_submitted_sha` 不同），執行 `finalize` 時必須具名 `--doc-edited-by <claude|codex|agy|user>`。預設會續跑原接手方一輪確認技術主張（最後一行回覆「【確認提交說明】」或「【異議】＋理由」；有異議則停在 `doc_disputed` 不提交；確認後若再改稿則舊確認失效）。接手方缺席或無法續跑時，只能由使用者具名採認：`finalize ... --doc-edited-by <party> --doc-adopt --reason "使用者原話或理由"`（AI 不可代替使用者採認）。確認或採認後提交會加上 `Agora-Doc-Edited-By` 與 `Agora-Doc-Confirmed: worker|user-adopted` trailer，也可用 `finalize --doc-exempt --reason "理由"` 記錄例外。沒有 `doc_submitted_sha` 的舊分派或未凍結文件規則者只提示、不阻擋。
 
 一般對話或本機開發可使用 `agora commit-check <訊息檔>`（比對 staged 變更）或 `agora commit-check --rev <commit>`（比對該提交變更，merge commit 取 first-parent 差異）依工作區 `commit_doc` 檢查訊息；`mode=off` 直接通過、`warn` 印出缺項但回傳 0、`enforce` 有缺項回傳 1。`agora install` **不會**自動安裝 git hook；若要自行選用，可在 `.git/hooks/commit-msg` 加入一行：
 ```sh
 agora commit-check "$1"
 ```
 
-`agora merge` 建立合併提交時，會從分派提交彙整摘要與「為什麼／證據／邊界」三段（舊格式無三段時註記「原提交未採用三段格式」並照常附摘要），於「證據」段標明分派驗證對應的 commit SHA 與 tree SHA（及已核准既有失敗／doc 例外），並附上 `Agora-Commit` trailer。整合驗證於 merge commit 建立後在合併結果上執行，結果與實際驗證的 `merge_sha`、`merge_tree_sha` 記錄於分派 manifest 的 `merge_record`，**不 amend 或改寫已建立的 merge commit**。
+`agora merge` 建立合併提交時，會從分派提交彙整摘要與「為什麼／證據／邊界」三段（舊格式無三段時註記「原提交未採用三段格式」並照常附摘要），於「證據」段標明分派驗證對應的 commit SHA 與 tree SHA（及已核准既有失敗／doc 例外／補寫與確認資訊），並附上 `Agora-Commit`（及若有補寫則保留 `Agora-Doc-Edited-By`、`Agora-Doc-Confirmed`）trailer。整合驗證於 merge commit 建立後在合併結果上執行，結果與實際驗證的 `merge_sha`、`merge_tree_sha` 記錄於分派 manifest 的 `merge_record`，**不 amend 或改寫已建立的 merge commit**。
 
 `commit_policy` 預設為 `auto_on_check`。設為 `user_approved` 時，驗證完成後會停在
 `awaiting_acceptance`。使用者明確指示後執行
