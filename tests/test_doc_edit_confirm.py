@@ -11,13 +11,18 @@ from unittest.mock import patch
 from agoralib import cli, config, merge, trust, worktree
 
 try:
+    from ._human_env import isolate_human_environment
     from . import test_worktree as fixtures
 except ImportError:
+    from _human_env import isolate_human_environment
     import test_worktree as fixtures
 
 
 class DocEditAndConfirmationTests(unittest.TestCase):
-    setUp = fixtures.WorktreeTests.setUp
+    def setUp(self):
+        isolate_human_environment(self)
+        fixtures.WorktreeTests.setUp(self)
+
     task = fixtures.WorktreeTests.task
     message = fixtures.WorktreeTests.message
     modify = fixtures.WorktreeTests.modify

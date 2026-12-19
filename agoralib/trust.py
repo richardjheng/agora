@@ -12,18 +12,29 @@ import json
 import os
 import re
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agoralib import config, executables, quota
-from agoralib.parties import AI_PARTIES
+from agoralib.parties import AI_PARTIES, NESTED_ENV
 
 NONINTERACTIVE_ENV = "AGORA_NONINTERACTIVE"
 TRUST_FILENAME = "trusted_workspaces.json"
 KNOWN_CORES_FILENAME = "known_cores.json"
 HOOK_RUNNER_FILENAME = "hook_runner.py"
 UNTRUSTED_TAG = "工作區未信任"
+
+# Claude Code documents CLAUDECODE. Codex injects thread and session IDs into shell commands.
+# Keep the remaining markers for compatibility with the existing handoff guard.
+_AI_ENV = (
+    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
+    "CODEX_CI", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+    "ANTIGRAVITY", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_SESSION_ID", "ANTIGRAVITY_CLI",
+    "AGY_AGENT", "AGY_SESSION_ID",
+)
 
 # 日後新增任何會執行程式或放寬權限的頂層設定欄位，只需加到此 tuple 即可一併納入指紋
 EXTRA_TRUSTED_KEYS: tuple[str, ...] = ()
@@ -169,7 +180,11 @@ def _normalize_party_privileges(raw_parties: Any) -> Dict[str, Dict[str, Any]]:
         else:
             sub_val = copy.deepcopy(raw_sub)
         entry: Dict[str, Any] = {"sandbox": sandbox_val, "subagents": sub_val}
-        for extra_key in sorted(set(item) - {"enabled", "model", "effort", "share", "tiers", "sandbox", "subagents"}):
+        if "env_passthrough" in item:
+            entry["env_passthrough"] = copy.deepcopy(item["env_passthrough"])
+        for extra_key in sorted(set(item) - {
+            "enabled", "model", "effort", "share", "tiers", "sandbox", "subagents", "env_passthrough",
+        }):
             # 保留未知的權限／執行相關欄位，避免新增欄位悄悄繞過指紋
             if any(token in extra_key.lower() for token in {"exec", "cmd", "command", "dir", "path", "sandbox", "hook", "env", "perm", "allow"}):
                 entry[extra_key] = copy.deepcopy(item[extra_key])
@@ -594,15 +609,47 @@ def format_preview(workspace: Path | str, info: Optional[Dict[str, Any]] = None)
     return "\n".join(lines)
 
 
+def is_agora_invocation() -> bool:
+    from agoralib import jobs, worktree
+
+    return any(os.getenv(key) for key in (
+        NESTED_ENV, worktree.DISPATCH_ENV, worktree.MANIFEST_ENV, worktree.WORK_ENV, jobs.JOB_ENV,
+    ))
+
+
+def is_ai_cli_session() -> bool:
+    terminal = os.environ.get("TERM_PROGRAM", "").casefold()
+    return any(os.getenv(key) for key in _AI_ENV) or terminal in {"antigravity", "claude-code", "codex"}
+
+
 def is_interactive_session(*, is_ai_or_dispatch: bool = False) -> bool:
     """是否允許在終端互動詢問使用者確認（AI、分派環境、非 TTY 或 AGORA_NONINTERACTIVE=1 一律為 False）。"""
-    if is_ai_or_dispatch or os.environ.get(NONINTERACTIVE_ENV) == "1":
+    if (is_ai_or_dispatch or is_agora_invocation() or is_ai_cli_session()
+            or os.environ.get(NONINTERACTIVE_ENV) == "1"):
         return False
-    import sys
     try:
         return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
     except Exception:
         return False
+
+
+def require_human_terminal(action: str) -> None:
+    if is_agora_invocation() or is_ai_cli_session():
+        raise TrustError(f"只有使用者本人可以執行 {action}；AI 或分派環境禁止操作。")
+    if not is_interactive_session():
+        raise TrustError(f"請由使用者本人在互動終端執行 {action} 並確認。")
+
+
+def require_human_confirmation(action: str, prompt: str, expected_text: Optional[str] = None) -> bool:
+    """在使用者的互動終端確認。指定確認文字時必須完全相符。"""
+    require_human_terminal(action)
+    try:
+        answer = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if expected_text is not None:
+        return answer == expected_text
+    return answer.strip().lower() in ("y", "yes")
 
 
 def ensure_trusted(
@@ -623,15 +670,11 @@ def ensure_trusted(
             )
         return info
     reason = info.get("reason")
-    if expected_fingerprint is None and interactive and reason in (
+    if expected_fingerprint is None and interactive and is_interactive_session() and reason in (
         "not_trusted", "revoked", "fingerprint_mismatch", "repo_changed",
     ):
         print(format_preview(workspace, info), flush=True)
-        try:
-            answer = input("確認信任以上設定並寫入使用者信任清單？[y/N] ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            answer = ""
-        if answer in ("y", "yes"):
+        if require_human_confirmation("agora trust", "確認信任以上設定並寫入使用者信任清單？[y/N] "):
             grant(workspace, store_path=store_path, expected_fingerprint=info["fingerprint"])
             updated = inspect_workspace(workspace, store_path=store_path, frozen_commands=frozen_commands)
             if updated["trusted"]:

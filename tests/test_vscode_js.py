@@ -23,7 +23,10 @@ class VSCodeJavaScriptTests(unittest.TestCase):
             self.assertIsNotNone(node, "Node.js is required on PATH to run the VS Code tests.")
             files = sorted(path for path in VSCODE_DIR.glob("test/*.test.js") if path.is_file())
             self.assertTrue(files, f"No tests matched {VSCODE_DIR / 'test/*.test.js'}.")
-            command = [node, "--test", *(path.relative_to(VSCODE_DIR).as_posix() for path in files)]
+            command = [
+                node, "--test", "--test-reporter=tap",
+                *(path.relative_to(VSCODE_DIR).as_posix() for path in files),
+            ]
 
             deadline = monotonic() + TIMEOUT_SECONDS
             timed_out = False

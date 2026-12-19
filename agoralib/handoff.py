@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from agoralib import config, executables, ghapp, jobs, parties, quota, worktree
+from agoralib import config, executables, ghapp, jobs, parties, quota, trust
 from agoralib.atomicfile import atomic_write_text
 
 REF_PREFIX = "wip/"
@@ -45,14 +45,6 @@ _ORIGIN_URL = re.compile(
     r"(?:https://github\.com(?::443)?/|git@github\.com:|"
     r"ssh://git@(?:github\.com(?::22)?|ssh\.github\.com:443)/)"
     r"([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/?", re.IGNORECASE,
-)
-_AI_ENV = (
-    parties.NESTED_ENV, worktree.DISPATCH_ENV, worktree.MANIFEST_ENV, worktree.WORK_ENV, jobs.JOB_ENV,
-    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
-    "CODEX_CI", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX",
-    "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
-    "ANTIGRAVITY", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_SESSION_ID", "ANTIGRAVITY_CLI",
-    "AGY_AGENT", "AGY_SESSION_ID",
 )
 
 
@@ -511,16 +503,12 @@ def _active_record(path, key):
     return record
 
 
-def _guard_human():
-    terminal = os.environ.get("TERM_PROGRAM", "").casefold()
-    if any(os.environ.get(key) for key in _AI_ENV) or terminal in {"antigravity", "claude-code", "codex"}:
-        raise HandoffError("只有使用者本人可以執行 agora handoff authorize，AI 或 Agora 呼叫時禁止操作")
-    if not _interactive():
-        raise HandoffError("agora handoff authorize 需要互動終端")
-
-
 def authorize(control_root, days=7, *, emit=print):
-    _guard_human()
+    action = "agora handoff authorize"
+    try:
+        trust.require_human_terminal(action)
+    except trust.TrustError as exc:
+        raise HandoffError(str(exc)) from exc
     if type(days) is not int or not 1 <= days <= 30:
         raise HandoffError("--days 必須介於 1 到 30")
     project = _project(control_root)
@@ -529,10 +517,12 @@ def authorize(control_root, days=7, *, emit=print):
     _verify_repository(info, name, project.repo_id)
     _verify_origin_denied(project, token)
     try:
-        typed = input(f"輸入 {name}，授權此專案推送 {REF_PREFIX}*，有效 {days} 天：")
-    except EOFError:
-        raise HandoffError("未確認 handoff 推送授權") from None
-    if typed != name:
+        confirmed = trust.require_human_confirmation(
+            action, f"輸入 {name}，授權此專案推送 {REF_PREFIX}*，有效 {days} 天：", expected_text=name,
+        )
+    except trust.TrustError as exc:
+        raise HandoffError(str(exc)) from exc
+    if not confirmed:
         raise HandoffError("輸入的 full_name 不符，授權未寫入")
     path = _store_path(project.root)
     with _store_lock(path):

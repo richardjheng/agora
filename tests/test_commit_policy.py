@@ -4,13 +4,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agoralib import cli, config, jobs, merge, trust, worktree
+from agoralib import cli, config, merge, trust, worktree
 
 try:
+    from ._human_env import isolate_human_environment
     from . import test_finalize as fixtures
     from . import test_resume as resume_fixtures
     from . import test_worktree as worktree_fixtures
 except ImportError:
+    from _human_env import isolate_human_environment
     import test_finalize as fixtures
     import test_resume as resume_fixtures
     import test_worktree as worktree_fixtures
@@ -18,12 +20,8 @@ except ImportError:
 
 class CommitPolicyTests(unittest.TestCase):
     def setUp(self):
+        isolate_human_environment(self)
         fixtures.FinalizeTests.setUp(self)
-        host_env = {key: "" for key in (cli.NESTED_ENV, worktree.DISPATCH_ENV, worktree.MANIFEST_ENV,
-                                        worktree.WORK_ENV, jobs.JOB_ENV)}
-        env = patch.dict(os.environ, host_env)
-        env.start()
-        self.addCleanup(env.stop)
 
     task = fixtures.FinalizeTests.task
     message = fixtures.FinalizeTests.message
@@ -114,8 +112,15 @@ class CommitPolicyTests(unittest.TestCase):
 
     def test_host_only_guards_and_doc_exemption(self):
         meta = self.pending()
-        for env in ({cli.NESTED_ENV: "1"}, {worktree.DISPATCH_ENV: meta["dispatch_id"]}):
-            with patch.dict(os.environ, env), self.assertRaisesRegex(SystemExit, "只有使用者"):
+        for env in (
+            {cli.NESTED_ENV: "1"},
+            {worktree.DISPATCH_ENV: meta["dispatch_id"]},
+            {"CLAUDECODE": "1"},
+            {"CODEX_THREAD_ID": "test-thread"},
+            {"TERM_PROGRAM": "codex"},
+        ):
+            with self.subTest(marker=next(iter(env))), patch.dict(os.environ, env), \
+                    self.assertRaisesRegex(SystemExit, "只有使用者"):
                 self.accept(meta)
         config.save(self.root, {"commit_policy": "auto_on_check"})
         meta = self.retained("exempt")

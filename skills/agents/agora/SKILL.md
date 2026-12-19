@@ -107,7 +107,7 @@ Codex 執行會呼叫其他 AI 的 `send`／`reply`／`auto`／`assign`（含 `-
 
 - `.agora/config.json` 的建置／測試指令與權限放寬設定視同程式碼；未經使用者信任（或設定變更導致 SHA-256 指紋不符）時，Agora 會在執行設定指令、自動偵測測試（`default_check`）、worktree 依賴安裝（`pip install`）、權限放寬（`sandbox`／`add_dirs`／`subagents`）與排隊收尾前拒絕執行。
 - 可用唯讀指令 `python D:/github/agora/agora.py trust show` 與 `trust list` 查看狀態或設定預覽，以及用 `doctor` 檢查啟動器狀態。
-- **AI 嚴禁代為執行 `agora trust` 或 `agora trust revoke`**（與 `agora report submit` 相同，在 `AGORA_INVOKED=1` 或分派環境會強制拒絕）；若作業因未信任被拒，請告訴使用者設定尚未信任或已變更，請本人在終端執行 `agora trust`（或透過 VS Code 通知按鈕）審閱確認後再試。
+- **AI 嚴禁代為執行 `agora trust` 或 `agora trust revoke`**。若作業因設定尚未信任或已變更而被拒，請使用者本人在互動終端執行 `agora trust`，或從 VS Code 通知開啟整合終端，在終端審閱設定並輸入 `y`。可用 `agora trust show --json` 查詢信任狀態。
 - 舊版啟動器若尚未升級，請使用者在專案執行 `agora doctor --fix`（或 `agora install`）；更新後 hook 未信任時會以 exit 0 靜默略過，沒有注入【Agora 勾選】時改用 `python D:/github/agora/agora.py route --me <你>` 確認分工。
 
 ## 分派工作

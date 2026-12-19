@@ -88,6 +88,9 @@ class VSCodeJavaScriptWrapperTests(unittest.TestCase):
         self.assertTrue(result.wasSuccessful(), report)
         self.assertIn("VS Code JavaScript suite passed (2 files).\n# pass 2", stdout)
         args, kwargs = self.run_node.call_args
-        self.assertEqual(args, (["fake-node", "--test", "test/a space.test.js", "test/z.test.js"],))
+        self.assertEqual(
+            args,
+            (["fake-node", "--test", "--test-reporter=tap", "test/a space.test.js", "test/z.test.js"],),
+        )
         self.assertEqual(kwargs["cwd"], self.vscode)
         self.assertTrue(kwargs["capture_output"])

@@ -72,7 +72,7 @@ class HandoffTests(unittest.TestCase):
         for path in (self.origin, self.remote):
             path.mkdir()
 
-        env = {k: v for k, v in os.environ.items() if k not in handoff._AI_ENV
+        env = {k: v for k, v in os.environ.items() if k not in trust._AI_ENV
                and not k.startswith("AGORA_") and not k.upper().startswith("GIT_")}
         env.update(HOME=str(self.home), USERPROFILE=str(self.home), XDG_CONFIG_HOME=str(self.home),
                    TERM_PROGRAM="test-shell")
@@ -156,7 +156,7 @@ class HandoffTests(unittest.TestCase):
         handoff.setup(self.root, NAME, DUMMY_ID, emit=self.messages.append)
 
     def authorize(self, days=7):
-        with patch.object(handoff, "_interactive", return_value=True), patch("builtins.input", return_value=NAME):
+        with patch.object(trust, "is_interactive_session", return_value=True), patch("builtins.input", return_value=NAME):
             handoff.authorize(self.root, days, emit=self.messages.append)
 
     def authorization_file(self):
@@ -248,10 +248,10 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.refs(self.remote), [])
 
     def test_authorize_requires_human_tty_and_exact_name(self):
-        with patch.object(handoff, "_interactive", return_value=False):
+        with patch.object(trust, "is_interactive_session", return_value=False):
             with self.assertRaisesRegex(handoff.HandoffError, "互動終端"):
                 handoff.authorize(self.root)
-        with patch.object(handoff, "_interactive", return_value=True):
+        with patch.object(trust, "is_interactive_session", return_value=True):
             for name in ("AGORA_INVOKED", "CLAUDECODE", "CODEX_THREAD_ID", "ANTIGRAVITY_SESSION_ID"):
                 with self.subTest(name=name), patch.dict(os.environ, {name: "1"}):
                     with self.assertRaisesRegex(handoff.HandoffError, "只有使用者本人"):
@@ -387,7 +387,7 @@ class HandoffTests(unittest.TestCase):
     def test_cli_handoff_entry_points(self):
         with patch.object(Path, "cwd", return_value=self.root), redirect_stdout(io.StringIO()) as out:
             cli.main(["--workspace", str(self.root), "handoff", "setup", "--repo", NAME, "--repo-id", str(DUMMY_ID)])
-            with patch.object(handoff, "_interactive", return_value=True), patch("builtins.input", return_value=NAME):
+            with patch.object(trust, "is_interactive_session", return_value=True), patch("builtins.input", return_value=NAME):
                 cli.main(["--workspace", str(self.root), "handoff", "authorize"])
             cli.main(["--workspace", str(self.root), "handoff", "status"])
             cli.main(["--workspace", str(self.root), "handoff", "revoke"])
@@ -412,7 +412,7 @@ class HandoffAutoPushTests(unittest.TestCase):
 
         env = {
             k: v for k, v in os.environ.items()
-            if k not in handoff._AI_ENV
+            if k not in trust._AI_ENV
             and not k.startswith("AGORA_")
             and not k.upper().startswith("GIT_")
         }
@@ -508,7 +508,7 @@ class HandoffAutoPushTests(unittest.TestCase):
         self.command(self.root, "config", "--local", handoff._REPO_ID_KEY, str(DUMMY_ID))
         if authorized:
             if via_cli_authorize:
-                with patch.object(handoff, "_interactive", return_value=True), patch("builtins.input", return_value=NAME):
+                with patch.object(trust, "is_interactive_session", return_value=True), patch("builtins.input", return_value=NAME):
                     handoff.authorize(self.root, 7, emit=lambda _: None)
             else:
                 now = handoff._now()
@@ -666,7 +666,7 @@ class HandoffAutoPushTests(unittest.TestCase):
         self.configure_handoff(authorized=False)
         self.assertEqual(handoff.push_dispatch(saved)["status"], "skipped")
 
-        with patch.object(handoff, "_interactive", return_value=True), patch("builtins.input", return_value=NAME):
+        with patch.object(trust, "is_interactive_session", return_value=True), patch("builtins.input", return_value=NAME):
             handoff.authorize(self.root, 7, emit=lambda _: None)
         expired_time = datetime.now(timezone.utc) + timedelta(days=10)
         with patch.object(handoff, "_now", return_value=expired_time):

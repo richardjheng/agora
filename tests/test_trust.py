@@ -101,6 +101,23 @@ class TestTrustStoreAndFingerprint(unittest.TestCase):
             self.assertFalse(trust.is_trusted(ws, store_path=store))
             self.assertEqual(trust.inspect_workspace(ws, store_path=store)["reason"], "fingerprint_mismatch")
 
+    def test_env_passthrough_changes_invalidate_trust(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as store_dir:
+            ws = Path(tmp)
+            store = Path(store_dir) / "trusted.json"
+            cfg = {"parties": {"codex": {"env_passthrough": ["EXAMPLE_SETTING"]}}}
+            config.save(ws, cfg)
+            trust.grant(ws, store_path=store)
+            info = trust.inspect_workspace(ws, store_path=store)
+            self.assertTrue(info["trusted"])
+            self.assertEqual(info["payload"]["parties"]["codex"]["env_passthrough"], ["EXAMPLE_SETTING"])
+
+            cfg["parties"]["codex"]["env_passthrough"].append("ANOTHER_SETTING")
+            config.save(ws, cfg)
+            info = trust.inspect_workspace(ws, store_path=store)
+            self.assertFalse(info["trusted"])
+            self.assertEqual(info["reason"], "fingerprint_mismatch")
+
     def test_worktree_framework_script_must_match_reviewed_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -132,7 +149,8 @@ class TestTrustGatesAndCommands(unittest.TestCase):
         self.home_patch = patch.object(Path, "home", return_value=self.home)
         self.env_patch.start()
         for key in (cli.NESTED_ENV, worktree.WORK_ENV, worktree.CONTROL_ENV, worktree.MANIFEST_ENV,
-                    worktree.DISPATCH_ENV, cli.LOCKED_ENV):
+                    worktree.DISPATCH_ENV, cli.LOCKED_ENV, cli.jobs.JOB_ENV, trust.NONINTERACTIVE_ENV,
+                    "TERM_PROGRAM", *trust._AI_ENV):
             os.environ.pop(key, None)
         self.home_patch.start()
         _init_repo(self.tmp)
@@ -161,12 +179,12 @@ class TestTrustGatesAndCommands(unittest.TestCase):
             self.assertIn("工作區未信任", str(cm.exception))
         self.assertFalse(marker.exists())
 
-        # Grant via cmd_trust --yes.
+        # Grant through the CLI after reviewing the settings in a TTY.
         out = io.StringIO()
-        with patch("sys.stdout", out):
-            cli.cmd_trust(cli.Workspace(self.tmp), argparse.Namespace(
-                trust_action="grant", yes=True, json=False, fingerprint=trust.settings_fingerprint(self.tmp),
-            ))
+        with patch("sys.stdout", out), patch.object(out, "isatty", return_value=True), \
+                patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="y"):
+            cli.main(["--workspace", str(self.tmp), "trust"])
+        self.assertIn("將被信任的指令與權限設定全文", out.getvalue())
         self.assertIn("已將工作區加入使用者信任清單", out.getvalue())
 
         proc = cli.run_configured_command(cmd, self.tmp)
@@ -183,7 +201,7 @@ class TestTrustGatesAndCommands(unittest.TestCase):
         # Re-grant then revoke -> rejects again.
         trust.grant(self.tmp)
         self.assertEqual(cli.run_configured_command(cmd, self.tmp).returncode, 0)
-        cli.cmd_trust(cli.Workspace(self.tmp), argparse.Namespace(trust_action="revoke", yes=False, json=False))
+        cli.cmd_trust(cli.Workspace(self.tmp), argparse.Namespace(trust_action="revoke", json=False))
         with self.assertRaises(trust.TrustError):
             cli.run_configured_command(cmd, self.tmp)
 
@@ -204,7 +222,8 @@ class TestTrustGatesAndCommands(unittest.TestCase):
 
         # Interactive confirms once, preserving thread/config.
         out = io.StringIO()
-        with patch("builtins.input", return_value="y"), patch("sys.stdout", out):
+        with patch("builtins.input", return_value="y"), patch("sys.stdout", out), \
+                patch.object(out, "isatty", return_value=True), patch.object(sys.stdin, "isatty", return_value=True):
             info = trust.ensure_trusted(self.tmp, interactive=True)
         self.assertTrue(info["trusted"])
         self.assertIn("將被信任的指令與權限設定全文", out.getvalue())
@@ -217,27 +236,63 @@ class TestTrustGatesAndCommands(unittest.TestCase):
             config.save(self.tmp, {"check": "echo changed"})
             return "yes"
 
-        with patch("builtins.input", side_effect=approve_after_edit), patch("sys.stdout", io.StringIO()):
+        out = io.StringIO()
+        with patch("builtins.input", side_effect=approve_after_edit), patch("sys.stdout", out), \
+                patch.object(out, "isatty", return_value=True), patch.object(sys.stdin, "isatty", return_value=True):
             with self.assertRaisesRegex(trust.TrustError, "指紋不符"):
                 trust.ensure_trusted(self.tmp, interactive=True)
         self.assertFalse(trust.is_trusted(self.tmp))
 
+    def test_grant_rejects_legacy_flags_and_requires_both_tty_streams(self):
+        argv = ["--workspace", str(self.tmp), "trust"]
+        fingerprint = trust.settings_fingerprint(self.tmp)
+        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()), \
+                patch("builtins.input", return_value="y") as confirm:
+            for stdin_tty, stdout_tty in ((False, False), (True, False), (False, True)):
+                with self.subTest(stdin_tty=stdin_tty, stdout_tty=stdout_tty), \
+                        patch.object(sys.stdin, "isatty", return_value=stdin_tty), \
+                        patch.object(sys.stdout, "isatty", return_value=stdout_tty):
+                    with self.assertRaises(SystemExit) as legacy:
+                        cli.main([*argv, "--yes", "--fingerprint", fingerprint])
+                    self.assertEqual(legacy.exception.code, 2)
+                    with self.assertRaisesRegex(SystemExit, "互動終端"):
+                        cli.main(argv)
+                    with self.assertRaises(trust.TrustError):
+                        trust.ensure_trusted(self.tmp, interactive=True)
+            confirm.assert_not_called()
+        self.assertFalse(self.store.exists())
+
+    def test_interactive_grant_requires_affirmative_answer(self):
+        with patch("sys.stdout", io.StringIO()), patch.object(sys.stdout, "isatty", return_value=True), \
+                patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="n"):
+            with self.assertRaisesRegex(SystemExit, "未確認"):
+                cli.main(["--workspace", str(self.tmp), "trust"])
+        self.assertFalse(self.store.exists())
+
     def test_ai_cannot_execute_trust_or_revoke_but_readonly_works(self):
         ws = cli.Workspace(self.tmp)
         config.save(self.tmp, {"build": "echo hi"})
-        for env in ({cli.NESTED_ENV: "1"}, {worktree.DISPATCH_ENV: "abc"}):
-            with patch.dict(os.environ, env):
-                with self.assertRaises(SystemExit) as cm:
-                    cli.cmd_trust(ws, argparse.Namespace(trust_action="grant", yes=True, json=False))
-                self.assertIn("只有使用者本人", str(cm.exception))
-                with self.assertRaises(SystemExit):
-                    cli.cmd_trust(ws, argparse.Namespace(trust_action="revoke", yes=False, json=False))
+        argv = ["--workspace", str(self.tmp), "trust"]
+        for key in (cli.NESTED_ENV, worktree.DISPATCH_ENV, "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: "1"}), \
+                    patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch.object(sys.stdout, "isatty", return_value=True), \
+                    patch("builtins.input", return_value="y") as confirm:
+                with self.assertRaisesRegex(SystemExit, "只有使用者本人"):
+                    cli.main(argv)
+                with self.assertRaisesRegex(SystemExit, "只有使用者本人"):
+                    cli.main([*argv, "revoke"])
+                with self.assertRaises(trust.TrustError):
+                    trust.ensure_trusted(self.tmp, interactive=True)
+                confirm.assert_not_called()
+                self.assertFalse(self.store.exists())
 
         # Read-only commands stay usable even when workspace is untrusted.
         out = io.StringIO()
+        with patch("sys.stdout", out), patch.dict(os.environ, {"CLAUDECODE": "1"}):
+            cli.main([*argv, "show", "--json"])
+            cli.main([*argv, "list"])
         with patch("sys.stdout", out):
-            cli.cmd_trust(ws, argparse.Namespace(trust_action="show", yes=False, json=True))
-            cli.cmd_trust(ws, argparse.Namespace(trust_action="list", yes=False, json=False))
             cli.cmd_list(ws, argparse.Namespace())
             cli.cmd_route(ws, argparse.Namespace(me="claude", json=False))
             cli.cmd_activity(ws, argparse.Namespace(json=True))
