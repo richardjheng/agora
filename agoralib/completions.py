@@ -53,7 +53,7 @@ def event(thread, kind, record, topic=""):
                                          "baseline_classification", "report_draft",
                                          "finalize_id", "finalize_passed",
                                          "merge_record", "cleanup_record", "targeted_test_offered",
-                                         "recovery_command", "check_priority")}}
+                                         "recovery_command", "check_priority", "handoff_push")}}
     if item["baseline_classification"] is None and item.get("baseline_comparison"):
         from agoralib import baseline
         item["baseline_classification"] = baseline.classification_summary(item["baseline_comparison"])
@@ -179,7 +179,7 @@ def one_line(value):
 
 
 def describe(item):
-    from agoralib import baseline, checksummary, merge
+    from agoralib import baseline, checksummary, handoff, merge
     kind = "分派" if item["type"] == "relay" else "討論"
     identity = item.get("dispatch_id") or item.get("job_id") or item["id"][:12]
     status = item["status"]
@@ -261,9 +261,11 @@ def describe(item):
         if report_draft and report_draft.get("id") else ""
     )
     baseline_text = baseline.describe(item) if (item.get("baseline_comparison") or item.get("baseline_classification")) else ""
+    handoff_text = handoff.format_push_status(item.get("handoff_push"), for_completion=True) or ""
     return one_line(f"{kind} {item['thread']} / {identity}｜{item.get('topic') or ''}｜{status_display}｜{details}"
                     + (f"｜{error}" if error else "") + (f"｜{outcomes}" if outcomes else "")
                     + (f"｜{targeted_summary}" if targeted_summary else "")
+                    + (f"｜{handoff_text}" if handoff_text else "")
                     + (f"｜{draft_note}" if draft_note else "")
                     + f"｜下一步：{next_step}"
                     + (f"｜{baseline_text}" if baseline_text else ""))

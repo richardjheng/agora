@@ -2109,6 +2109,29 @@ def _cmd_assign_locked(ws: Workspace, args):
     print(f"查詢：{agora_cmd()} status {thread.name} --wait 540")
 
 
+def _auto_push_handoff(thread: Path, meta: dict) -> Optional[dict]:
+    """Committed 分派收尾後自動推送 wip 到 handoff；不阻塞驗證佇列／鎖且不影響 commit。"""
+    if not isinstance(meta, dict) or meta.get("commit_status") != "committed" or not meta.get("commit_sha"):
+        return None
+    from agoralib import handoff
+
+    push_result = handoff.auto_push_dispatch(meta)
+    if push_result is None:
+        return None
+    meta["handoff_push"] = push_result
+    worktree.save(meta)
+    line = handoff.format_push_status(
+        push_result,
+        thread=thread.name,
+        dispatch_id=meta.get("dispatch_id"),
+    )
+    if push_result.get("status") != "skipped" and line:
+        append_progress(thread, "handoff 自動推送", f"分派：{meta.get('dispatch_id')}；{line}")
+    if push_result.get("status") in ("conflict", "failed", "paused") and line:
+        add_system_note(thread, f"⚠️ {line}（本機 commit 不受影響）")
+    return push_result
+
+
 def finish_finalize(thread: Path, relay: dict, meta: dict, error=None, *, finalize_passed: bool = False):
     """Update this dispatch without replacing a newer assignment's relay."""
     if isinstance(meta, dict) and meta.get("manifest"):
@@ -2359,6 +2382,10 @@ def cmd_finalize(ws: Workspace, args):
                 )
                 print(f"查詢：{agora_cmd()} status {thread.name} --wait 540")
                 return
+        if (started or recovered_commit) and isinstance(meta, dict):
+            if meta.get("commit_status") == "committed" and meta.get("commit_sha"):
+                if started or not meta.get("handoff_push"):
+                    _auto_push_handoff(thread, meta)
         finish_finalize(thread, relay, meta, finalize_passed=started or recovered_commit)
     except (worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         draft_info = (meta or {}).get("report_draft") if isinstance(meta, dict) else None
@@ -2386,12 +2413,23 @@ def cmd_finalize(ws: Workspace, args):
         sys.exit(f"finalize 未提交：{exc}。成果保留；請修正上述原因後重新執行 finalize，停止時請先確認可重新收尾。"
                  + (f"\n建議續跑指令（不自動核准）：{hint}" if hint else ""))
     print(f"finalize 完成：{meta['branch']}｜{meta.get('commit_sha') or meta.get('commit_status')}")
+    if isinstance(meta, dict) and meta.get("handoff_push"):
+        from agoralib import handoff
+        hp_line = handoff.format_push_status(
+            meta["handoff_push"],
+            thread=thread.name,
+            dispatch_id=meta.get("dispatch_id"),
+        )
+        if hp_line and meta["handoff_push"].get("status") != "skipped":
+            print(hp_line)
 
 
 def cmd_accept(ws: Workspace, args):
     """Commit an approved checked tree or record the user's matching Git commit."""
     guard_user_only("agora accept", ws)
     thread = ws.resolve_thread(args.thread)
+    push_meta = None
+    relay = None
     try:
         with shares.dispatch_lock(ws.control_root), thread_lock(thread):
             state = load_state(thread)
@@ -2413,17 +2451,23 @@ def cmd_accept(ws: Workspace, args):
                     if previously_awaiting and meta.get("commit_status") == "pending":
                         _record_pending_acceptance(thread, state, meta, relay)
                     raise
-            result = {**relay, **{key: meta.get(key) for key in worktree.FIELDS},
+            push_meta = meta
+        if push_meta.get("commit_status") == "committed" and push_meta.get("commit_sha"):
+            _auto_push_handoff(thread, push_meta)
+        with thread_lock(thread):
+            state = load_state(thread)
+            latest = state.get("relay") or {}
+            result = {**relay, **{key: push_meta.get(key) for key in worktree.FIELDS},
                       "status": "done", "error": None, "updated": now_str(), "finalize_passed": True}
-            if latest.get("dispatch_id") == meta["dispatch_id"]:
+            if latest.get("dispatch_id") == push_meta["dispatch_id"]:
                 state["relay"] = result
                 save_state(thread, state)
             archive_relay(thread, result)
             completions.archive(thread, "relay", result, state.get("topic", ""))
     except (worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         sys.exit(f"accept 未完成：{exc}")
-    append_progress(thread, "accept", f"分派 {meta['dispatch_id']}，由 {args.sender} 核准提交 {meta['commit_sha']}")
-    print(f"已核准提交 {meta['commit_sha']}")
+    append_progress(thread, "accept", f"分派 {push_meta['dispatch_id']}，由 {args.sender} 核准提交 {push_meta['commit_sha']}")
+    print(f"已核准提交 {push_meta['commit_sha']}")
 
 
 def cmd_merge(ws: Workspace, args):
@@ -2731,6 +2775,8 @@ def cmd_work(ws: Workspace, args):
             work_root = worktree.validate(task)
             if task.get("commit_sha"):
                 task = worktree.finalize(task, run_task_check)
+                if task.get("commit_status") == "committed" and task.get("commit_sha") and not task.get("handoff_push"):
+                    _auto_push_handoff(thread, task)
                 update_relay(thread, status="done", **{k: task.get(k) for k in worktree.FIELDS})
                 append_progress(thread, "恢復已完成的提交", task["commit_sha"] + "；不重複呼叫 AI 或提交。")
                 return
@@ -3185,6 +3231,8 @@ def cmd_work(ws: Workspace, args):
                     if "終止失敗" in meta:
                         raise worktree.WorktreeError("程序退出未確認，不能提交")
                     task = worktree.finalize(task, run_task_check, lambda: not stop_requested(thread))
+                    if task.get("commit_status") == "committed" and task.get("commit_sha"):
+                        _auto_push_handoff(thread, task)
                     update_relay(thread, **{k: task.get(k) for k in worktree.FIELDS})
                     append_progress(thread, "Agora 驗證與提交", json.dumps(
                         {k: task.get(k) for k in worktree.FIELDS}, ensure_ascii=False))
@@ -3449,6 +3497,15 @@ def cmd_status(ws: Workspace, args):
             wt_note = "（已清理）" if (relay.get("cleanup_record") or {}).get("status") == "cleaned" and not Path(relay["worktree"]).exists() else ""
             print(f"分派：{relay.get('dispatch_id')}｜branch：{relay.get('branch')}｜worktree：{relay['worktree']}{wt_note}")
             print(f"提交：{relay.get('commit_status')}｜{relay.get('commit_sha') or '尚無 commit'}")
+            if relay.get("handoff_push"):
+                from agoralib import handoff
+                hp_line = handoff.format_push_status(
+                    relay.get("handoff_push"),
+                    thread=thread.name,
+                    dispatch_id=relay.get("dispatch_id"),
+                )
+                if hp_line:
+                    print(hp_line)
             merge_rec = relay.get("merge_record") or {}
             cleanup_rec = relay.get("cleanup_record") or {}
             if merge_rec or cleanup_rec:
@@ -4884,6 +4941,50 @@ def cmd_consent(ws: Workspace, args):
     sys.exit(f"未知的 consent 子指令：{action}")
 
 
+def _cmd_handoff_push(ws: Workspace, args, handoff):
+    guard_host_only("agora handoff push")
+    if ws.root.resolve() != ws.control_root.resolve():
+        sys.exit("只有主持方可用 agora handoff push（請在控制根目錄執行）。")
+    thread = ws.resolve_thread(args.thread)
+    with thread_lock(thread, wait=WORKER_LOCK_WAIT):
+        state = load_state(thread)
+        try:
+            key, meta, relay, _ = load_recovery_target(ws, thread, state, getattr(args, "dispatch_id", None))
+        except worktree.WorktreeError as exc:
+            sys.exit(str(exc))
+        if meta.get("commit_status") != "committed" or not meta.get("commit_sha"):
+            sys.exit(
+                f"分派 {key} 尚未提交（commit_status={meta.get('commit_status') or '未知'}），"
+                "只有已 committed 的分派才能推送至 handoff。"
+            )
+    push_result = handoff.push_dispatch(meta)
+    with thread_lock(thread, wait=WORKER_LOCK_WAIT):
+        meta = worktree.load(relay) if relay else completions.read_object(Path(meta["manifest"]))
+        meta["handoff_push"] = push_result
+        worktree.save(meta)
+        state = load_state(thread)
+        latest = state.get("relay") or {}
+        if latest.get("dispatch_id") == key:
+            state["relay"]["handoff_push"] = push_result
+            state["relay"]["updated"] = now_str()
+            save_state(thread, state)
+            base_relay = dict(state["relay"])
+        else:
+            base_relay = dict(relay or {})
+        if base_relay:
+            base_relay["handoff_push"] = push_result
+            base_relay["updated"] = now_str()
+            archive_relay(thread, base_relay)
+            completions.archive(thread, "relay", base_relay, state.get("topic", ""))
+    line = handoff.format_push_status(push_result, thread=thread.name, dispatch_id=key) or ""
+    if push_result["status"] != "skipped":
+        append_progress(thread, "handoff push", f"分派：{key}；{line}")
+    if push_result["status"] in ("pushed", "already"):
+        print(line)
+        return
+    sys.exit(line or f"handoff 推送未完成（{push_result['status']}）")
+
+
 def cmd_handoff(ws: Workspace, args):
     from agoralib import handoff
 
@@ -4900,6 +5001,8 @@ def cmd_handoff(ws: Workspace, args):
             handoff.authorize(ws.control_root, args.days)
         elif action == "revoke":
             handoff.revoke(ws.control_root)
+        elif action == "push":
+            _cmd_handoff_push(ws, args, handoff)
         else:
             handoff.status(ws.control_root)
     except handoff.HandoffError as exc:
@@ -6659,6 +6762,10 @@ def _main(argv):
     hp.set_defaults(func=cmd_handoff)
     hsub.add_parser("revoke", help="撤銷此控制根目錄的推送授權").set_defaults(func=cmd_handoff)
     hsub.add_parser("status", help="顯示 remote、授權期限及 GitHub repository 即時狀態").set_defaults(func=cmd_handoff)
+    hp = hsub.add_parser("push", help="手動補推已提交分派的 wip 分支至 handoff 暫存 repo")
+    hp.add_argument("thread")
+    hp.add_argument("--dispatch-id", help="指定分派 ID；預設最近一次")
+    hp.set_defaults(func=cmd_handoff)
 
     p = sub.add_parser("export", help="將討論串未讀訊息或人工摘要匯出至綁定的 GitHub issue（預設只預覽，--yes 才送出）")
     p.add_argument("thread")

@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,8 +24,23 @@ REF_PREFIX = "wip/"
 _WIP_REF = f"refs/heads/{REF_PREFIX}"
 _REPO_ID_KEY = "remote.handoff.agoraRepoId"
 _GIT_TIMEOUT = 45
+PUSH_RETRY_DELAYS = ghapp.BOT_IDENTITY_RETRY_DELAYS
+PUSH_GIT_TIMEOUT = 20
+PUSH_TOTAL_TIMEOUT = 60
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _REPO_NAME = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+_TRANSIENT_GIT_ERROR = re.compile(
+    r"(?:could not resolve host|temporary failure in name resolution|name or service not known|"
+    r"connection (?:timed out|refused|reset|aborted)|operation timed out|timed?\s*out|"
+    r"failed to connect|recv failure|send failure|empty reply from server|"
+    r"ssl_error_syscall|openssl ssl_connect|gnutls_handshake|"
+    r"(?:returned error|http(?:/\d(?:\.\d)?)?(?:\s+status)?|rpc failed;\s*http)[: ]+5\d\d\b)",
+    re.IGNORECASE,
+)
+_BASIC_AUTH_RE = re.compile(r"Basic\s+[A-Za-z0-9+/=]+", re.IGNORECASE)
+_BEARER_AUTH_RE = re.compile(r"Bearer\s+[A-Za-z0-9_.-]+", re.IGNORECASE)
+_X_ACCESS_TOKEN_RE = re.compile(r"x-access-token:[^\s@\"']+", re.IGNORECASE)
+_GH_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})")
 _ORIGIN_URL = re.compile(
     r"(?:https://github\.com(?::443)?/|git@github\.com:|"
     r"ssh://git@(?:github\.com(?::22)?|ssh\.github\.com:443)/)"
@@ -42,6 +58,10 @@ _AI_ENV = (
 
 class HandoffError(RuntimeError):
     """A handoff operation was refused or failed."""
+
+    def __init__(self, message, *, transient=False):
+        self.transient = transient
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -87,8 +107,9 @@ def _git_env():
     return env
 
 
-def _run_git(binary, cwd, args, *, env=None, input_text=None, missing_ok=False):
+def _run_git(binary, cwd, args, *, env=None, input_text=None, missing_ok=False, timeout=None):
     operation = next((arg for arg in args if arg in {"push", "ls-remote"}), args[0])
+    effective_timeout = _GIT_TIMEOUT if timeout is None else max(0.1, float(timeout))
     try:
         proc = subprocess.Popen(
             [binary, *args], cwd=cwd, env=_git_env() if env is None else env,
@@ -99,18 +120,19 @@ def _run_git(binary, cwd, args, *, env=None, input_text=None, missing_ok=False):
     except OSError:
         raise HandoffError(f"無法執行 git {operation}，請檢查 Git 安裝與目錄權限") from None
     try:
-        stdout, _ = proc.communicate(input=input_text, timeout=_GIT_TIMEOUT)
+        stdout, stderr = proc.communicate(input=input_text, timeout=effective_timeout)
     except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
         if os.name != "nt" or proc.poll() is None:
             jobs.kill_tree(proc.pid, proc, process_group=os.name != "nt")
         if isinstance(exc, KeyboardInterrupt):
             raise
-        raise HandoffError(f"git {operation} 逾時（{_GIT_TIMEOUT} 秒）") from None
+        raise HandoffError(f"git {operation} 逾時（{effective_timeout:g} 秒）", transient=True) from None
     if missing_ok and proc.returncode == 1:
         return None
     if proc.returncode:
+        transient = operation in {"push", "ls-remote"} and bool(_TRANSIENT_GIT_ERROR.search(stderr or ""))
         # Git/cURL and remote error output may contain sensitive headers or config.
-        raise HandoffError(f"git {operation} 失敗（exit {proc.returncode}）")
+        raise HandoffError(f"git {operation} 失敗（exit {proc.returncode}）", transient=transient)
     return stdout
 
 
@@ -200,12 +222,16 @@ def _read_repository(project, name, repo_id):
     except ghapp.GhAppError as exc:
         raise HandoffError(
             f"無法取得 handoff App 縮權 token{_api_error(exc)}，請檢查 ~/.agora/handoff-app.json、"
-            "App 是否已安裝於目標 repo、權限與 repository ID"
+            "App 是否已安裝於目標 repo、權限與 repository ID",
+            transient=exc.transient,
         ) from None
     try:
         info = ghapp.handoff_repository(owner, repo, token)
     except ghapp.GhAppError as exc:
-        raise HandoffError(f"無法查證 handoff repo{_api_error(exc)}，請確認它仍存在且 App 可存取") from None
+        raise HandoffError(
+            f"無法查證 handoff repo{_api_error(exc)}，請確認它仍存在且 App 可存取",
+            transient=exc.transient,
+        ) from None
     if type(info.get("id")) is not int or info["id"] <= 0 or type(info.get("private")) is not bool:
         raise HandoffError("GitHub API 回應缺少有效的 repository ID 或 private 狀態")
     _name(info.get("full_name"))
@@ -232,7 +258,10 @@ def _verify_origin_denied(project, token):
         except ghapp.GhAppError as exc:
             if exc.status_code in (403, 404):
                 continue
-            raise HandoffError(f"無法證明 handoff token 與 origin 隔離{_api_error(exc)}") from None
+            raise HandoffError(
+                f"無法證明 handoff token 與 origin 隔離{_api_error(exc)}",
+                transient=exc.transient,
+            ) from None
         raise HandoffError("handoff token 可以讀取 origin，請確認 App 安裝與存取範圍")
 
 
@@ -254,7 +283,7 @@ def _isolated_git(binary, *, objects=None, object_format="sha1"):
         yield git_dir, env
 
 
-def _transport(binary, session, url, token, args):
+def _transport(binary, session, url, token, args, *, timeout=None):
     directory, env = session
     auth = base64.b64encode(f"x-access-token:{token}".encode("ascii")).decode("ascii")
     env = {**env, "AGORA_HANDOFF_HTTP_HEADER": f"Authorization: Basic {auth}"}
@@ -263,11 +292,12 @@ def _transport(binary, session, url, token, args):
         "-c", "credential.helper=", "-c", "http.followRedirects=false",
         "-c", "http.sslVerify=true", f"--config-env=http.{url}.extraHeader=AGORA_HANDOFF_HTTP_HEADER",
     )
-    return _run_git(binary, directory, (*options, *args), env=env)
+    kwargs = {"timeout": timeout} if timeout is not None else {}
+    return _run_git(binary, directory, (*options, *args), env=env, **kwargs)
 
 
-def _read_ref(binary, session, url, token, ref):
-    result = _transport(binary, session, url, token, ("ls-remote", "--refs", "--", url, ref))
+def _read_ref(binary, session, url, token, ref, *, timeout=None):
+    result = _transport(binary, session, url, token, ("ls-remote", "--refs", "--", url, ref), timeout=timeout)
     if not result.strip():
         return None
     sha, sep, found = result.strip().partition("\t")
@@ -276,7 +306,7 @@ def _read_ref(binary, session, url, token, ref):
     return sha
 
 
-def _push_ref(project, session, expected_url, destination, token, ref, sha, *, expected_sha=""):
+def _push_ref(project, session, expected_url, destination, token, ref, sha, *, expected_sha="", timeout=None):
     _guard_destination(project, expected_url, destination)
     if not isinstance(ref, str) or not ref.startswith(_WIP_REF) or ref == _WIP_REF:
         raise HandoffError("推送 ref 必須位於 refs/heads/wip/ 下")
@@ -289,7 +319,7 @@ def _push_ref(project, session, expected_url, destination, token, ref, sha, *, e
     refspec = f"{sha or ''}:{ref}"
     args = ("push", "--no-verify", "--no-follow-tags", "--recurse-submodules=no",
             f"--force-with-lease={ref}:{expected_sha}", "--", destination, refspec)
-    _transport(project.git, session, destination, token, args)
+    _transport(project.git, session, destination, token, args, timeout=timeout)
 
 
 def _probe(project, url, token, default_branch):
@@ -578,6 +608,8 @@ def _validated_authorization(control_root):
         _verify_repository(info, name, record["repo_id"])
         _verify_origin_denied(project, token)
     except HandoffError as exc:
+        if exc.transient:
+            raise
         with _store_lock(path):
             records = _read_store(path)
             # Do not resurrect a revoked grant or pause a concurrently renewed one.
@@ -596,14 +628,7 @@ def verify_push_authorization(control_root):
     return record
 
 
-def push_wip(control_root, source_root, destination_url, ref, sha):
-    """Create a wip ref after live authorization. An existing ref is never overwritten."""
-    if not isinstance(ref, str) or ref == _WIP_REF or not ref.startswith(_WIP_REF):
-        raise HandoffError("推送 ref 必須位於 refs/heads/wip/ 下")
-    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
-        raise HandoffError("推送來源必須是完整 commit SHA")
-    project, record, token = _validated_authorization(control_root)
-    _guard_destination(project, project.handoff_url, destination_url)
+def _verified_objects_dir(project, source_root):
     source = Path(source_root).resolve()
     object_query = ("rev-parse", "--path-format=absolute", "--git-path", "objects")
     objects = Path(_run_git(project.git, project.root, object_query).strip())
@@ -612,6 +637,18 @@ def push_wip(control_root, source_root, destination_url, ref, sha):
         raise HandoffError("無法定位推送來源的 Git object directory")
     if source_objects.resolve() != objects.resolve():
         raise HandoffError("推送來源必須屬於此控制根目錄的 Git repository")
+    return objects
+
+
+def push_wip(control_root, source_root, destination_url, ref, sha):
+    """Create a wip ref after live authorization. An existing ref is never overwritten."""
+    if not isinstance(ref, str) or ref == _WIP_REF or not ref.startswith(_WIP_REF):
+        raise HandoffError("推送 ref 必須位於 refs/heads/wip/ 下")
+    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+        raise HandoffError("推送來源必須是完整 commit SHA")
+    project, record, token = _validated_authorization(control_root)
+    _guard_destination(project, project.handoff_url, destination_url)
+    objects = _verified_objects_dir(project, source_root)
     path = _store_path(project.root)
     object_format = "sha256" if len(sha) == 64 else "sha1"
     with _isolated_git(project.git, objects=objects, object_format=object_format) as session:
@@ -622,3 +659,213 @@ def push_wip(control_root, source_root, destination_url, ref, sha):
             if _active_record(path, _key(project.root)) != record or _project(project.root) != project:
                 raise HandoffError("推送前的授權或 remote 設定已變更，請重新驗證")
             _push_ref(project, session, project.handoff_url, destination_url, token, ref, sha)
+
+
+def _sanitize_error(error, *secrets):
+    if error is None:
+        return None
+    text = str(error)
+    for secret in secrets:
+        if secret and isinstance(secret, str):
+            text = text.replace(secret, "[REDACTED]")
+            b64 = base64.b64encode(f"x-access-token:{secret}".encode("ascii")).decode("ascii")
+            text = text.replace(b64, "[REDACTED]")
+    text = _BASIC_AUTH_RE.sub("Basic [REDACTED]", text)
+    text = _BEARER_AUTH_RE.sub("Bearer [REDACTED]", text)
+    text = _X_ACCESS_TOKEN_RE.sub("x-access-token:[REDACTED]", text)
+    text = _GH_TOKEN_RE.sub("[REDACTED]", text)
+    cleaned = " ".join(parties.redact(text).split())
+    return cleaned[:300] if cleaned else "未知錯誤"
+
+
+def _push_result(status, ref, sha, error=None, *, secrets=()):
+    return {
+        "status": status,
+        "ref": ref,
+        "sha": sha,
+        "time": _now().isoformat(),
+        "error": _sanitize_error(error, *secrets),
+    }
+
+
+def _authorize_for_push(root, ref, sha, deadline, budget):
+    for delay in (*PUSH_RETRY_DELAYS, None):
+        if time.monotonic() >= deadline:
+            return None, None, None, _push_result("failed", ref, sha, f"handoff 驗證逾時（超過 {budget:g} 秒）")
+        try:
+            project, record, token = _validated_authorization(root)
+            return project, record, token, None
+        except HandoffError as exc:
+            if not exc.transient:
+                return None, None, None, _push_result("paused", ref, sha, exc)
+            if delay is None or time.monotonic() + delay >= deadline:
+                return None, None, None, _push_result("failed", ref, sha, exc)
+            time.sleep(delay)
+    return None, None, None, _push_result("failed", ref, sha, f"handoff 驗證逾時（超過 {budget:g} 秒）")
+
+
+def _push_ref_with_retry(project, session, record, token, ref, sha, deadline, budget):
+    path = _store_path(project.root)
+    key = _key(project.root)
+    for delay in (*PUSH_RETRY_DELAYS, None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _push_result("failed", ref, sha, f"handoff 推送逾時（超過 {budget:g} 秒）", secrets=(token,))
+        try:
+            with _store_lock(path):
+                current_records = _read_store(path)
+                current_record = current_records.get(key)
+                if current_record is None:
+                    return _push_result("skipped", ref, sha)
+                if current_record != record:
+                    return _push_result("paused", ref, sha, "推送前的授權狀態已變更，請重新驗證", secrets=(token,))
+                if _expiration(current_record) <= _now():
+                    return _push_result("paused", ref, sha, "handoff 推送授權已過期，請重新執行 agora handoff authorize",
+                                        secrets=(token,))
+                if _project(project.root) != project:
+                    return _push_result("failed", ref, sha, "推送前 handoff remote 設定已變更", secrets=(token,))
+                git_timeout = min(PUSH_GIT_TIMEOUT, max(1.0, remaining))
+                observed = _read_ref(project.git, session, project.handoff_url, token, ref, timeout=git_timeout)
+                if observed == sha:
+                    return _push_result("already", ref, sha)
+                if observed is not None:
+                    return _push_result(
+                        "conflict", ref, sha,
+                        f"遠端 {ref} 已存在不同提交（{observed[:12]}），拒絕覆蓋",
+                        secrets=(token,),
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return _push_result("failed", ref, sha, f"handoff 推送逾時（超過 {budget:g} 秒）", secrets=(token,))
+                git_timeout = min(PUSH_GIT_TIMEOUT, max(1.0, remaining))
+                _push_ref(project, session, project.handoff_url, project.handoff_url, token, ref, sha, timeout=git_timeout)
+                return _push_result("pushed", ref, sha)
+        except HandoffError as exc:
+            if not exc.transient:
+                try:
+                    observed = _read_ref(
+                        project.git, session, project.handoff_url, token, ref,
+                        timeout=min(PUSH_GIT_TIMEOUT, max(1.0, deadline - time.monotonic())),
+                    )
+                except HandoffError:
+                    observed = None
+                if observed == sha:
+                    return _push_result("already", ref, sha)
+                if observed is not None:
+                    return _push_result(
+                        "conflict", ref, sha,
+                        f"遠端 {ref} 已存在不同提交（{observed[:12]}），拒絕覆蓋",
+                        secrets=(token,),
+                    )
+                return _push_result("failed", ref, sha, exc, secrets=(token,))
+            if delay is None or time.monotonic() + delay >= deadline:
+                return _push_result("failed", ref, sha, exc, secrets=(token,))
+            time.sleep(delay)
+    return _push_result("failed", ref, sha, f"handoff 推送逾時（超過 {budget:g} 秒）", secrets=(token,))
+
+
+def push_dispatch(meta, *, total_timeout=None):
+    """Push a committed dispatch's wip branch to handoff with live auth verification and retries."""
+    if not isinstance(meta, dict) or meta.get("commit_status") != "committed" or not meta.get("commit_sha"):
+        raise HandoffError("只有已 committed 的分派才能推送到 handoff")
+    branch = meta.get("branch")
+    sha = meta.get("commit_sha")
+    ref = f"{_WIP_REF}{branch}" if isinstance(branch, str) and branch.strip() else None
+    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+        return _push_result("failed", ref, None, "分派缺少有效的 commit SHA")
+    if ref is None or ref == _WIP_REF or not ref.startswith(_WIP_REF):
+        return _push_result("failed", ref, sha, "分派缺少有效的 wip branch 名稱")
+    try:
+        control_root = Path(meta["control_root"]).resolve()
+        project = _project(control_root)
+    except (KeyError, TypeError, OSError, HandoffError) as exc:
+        return _push_result("failed", ref, sha, exc)
+    if project.handoff_url is None or project.repo_id is None:
+        return _push_result("skipped", ref, sha)
+    try:
+        _check_remote(project, project.handoff_url)
+        records = _read_store(_store_path(project.root))
+    except HandoffError as exc:
+        return _push_result("failed", ref, sha, exc)
+    record = records.get(_key(project.root))
+    if record is None:
+        return _push_result("skipped", ref, sha)
+    if not isinstance(record, dict):
+        return _push_result("failed", ref, sha, "handoff 授權紀錄格式無效")
+    if record.get("paused") is not None:
+        return _push_result("paused", ref, sha, "handoff 推送授權已暫停，請重新執行 agora handoff authorize")
+    try:
+        if _expiration(record) <= _now():
+            return _push_result("paused", ref, sha, "handoff 推送授權已過期，請重新執行 agora handoff authorize")
+    except HandoffError as exc:
+        return _push_result("paused", ref, sha, exc)
+
+    budget = PUSH_TOTAL_TIMEOUT if total_timeout is None else max(0.1, float(total_timeout))
+    deadline = time.monotonic() + budget
+    project, record, token, auth_failure = _authorize_for_push(project.root, ref, sha, deadline, budget)
+    if auth_failure is not None:
+        return auth_failure
+
+    worktree_raw = meta.get("worktree")
+    source_root = Path(worktree_raw) if worktree_raw and Path(worktree_raw).is_dir() else project.root
+    try:
+        objects = _verified_objects_dir(project, source_root)
+    except HandoffError as exc:
+        return _push_result("failed", ref, sha, exc, secrets=(token,))
+    object_format = "sha256" if len(sha) == 64 else "sha1"
+    try:
+        with _isolated_git(project.git, objects=objects, object_format=object_format) as session:
+            directory, env = session
+            _run_git(project.git, directory, ("check-ref-format", ref), env=env)
+            if _run_git(project.git, directory, ("cat-file", "-t", sha), env=env).strip() != "commit":
+                return _push_result("failed", ref, sha, "推送來源 SHA 必須指向 commit", secrets=(token,))
+            return _push_ref_with_retry(project, session, record, token, ref, sha, deadline, budget)
+    except HandoffError as exc:
+        return _push_result("failed", ref, sha, exc, secrets=(token,))
+
+
+def auto_push_dispatch(meta, *, total_timeout=None):
+    """Best-effort handoff push for committed dispatches; never raises or alters the commit."""
+    if not isinstance(meta, dict) or meta.get("commit_status") != "committed" or not meta.get("commit_sha"):
+        return None
+    branch = meta.get("branch")
+    ref = f"{_WIP_REF}{branch}" if isinstance(branch, str) and branch.strip() else None
+    try:
+        return push_dispatch(meta, total_timeout=total_timeout)
+    except Exception as exc:
+        return _push_result("failed", ref, meta.get("commit_sha"), exc)
+
+
+def format_push_status(push_record, *, thread=None, dispatch_id=None, for_completion=False):
+    """Format a single-line handoff push summary for status, watch, and hooks."""
+    if not isinstance(push_record, dict):
+        return None
+    status_val = push_record.get("status")
+    if not status_val:
+        return None
+    ref = push_record.get("ref") or "wip"
+    sha = push_record.get("sha")
+    short_sha = sha[:12] if isinstance(sha, str) and sha else ""
+    sha_part = f"（{short_sha}）" if short_sha else ""
+    err = push_record.get("error")
+    if status_val == "skipped":
+        return None if for_completion else "handoff：未啟用 handoff"
+    if status_val == "pushed":
+        return f"handoff：已推送 {ref}{sha_part}"
+    if status_val == "already":
+        return f"handoff：已存在相同提交 {ref}{sha_part}"
+    if status_val == "conflict":
+        detail = f"：{err}" if err else ""
+        return f"handoff：推送衝突 {ref}{detail}"
+    if status_val == "paused":
+        detail = f"（{err}）" if err else ""
+        return f"handoff：授權已暫停{detail}"
+    if status_val == "failed":
+        retry = (
+            f"；可用 agora handoff push {thread} --dispatch-id {dispatch_id} 重試"
+            if (not for_completion and thread and dispatch_id)
+            else ""
+        )
+        detail = f"（{err or '推送失敗'}{retry}）"
+        return f"handoff：推送失敗{detail}"
+    return f"handoff：{status_val}"
