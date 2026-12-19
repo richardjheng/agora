@@ -690,6 +690,66 @@ class TestCleanupAndPruneMerged(MergeTestBase):
         self.assertFalse(target.exists())
         self.assertFalse(merge.ref_exists(self.root, f"refs/heads/{meta['branch']}"))
 
+    def test_prune_merged_keeps_paused_dispatch_at_base(self):
+        ws = cli.Workspace(self.root)
+        did = "266ddae553bb41a2b11915aeba87612d"
+        meta = worktree.prepare(self.root, did, ["app.py"], self.thread)
+        cli.update_relay(self.thread, dispatch_id=did, status="paused")
+        target = Path(meta["worktree"])
+        self.assertEqual(worktree.git(target, "rev-parse", "HEAD"), meta["base_sha"])
+        self.assertTrue(merge.is_ancestor(self.root, meta["base_sha"], meta["source_branch"]))
+
+        out = io.StringIO()
+        with patch("sys.stdout", out):
+            merge.cmd_prune_merged(ws, argparse.Namespace(thread=None, yes=False))
+        self.assertIn(did, out.getvalue())
+        self.assertIn("缺少有效的分派提交 SHA（狀態：paused）", out.getvalue())
+
+        result = merge.prune_merged_dispatches(ws, [self.thread], yes=True, delete_branch=True)
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["cleaned"], [])
+        self.assertTrue(target.is_dir())
+        self.assertTrue(merge.ref_exists(self.root, f"refs/heads/{meta['branch']}"))
+
+    def test_prune_merged_requires_terminal_no_changes_and_rechecks_before_cleanup(self):
+        ws = cli.Workspace(self.root)
+        did = "3333333ccccccc3333333"
+        meta = worktree.prepare(self.root, did, ["app.py"], self.thread)
+        self.message(meta)
+        worktree.finalize(meta, lambda m: {"exit_code": 0})
+        self.assertEqual(meta["commit_status"], "no_changes")
+        cli.update_relay(self.thread, dispatch_id=did, status="check_aborted", commit_status="no_changes")
+        dry = merge.prune_merged_dispatches(ws, [self.thread])
+        self.assertEqual(dry["candidates"], [])
+        self.assertIn("check_aborted", dry["kept"][0]["reason"])
+
+        cli.update_relay(self.thread, status="done")
+        self.modify(meta, "app.py", "UNCOMMITTED EDIT\n")
+        result = merge.prune_merged_dispatches(ws, [self.thread], yes=True)
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["kept"][0]["tracked_changes"], ["app.py"])
+        self.modify(meta, "app.py", worktree.git(self.root, "show", "HEAD:app.py") + "\n")
+
+        scan = merge.scan_merged_dispatches
+
+        def scan_then_pause(*args, **kwargs):
+            candidates, kept = scan(*args, **kwargs)
+            self.assertEqual([item["dispatch_id"] for item in candidates], [did])
+            cli.update_relay(self.thread, status="paused")
+            return candidates, kept
+
+        with patch.object(merge, "scan_merged_dispatches", side_effect=scan_then_pause):
+            result = merge.prune_merged_dispatches(ws, [self.thread], yes=True)
+        self.assertIn("paused", result["blocked"][0]["cleanup"]["reason"])
+        self.assertTrue(Path(meta["worktree"]).is_dir())
+
+        cli.update_relay(self.thread, status="done")
+        result = merge.prune_merged_dispatches(ws, [self.thread], yes=True, delete_branch=True)
+        self.assertEqual([item["dispatch_id"] for item in result["cleaned"]], [did])
+        self.assertFalse(Path(meta["worktree"]).exists())
+        self.assertFalse(merge.ref_exists(self.root, f"refs/heads/{meta['branch']}"))
+        self.assertFalse(self.read_meta(meta)["cleanup_record"]["merged"])
+
     def test_prune_merged_cleans_only_merged_dispatches_and_never_deletes_thread(self):
         ws = cli.Workspace(self.root)
         # Historical merged dispatch + newer unmerged dispatch in the same thread

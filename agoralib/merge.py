@@ -307,6 +307,42 @@ def describe_cleanup(cleanup_rec: Optional[dict]) -> str:
     return str(status)
 
 
+def _cleanup_evidence_reason(root: Path, meta: dict, relay: Optional[dict], branch_exists: bool) -> Optional[str]:
+    """Require recorded completion evidence before treating a dispatch as safe to clean."""
+    commit_status = meta.get("commit_status")
+    commit_sha = meta.get("commit_sha")
+    base_sha = meta.get("base_sha")
+    relay = relay or {}
+    if commit_status == "no_changes":
+        if relay.get("status") != "done" or relay.get("commit_status") != "no_changes":
+            return f"no_changes 分派尚未確認結案（狀態：{relay.get('status') or '未知'}）"
+        if commit_sha or relay.get("commit_sha") or not base_sha:
+            return "no_changes 紀錄與提交或基準 SHA 不一致"
+        expected_sha = base_sha
+    else:
+        if (commit_status != "committed" or not isinstance(commit_sha, str)
+                or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit_sha)
+                or commit_sha == base_sha):
+            return f"缺少有效的分派提交 SHA（狀態：{relay.get('status') or commit_status or '未知'}）"
+        expected_sha = commit_sha
+
+    branch_ref = f"refs/heads/{meta['branch']}"
+    if branch_exists and worktree.git(root, "rev-parse", branch_ref) != expected_sha:
+        return "分支目前 SHA 與分派記錄的提交或基準 SHA 不符"
+    if commit_status == "committed":
+        if not branch_exists:
+            obj = _git_run(root, "cat-file", "-t", commit_sha)
+            if obj.returncode != 0 or obj.stdout.strip() != "commit":
+                return "分派提交 SHA 未指向 Git commit"
+        source_branch = meta.get("source_branch") or ""
+        source_ref = f"refs/heads/{source_branch}"
+        if not source_branch or not ref_exists(root, source_ref):
+            return f"找不到來源分支 {source_branch}"
+        if not is_ancestor(root, commit_sha, source_ref):
+            return f"分派提交尚未合併到 {source_branch}"
+    return None
+
+
 def cleanup_dispatch(
     root: Path,
     thread: Path,
@@ -316,7 +352,7 @@ def cleanup_dispatch(
     *,
     delete_branch: bool = False,
 ) -> dict:
-    """Safely clean a merged dispatch's worktree; keep branch by default unless `delete_branch=True`."""
+    """Safely clean a merged or completed no_changes dispatch's worktree."""
     root = root.resolve()
     if state is None:
         state = completions.read_object(thread / "state.json") if (thread / "state.json").is_file() else {}
@@ -382,22 +418,14 @@ def cleanup_dispatch(
     if active_reason:
         return _blocked(active_reason)
 
-    # 2. Merged ancestry check
-    if not source_branch or not ref_exists(root, f"refs/heads/{source_branch}"):
-        return _blocked(f"找不到來源分支 {source_branch}")
-
-    branch_ref = f"refs/heads/{branch}"
-    branch_exists = ref_exists(root, branch_ref)
-    if branch_exists:
-        branch_sha = worktree.git(root, "rev-parse", branch_ref)
-        if meta.get("commit_sha") and branch_sha != meta["commit_sha"]:
-            return _blocked("分支目前 SHA 與已驗證提交的 commit_sha 不符，拒絕清理")
-        if not is_ancestor(root, branch_sha, f"refs/heads/{source_branch}"):
-            return _blocked(f"分支 {branch} 尚未合併到 {source_branch}，拒絕清理")
-    else:
-        commit_sha = meta.get("commit_sha")
-        if not commit_sha or not is_ancestor(root, commit_sha, f"refs/heads/{source_branch}"):
-            return _blocked(f"找不到分支 {branch} 且無法確認成果已合併到 {source_branch}")
+    # 2. Re-check the recorded completion evidence before touching any files.
+    branch_exists = ref_exists(root, f"refs/heads/{branch}")
+    latest = state.get("relay") or {}
+    if latest.get("dispatch_id") == dispatch_id:
+        relay = latest
+    if reason := _cleanup_evidence_reason(root, meta, relay, branch_exists):
+        return _blocked(reason)
+    merged = meta.get("commit_status") == "committed"
 
     # 3. Already cleaned?
     wt_exists = target.exists() or target.is_symlink()
@@ -413,9 +441,9 @@ def cleanup_dispatch(
             "branch": branch,
             "commit_sha": meta.get("commit_sha"),
             "merge_sha": (meta.get("merge_record") or {}).get("merge_sha"),
-            "merged": True,
+            "merged": merged,
         }
-        if not (meta.get("merge_record") or {}).get("merged"):
+        if merged and not (meta.get("merge_record") or {}).get("merged"):
             meta["merge_record"] = {
                 "merged": True,
                 "already_merged": True,
@@ -425,7 +453,7 @@ def cleanup_dispatch(
                 "detected_at": now,
                 "branch_kept": branch_kept,
             }
-        else:
+        elif merged:
             meta["merge_record"]["branch_kept"] = branch_kept
         meta["cleanup_record"] = rec
         _sync_dispatch_records(thread, meta)
@@ -486,7 +514,7 @@ def cleanup_dispatch(
     branch_kept = not branch_deleted
 
     # 6. Persist final cleaned record while preserving all control records
-    if not (meta.get("merge_record") or {}).get("merged"):
+    if merged and not (meta.get("merge_record") or {}).get("merged"):
         meta["merge_record"] = {
             "merged": True,
             "already_merged": True,
@@ -496,7 +524,7 @@ def cleanup_dispatch(
             "detected_at": now,
             "branch_kept": branch_kept,
         }
-    else:
+    elif merged:
         meta["merge_record"]["branch_kept"] = branch_kept
     rec = {
         "status": "cleaned",
@@ -507,7 +535,7 @@ def cleanup_dispatch(
         "branch": branch,
         "commit_sha": meta.get("commit_sha"),
         "merge_sha": (meta.get("merge_record") or {}).get("merge_sha"),
-        "merged": True,
+        "merged": merged,
         "removed_artifacts": removed_artifacts,
     }
     meta["cleanup_record"] = rec
@@ -1479,22 +1507,9 @@ def scan_merged_dispatches(ws, threads: List[Path], *, delete_branch: bool = Fal
             if target.resolve() != (root / ".agora" / "worktrees" / did).resolve():
                 kept.append({**info, "reason": "worktree 位置不符"})
                 continue
-            if not source_branch or not ref_exists(root, f"refs/heads/{source_branch}"):
-                kept.append({**info, "reason": f"找不到來源分支 {source_branch}"})
+            if reason := _cleanup_evidence_reason(root, meta, relay, br_exists):
+                kept.append({**info, "reason": reason})
                 continue
-            if br_exists:
-                branch_sha = worktree.git(root, "rev-parse", f"refs/heads/{branch}")
-                if meta.get("commit_sha") and branch_sha != meta["commit_sha"]:
-                    kept.append({**info, "reason": "分支目前 SHA 與已提交 commit_sha 不符"})
-                    continue
-                if not is_ancestor(root, branch_sha, f"refs/heads/{source_branch}"):
-                    kept.append({**info, "reason": f"尚未合併到 {source_branch}"})
-                    continue
-            else:
-                commit_sha = meta.get("commit_sha")
-                if not commit_sha or not is_ancestor(root, commit_sha, f"refs/heads/{source_branch}"):
-                    kept.append({**info, "reason": f"無法確認已合併到 {source_branch}"})
-                    continue
             if wt_exists:
                 if target.is_symlink():
                     kept.append({**info, "reason": "worktree 為符號連結"})
@@ -1524,7 +1539,7 @@ def scan_merged_dispatches(ws, threads: List[Path], *, delete_branch: bool = Fal
 
 
 def prune_merged_dispatches(ws, threads: List[Path], *, yes: bool = False, delete_branch: bool = False) -> dict:
-    """List or clean merged-but-uncleaned dispatch resources (never deletes threads or sessions)."""
+    """List or clean resources for merged or completed no_changes dispatches."""
     candidates, kept = scan_merged_dispatches(ws, threads, delete_branch=delete_branch)
     result = {
         "mode": "merged",
@@ -1682,7 +1697,7 @@ def cmd_merge(ws, args) -> None:
 
 
 def cmd_prune_merged(ws, args) -> None:
-    """CLI handler for `agora prune --merged` (cleans only merged dispatch resources, never threads)."""
+    """CLI handler for pruning completed dispatch resources."""
     from agoralib import cli
 
     if getattr(args, "yes", False):
@@ -1700,12 +1715,12 @@ def cmd_prune_merged(ws, args) -> None:
     candidates = result["candidates"]
     kept = result["kept"]
     if not candidates:
-        print("沒有可清理的已合併分派資源（不會刪除討論串與控制紀錄）。")
+        print("沒有可清理的分派資源（不會刪除討論串與控制紀錄）。")
     elif args.yes:
         if delete_branch:
-            print(f"已清理 {len(result['cleaned'])} 個已合併分派資源（含刪除分支；討論串與控制紀錄已保留）：")
+            print(f"已清理 {len(result['cleaned'])} 個分派資源（含刪除分支；討論串與控制紀錄已保留）：")
         else:
-            print(f"已清理 {len(result['cleaned'])} 個已合併分派的 worktree（分支、討論串與控制紀錄已保留）：")
+            print(f"已清理 {len(result['cleaned'])} 個分派的 worktree（分支、討論串與控制紀錄已保留）：")
         for info in result["cleaned"]:
             print(f"  • {info['thread']} / {info['dispatch_id']}｜branch：{info['branch']}｜{describe_cleanup(info['cleanup'])}")
         for info in result["pending_retry"]:
@@ -1714,7 +1729,7 @@ def cmd_prune_merged(ws, args) -> None:
             print(f"  ⚠️ 阻擋：{info['thread']} / {info['dispatch_id']}｜{info['cleanup'].get('reason')}")
     else:
         scope_desc = "移除 worktree 與分支" if delete_branch else "僅移除 worktree，分支保留"
-        print(f"以下 {len(candidates)} 個已合併分派資源可以清理（{scope_desc}，不刪除討論串）：")
+        print(f"以下 {len(candidates)} 個分派資源可以清理（{scope_desc}，不刪除討論串）：")
         for info in candidates:
             print(f"  • {info['thread']} / {info['dispatch_id']}｜branch：{info['branch']}｜source：{info['source_branch']}")
         print("\n確認後加上 --yes 清理以上分派資源。")
