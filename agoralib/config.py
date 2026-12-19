@@ -57,6 +57,7 @@ GITHUB_IDENTITIES = ("user", "app")
 DEFAULT_GITHUB_IDENTITY = "user"
 DEFAULT_REPORT_REPO = "richardjheng/agora"
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_PASSTHROUGH_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -255,6 +256,29 @@ def _tiers(item: dict) -> Dict[str, Optional[dict]]:
     return {level: _model_spec(raw.get(level)) for level in TIER_LEVELS}
 
 
+def env_passthrough_setting(value) -> List[str]:
+    """驗證 parties.<ai>.env_passthrough（環境變數鍵名字串清單，比對時不分大小寫）。"""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("parties.<ai>.env_passthrough 必須是字串清單")
+    result: List[str] = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or len(item.splitlines()) != 1:
+            raise ValueError("parties.<ai>.env_passthrough 必須包含非空環境變數名稱字串")
+        key = item.strip()
+        if not _PASSTHROUGH_ENV_KEY_RE.fullmatch(key):
+            raise ValueError(
+                f"parties.<ai>.env_passthrough 包含無效的環境變數名稱：{item!r}（僅允許英數字與底線，且不可由數字開頭）"
+            )
+        folded = key.casefold()
+        if folded not in seen:
+            seen.add(folded)
+            result.append(key)
+    return result
+
+
 def party_settings(root: Path, data: Optional[dict] = None) -> Dict[str, dict]:
     raw = (load(root) if data is None else data).get("parties") or {}
     out = {}
@@ -268,6 +292,7 @@ def party_settings(root: Path, data: Optional[dict] = None) -> Dict[str, dict]:
                   "share": share if isinstance(share, int) and share >= 0 else 1,
                   # 預設不允許：子代理是否值得用還在評估（用了反而要別的 AI 找錯、修正，會更浪費）
                   "subagents": item.get("subagents", False) is True,
+                  "env_passthrough": env_passthrough_setting(item.get("env_passthrough")),
                   "tiers": _tiers(item)}
     return out
 

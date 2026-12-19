@@ -650,6 +650,7 @@ agora import <id>
 - `github_identity`：受保護設定（納入 `GUARDED_KEYS`／`LOCKED_KEYS`，派工時凍結進 manifest，收尾依凍結值），可選 `"user"`（預設，維持既有 git／`gh` 使用者身分）或 `"app"`（改用 `~/.agora/github-app.json` 設定的 GitHub App bot 身分）。**App 身分只用於 Agora 新建的派工 commit 與 `agora report submit`**（`accept --claim` 保留原作者，`agora merge` 維持使用者身分，且不自動 push）。在 `"app"` 模式下，派工 commit 僅對 `commit-tree` 子程序注入 bot name／email（不注入任何 token），`report submit` 與查重改用 `metadata: read`＋`issues: write` 縮權 installation token；若 App 設定缺少、未安裝或取身分／token 失敗，一律停止並保留成果或草稿，絕不退回使用者身分。
   - 手動 `agora finalize` 或派工自動收尾會在完整驗證前查詢 bot 身分，同一次收尾提交時沿用查詢結果。DNS 失敗、連線逾時、被拒或重設，以及 GitHub HTTP 5xx，會依序等待 2、4、8 秒後重試。每次請求的逾時設定上限為 7 秒，讓短暫中斷有恢復時間。重試用盡時可稍後重跑 `agora finalize`。設定、私鑰與 HTTP 401／403 錯誤會立即提示檢查設定。
 - `report_repo`：受保護設定（納入 `GUARDED_KEYS`），`agora report submit` 查重與送出的目標 GitHub repository（`owner/name` 格式，預設 `"richardjheng/agora"`）。去識別的公開識別名會依設定的 `report_repo` 自動推導（並保留 `agora`、`agora-cli`）。
+- `parties.<ai>.env_passthrough`：字串清單，允許指定的環境變數通過 AI CLI 子程序過濾。Agora 呼叫 Claude Code、Antigravity、Codex 子程序時預設會移除 GitHub 憑證與 Agora 自身控制／App 相關環境變數（`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN`、`AGORA_GITHUB_APP_CONFIG`、`AGORA_REPORT_HISTORY`、`AGORA_REMOTE_PARTIES_CONFIG`，比對不分大小寫），並保留 AI CLI 驗證變數（如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`）、proxy 與系統變數；有變數被移除時僅在診斷紀錄列出鍵名（絕不寫出值）。設定 `env_passthrough` 可放行特定鍵名。
 
 `build`、`check` 寫成字串時交給 shell 執行；寫成字串清單時直接執行、不經 shell；寫成清單的清單時依序執行，遇到失敗就停。
 參與的 AI、模型與 Codex 的沙箱模式可用 `agora parties` 或 VSCode 面板調整。
