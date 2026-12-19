@@ -1,10 +1,15 @@
 const test = require("node:test");
 const assert = require("node:assert");
+const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { PassThrough } = require("stream");
-const { compareVersions, releaseInfo, request, download } = require("../update");
+const { compareVersions, parseDigest, releaseInfo, request, download } = require("../update");
+
+function sha256Digest(text) {
+  return `sha256:${crypto.createHash("sha256").update(text).digest("hex")}`;
+}
 
 /** 假的 https.get：routes 是 {網址: {status, headers, body}} */
 function fakeGet(routes, seen = []) {
@@ -28,7 +33,11 @@ const RELEASE = {
   html_url: "https://github.com/richardjheng/agora/releases/tag/v0.2.15",
   assets: [
     { name: "notes.txt", browser_download_url: "https://example.com/notes.txt" },
-    { name: "agora-0.2.15.vsix", browser_download_url: "https://github.com/richardjheng/agora/releases/download/v0.2.15/agora-0.2.15.vsix" },
+    {
+      name: "agora-0.2.15.vsix",
+      browser_download_url: "https://github.com/richardjheng/agora/releases/download/v0.2.15/agora-0.2.15.vsix",
+      digest: `sha256:${"a".repeat(64)}`,
+    },
   ],
 };
 
@@ -46,7 +55,14 @@ test("從 Release 取出版本與 .vsix 附檔", () => {
     name: "agora-0.2.15.vsix",
     url: RELEASE.assets[1].browser_download_url,
     page: RELEASE.html_url,
+    digest: RELEASE.assets[1].digest,
   });
+
+  const withoutDigest = {
+    ...RELEASE,
+    assets: [RELEASE.assets[0], { ...RELEASE.assets[1], digest: undefined }],
+  };
+  assert.strictEqual(releaseInfo(withoutDigest).digest, null);
 });
 
 test("草稿、預先發行、沒有 .vsix、版本號不對的 Release 不使用", () => {
@@ -80,7 +96,7 @@ test("HTTP 錯誤與查詢次數上限會說明原因", async () => {
 test("下載 .vsix 到指定資料夾，失敗時不留下不完整的檔案", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agora-update-"));
   try {
-    const info = { name: "agora-0.2.15.vsix", url: "https://a.test/agora.vsix" };
+    const info = { name: "agora-0.2.15.vsix", url: "https://a.test/agora.vsix", digest: sha256Digest("PK-vsix") };
     const file = await download(info, tmp, { get: fakeGet({ [info.url]: { body: "PK-vsix" } }) });
     assert.strictEqual(path.dirname(file), tmp);
     assert.match(path.basename(file), /^agora-0\.2\.15-[0-9a-f-]+\.vsix$/);
@@ -96,13 +112,13 @@ test("下載 .vsix 到指定資料夾，失敗時不留下不完整的檔案", a
 test("多視窗同時下載同版使用唯一檔名，保留各自內容與既有檔案", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agora-update-"));
   try {
-    const info = { name: "agora-0.2.15.vsix", url: "https://a.test/agora.vsix" };
-    fs.writeFileSync(path.join(tmp, info.name), "existing");
+    const base = { name: "agora-0.2.15.vsix", url: "https://a.test/agora.vsix" };
+    fs.writeFileSync(path.join(tmp, base.name), "existing");
     const files = await Promise.all(["first", "second"].map((body) =>
-      download(info, tmp, { get: fakeGet({ [info.url]: { body } }) })));
+      download({ ...base, digest: sha256Digest(body) }, tmp, { get: fakeGet({ [base.url]: { body } }) })));
     assert.notStrictEqual(files[0], files[1]);
     assert.deepStrictEqual(files.map((file) => fs.readFileSync(file, "utf8")), ["first", "second"]);
-    assert.strictEqual(fs.readFileSync(path.join(tmp, info.name), "utf8"), "existing");
+    assert.strictEqual(fs.readFileSync(path.join(tmp, base.name), "utf8"), "existing");
     assert.ok(fs.readdirSync(tmp).every((name) => name.endsWith(".vsix")));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -112,7 +128,7 @@ test("多視窗同時下載同版使用唯一檔名，保留各自內容與既�
 test("串流中斷會關閉輸出並移除 .part，不影響另一個下載", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agora-update-"));
   try {
-    const info = { name: "agora.vsix", url: "https://a.test/agora.vsix" };
+    const info = { name: "agora.vsix", url: "https://a.test/agora.vsix", digest: sha256Digest("complete") };
     const brokenGet = (url, opts, cb) => {
       const res = new PassThrough();
       res.statusCode = 200;
@@ -139,11 +155,48 @@ test("下載完成但改名失敗也清除殘檔", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agora-update-"));
   try {
     t.mock.method(fs, "renameSync", () => { throw new Error("rename failed"); });
-    const info = { name: "agora.vsix", url: "https://a.test/agora.vsix" };
+    const info = { name: "agora.vsix", url: "https://a.test/agora.vsix", digest: sha256Digest("complete") };
     await assert.rejects(download(info, tmp, { get: fakeGet({ [info.url]: { body: "complete" } }) }), /rename failed/);
     assert.deepStrictEqual(fs.readdirSync(tmp), []);
   } finally {
     t.mock.restoreAll();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("digest 驗證：符合、不符與缺少 digest 的行為", async () => {
+  assert.strictEqual(parseDigest(`SHA256:${"A".repeat(64)}`), "a".repeat(64));
+  assert.strictEqual(parseDigest("md5:1234"), null);
+  assert.strictEqual(parseDigest("sha256:short"), null);
+  assert.strictEqual(parseDigest(null), null);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agora-update-"));
+  try {
+    const url = "https://a.test/agora.vsix";
+    const body = "verified-vsix";
+    const upperDigest = sha256Digest(body).replace(/^sha256:/, "SHA256:").toUpperCase();
+
+    // 符合（大寫 hex 亦接受）
+    const okFile = await download({ name: "agora.vsix", url, digest: upperDigest }, tmp, { get: fakeGet({ [url]: { body } }) });
+    assert.strictEqual(fs.readFileSync(okFile, "utf8"), body);
+    fs.rmSync(okFile, { force: true });
+
+    // 不符：刪除暫存檔並提示手動下載
+    await assert.rejects(
+      download({ name: "agora.vsix", url, digest: `sha256:${"0".repeat(64)}` }, tmp, { get: fakeGet({ [url]: { body } }) }),
+      /digest 不符.*Releases 頁面手動下載/,
+    );
+    assert.deepStrictEqual(fs.readdirSync(tmp), []);
+
+    // 缺少或格式無效：中止下載並提示手動下載
+    for (const badDigest of [undefined, null, "", "md5:1234", "sha256:abc"]) {
+      await assert.rejects(
+        download({ name: "agora.vsix", url, digest: badDigest }, tmp, { get: fakeGet({ [url]: { body } }) }),
+        /缺少有效的 SHA-256 digest.*Releases 頁面手動下載/,
+      );
+    }
+    assert.deepStrictEqual(fs.readdirSync(tmp), []);
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

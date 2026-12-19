@@ -29,13 +29,32 @@ function compareVersions(a, b) {
   return 0;
 }
 
+/** 解析 "sha256:<hex>" 格式的 digest；缺少或格式不符時回傳 null */
+function parseDigest(digest) {
+  const m = /^sha256:([0-9a-f]{64})$/i.exec(String(digest || "").trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
+/** 計算檔案的 SHA-256（小寫 hex） */
+async function sha256File(filePath) {
+  const hash = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
 /** 從 Release 取出版本與 .vsix 附檔；草稿、預先發行、沒有 .vsix 或版本號不對時回傳 null */
 function releaseInfo(release) {
   if (!release || release.draft || release.prerelease) return null;
   const version = parseVersion(release.tag_name);
   const asset = (release.assets || []).find((a) => /\.vsix$/i.test(a.name || ""));
   if (!version || !asset || !asset.browser_download_url) return null;
-  return { version: version.join("."), name: asset.name, url: asset.browser_download_url, page: release.html_url || RELEASES_PAGE };
+  return {
+    version: version.join("."),
+    name: asset.name,
+    url: asset.browser_download_url,
+    page: release.html_url || RELEASES_PAGE,
+    digest: typeof asset.digest === "string" ? asset.digest : null,
+  };
 }
 
 /** GET 一個網址（跟隨轉址，GitHub 的附檔會轉到 objects.githubusercontent.com）；回傳 response 串流 */
@@ -68,8 +87,12 @@ async function fetchLatest(opts) {
   return releaseInfo(JSON.parse(body));
 }
 
-/** 下載 .vsix 到暫存資料夾，回傳檔案路徑；先寫 .part 再改名，下載中斷不會留下不完整的 .vsix */
+/** 下載 .vsix 到暫存資料夾並驗證 SHA-256，回傳檔案路徑；先寫 .part 再改名，下載中斷或 digest 不符／缺少不會留下檔案 */
 async function download(info, dir = os.tmpdir(), opts) {
+  const expected = parseDigest(info && info.digest);
+  if (!expected) {
+    throw new Error("缺少有效的 SHA-256 digest，已中止自動安裝，請到 Releases 頁面手動下載");
+  }
   const name = path.parse(path.basename(info.name));
   const file = path.join(dir, `${name.name}-${crypto.randomUUID()}${name.ext}`);
   const part = `${file}.part`;
@@ -77,6 +100,10 @@ async function download(info, dir = os.tmpdir(), opts) {
   try {
     // pipeline 等待串流關閉，Windows 上也能在失敗後刪除殘檔。
     await pipeline(res, fs.createWriteStream(part, { flags: "wx" }));
+    const actual = await sha256File(part);
+    if (actual !== expected) {
+      throw new Error("SHA-256 digest 不符，已中止自動安裝，請到 Releases 頁面手動下載");
+    }
     fs.renameSync(part, file);
   } catch (e) {
     fs.rmSync(part, { force: true });
@@ -85,4 +112,4 @@ async function download(info, dir = os.tmpdir(), opts) {
   return file;
 }
 
-module.exports = { REPO, RELEASES_PAGE, parseVersion, compareVersions, releaseInfo, request, fetchLatest, download };
+module.exports = { REPO, RELEASES_PAGE, parseVersion, compareVersions, parseDigest, releaseInfo, request, fetchLatest, download };
