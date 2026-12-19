@@ -4753,6 +4753,28 @@ def cmd_consent(ws: Workspace, args):
     sys.exit(f"未知的 consent 子指令：{action}")
 
 
+def cmd_handoff(ws: Workspace, args):
+    from agoralib import handoff
+
+    action = args.handoff_action
+    if action in ("authorize", "revoke"):
+        guard_user_only(f"agora handoff {action}", ws)
+    if action == "setup" and (ws.root.resolve() != ws.control_root.resolve()
+                              or Path.cwd().resolve() != ws.control_root.resolve()):
+        sys.exit("請先切換到控制根目錄，再執行 agora handoff setup")
+    try:
+        if action == "setup":
+            handoff.setup(ws.control_root, args.repo, args.repo_id)
+        elif action == "authorize":
+            handoff.authorize(ws.control_root, args.days)
+        elif action == "revoke":
+            handoff.revoke(ws.control_root)
+        else:
+            handoff.status(ws.control_root)
+    except handoff.HandoffError as exc:
+        sys.exit(str(exc))
+
+
 def cmd_export(ws: Workspace, args):
     """將討論串未讀訊息或人工摘要匯出至綁定的 GitHub issue（預設只預覽，--yes 才送出）"""
     guard_host_only("agora export")
@@ -6249,6 +6271,18 @@ def _main(argv):
     cp.set_defaults(func=cmd_consent)
     cp = csub.add_parser("revoke", help="撤銷此工作區的外送同意紀錄")
     cp.set_defaults(func=cmd_consent)
+
+    p = sub.add_parser("handoff", help="設定 private handoff remote 與管理 wip 推送授權")
+    hsub = p.add_subparsers(dest="handoff_action", required=True)
+    hp = hsub.add_parser("setup", help="探測 private repository，再設定 handoff remote")
+    hp.add_argument("--repo", required=True, metavar="owner/name")
+    hp.add_argument("--repo-id", type=int, help="GitHub 數字 repository ID，首次設定可互動輸入")
+    hp.set_defaults(func=cmd_handoff)
+    hp = hsub.add_parser("authorize", help="由使用者互動確認並授權推送 wip/*")
+    hp.add_argument("--days", type=int, default=7, help="有效天數，1 至 30，預設 7")
+    hp.set_defaults(func=cmd_handoff)
+    hsub.add_parser("revoke", help="撤銷此控制根目錄的推送授權").set_defaults(func=cmd_handoff)
+    hsub.add_parser("status", help="顯示 remote、授權期限及 GitHub repository 即時狀態").set_defaults(func=cmd_handoff)
 
     p = sub.add_parser("export", help="將討論串未讀訊息或人工摘要匯出至綁定的 GitHub issue（預設只預覽，--yes 才送出）")
     p.add_argument("thread")
