@@ -591,16 +591,30 @@ agora consent revoke
 
 ## Private handoff repository 與 wip 推送授權
 
-每個專案使用獨立的 GitHub private repository 作為 `handoff`，供 A7 自動推送功能使用。`push origin` 和合併仍需由使用者逐次核准。
+每個專案使用獨立的 GitHub private repository 作為 `handoff` 暫存 repo，供驗證通過的分派自動推送 wip 分支。**`push origin` 與 `agora merge` 仍然每次由使用者明確核准**，Agora 絕不會對 `origin` 自動推送或自動合併。
 
 1. 由使用者建立 private repo，例如 `gh repo create owner/project-handoff --private`。在 GitHub 加入 README 或以其他方式初始化預設分支，讓探測分支可以在驗證後刪除。
-2. 將 GitHub App 安裝到該 repo，核准 `Contents: read and write` 與 `Metadata: read`。可使用專用 App 或現有 App。依 `github-app.json` 格式，在使用者層建立 `~/.agora/handoff-app.json`，填入 `app_id`、`slug`、`private_key_path`。私鑰使用工作區外的絕對路徑。
+2. **建議建立專用的 handoff GitHub App**（例如 `agora-handoff`），權限只開 **`Contents: Read and write`** 與 **`Metadata: Read`**，而且**只安裝在該暫存 repo**（不要擴充現有的 `richardjheng-agora` 等已安裝在主 repo 的 App）。
+   - **為什麼不要擴充現有 App**：GitHub App 的權限設定由該 App 的**所有安裝共用**。若在已安裝於主 repo 的現有 App 上新增 `Contents: Read and write`，該 App 在主 repo 也會取得寫入權限（即使程式請求縮權 token，安裝層級的權限邊界仍已擴大）；改用專用 App 並只安裝於暫存 repo，才能從 GitHub 權限層確保 `origin` 完全不可寫。
+   - **建立與安裝步驟**：
+     1. 前往 GitHub **Settings → Developer settings → GitHub Apps → New GitHub App**，填入名稱（如 `agora-handoff`）與 Homepage URL，取消勾選 **Webhook Active**。
+     2. 在 **Repository permissions** 只設定 **Contents: Read and write** 與 **Metadata: Read**（其餘全部保持 No access）；**Where can this GitHub App be installed?** 選 **Only on this account** 後建立 App。
+     3. 在 App 頁面記下 **App ID** 與 **slug**，點選 **Generate a private key** 下載 `.pem` 私鑰並存放在工作區外（例如 `~/.agora/github-app/handoff.pem`）。
+     4. 前往 **Install App**，選擇 **Only select repositories**，**僅勾選這一個 handoff private repo**（切勿選 All repositories 或主 repo）。
+     5. 依 `github-app.json` 格式，在使用者層建立 `~/.agora/handoff-app.json`，填入 `app_id`、`slug`、`private_key_path`（工作區外的絕對路徑）。
 3. 在控制根目錄執行 `agora handoff setup --repo owner/project-handoff`。首次依提示輸入 repo 的數字 ID，也可加上 `--repo-id N`。使用者可自行執行 `gh api repos/owner/project-handoff --jq .id` 查 ID。Agora 依該 ID 簽發單一 repo 的縮權 token，向 API 確認 ID、名稱、可見性及 origin 存取隔離，試推空白 commit，讀回比對 SHA 並清理探測 ref。全部成功後才設定本機 remote。若已有不同的 `handoff` URL，請先由使用者處理再重跑。
 4. 使用者本人在互動終端執行 `agora handoff authorize`，輸入 repo 的 `owner/name` 確認。授權限於該控制根目錄、repo ID 和 `wip/*`，預設 7 天，可用 `--days N` 指定 1 至 30 天。AI CLI 或 Agora 代呼叫時會拒絕授權。
 
+### 自動推送條件、ref 命名與手動補推
+
+- **觸發條件**：只有在分派收尾成功提交後（`commit_status == "committed"` 且 Agora 已落盤 `commit_sha`，包含 `finalize`、`--accept-preexisting` 與 `accept` 核准的提交），且該控制根目錄已完成 `handoff setup` 並具備有效（未過期、未暫停）的 `handoff authorize` 授權時，才會在釋放鎖與驗證佇列槽位後自動推送，不會阻塞驗證佇列。
+- **不推送與安靜略過**：未提交、`check_failed`、`no_changes` 一律不推；未設定 `handoff` 或沒有授權時安靜略過，僅在 `agora status` 顯示一行「未啟用 handoff」（`watch`／hook 完成摘要不打擾）。
+- **ref 命名與防覆寫**：目標 ref 為 `refs/heads/wip/<分派 branch 名稱>`（分派 branch 名稱已包含 7 碼分派 ID）。推送前會呼叫 `verify_push_authorization` 重讀授權並以 API 重查 repo ID、`private` 與 `full_name`，任何一項不符即停止並將授權標記為暫停。接著先以 `ls-remote` 讀取遠端 ref：不存在才以空 lease 建立；已存在且 SHA 相同視為成功（`already`，冪等）；已存在但 SHA 不同即停止並記為 `conflict`，絕不 force。
+- **結果紀錄與失敗容錯**：網路暫時性錯誤沿用與 GitHub App 相同的退避重試策略（最多重試 3 次、退避 2／4／8 秒）並設有逾時上限，避免卡住收尾。結果寫入分派 manifest 的 `handoff_push`（含 `status`：`pushed`／`already`／`skipped`／`conflict`／`failed`／`paused`、`ref`、`sha`、`time` 及不含 token 的 `error` 摘要），並於 `agora status` 與 `watch`／hook 完成摘要各顯示一行；推送失敗、衝突或暫停時，分派仍正常結案，不影響本機 commit。
+- **手動補推**：`agora handoff push <討論串> [--dispatch-id <id>]` 只對已 `committed` 的分派執行同一套驗證與推送流程，供推送失敗或重新授權後重試。主持方可用，分派環境或 `AGORA_INVOKED=1` 內一律拒絕。
 - `agora handoff status` 顯示 remote、授權與到期時間，並即時查詢 GitHub 的 repo ID 和可見性。
 - `agora handoff revoke` 撤銷此控制根目錄的授權。setup 成功後仍須另行 authorize。
-- 授權記錄在使用者層 `~/.agora/handoff-auth.json`。推送前查不到 repo，或 ID、名稱、可見性及設定與授權不符時，會拒絕並暫停該筆授權，待使用者重新 authorize。App token 只用於當次程序，Git 傳輸不使用個人憑證。
+- 授權記錄在使用者層 `~/.agora/handoff-auth.json`。App token 只用於當次程序，Git 傳輸不使用個人憑證。
 
 ## 遠端參與者討論橋（GitHub Issue：`export`／`import`）
 

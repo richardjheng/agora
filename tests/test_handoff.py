@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agoralib import cli, ghapp, handoff
+from agoralib import cli, config, consent, ghapp, handoff, quota_hook, report, shares, trust, worktree
 
 NAME = "sample/private-handoff"
 ORIGIN = "sample/main-project"
@@ -86,9 +86,7 @@ class HandoffTests(unittest.TestCase):
         self.command(self.root, "update-ref", "refs/heads/main", self.sha)
         self.command(self.root, "symbolic-ref", "HEAD", "refs/heads/main")
         for path in (self.origin, self.remote):
-            self.command(path, "init", "--bare", "--template=")
-            self.command(path, "fetch", "--no-tags", str(self.root), "refs/heads/main:refs/heads/main")
-            self.command(path, "symbolic-ref", "HEAD", "refs/heads/main")
+            self.command(self.base, "clone", "--bare", "--quiet", str(self.root), str(path))
         self.command(self.root, "remote", "add", "origin", ORIGIN_URL)
         self.record = {
             "id": DUMMY_ID, "full_name": NAME, "private": True, "visibility": "private", "default_branch": "main",
@@ -395,3 +393,444 @@ class HandoffTests(unittest.TestCase):
             cli.main(["--workspace", str(self.root), "handoff", "revoke"])
         self.assertIn("GitHub 即時狀態", out.getvalue())
         self.assertIsNone(self.stored())
+
+
+@unittest.skipUnless(shutil.which("git"), "Git required for offline A7 handoff tests")
+class HandoffAutoPushTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="agora-a7-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name).resolve()
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.root = self.base / "control"
+        self.root.mkdir()
+        self.origin = self.base / "origin.git"
+        self.remote = self.base / "handoff.git"
+        for path in (self.origin, self.remote):
+            path.mkdir()
+
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in handoff._AI_ENV
+            and not k.startswith("AGORA_")
+            and not k.upper().startswith("GIT_")
+        }
+        env.update(
+            HOME=str(self.home),
+            USERPROFILE=str(self.home),
+            XDG_CONFIG_HOME=str(self.home),
+            TERM_PROGRAM="test-shell",
+        )
+        env[report.HISTORY_ENV] = str(self.home / "report_history.json")
+        env[consent.STORE_ENV] = str(self.home / "consents.json")
+        self.mock(patch.dict(os.environ, env, clear=True))
+        self.mock(patch.object(Path, "home", return_value=self.home))
+        self.mock(patch.object(handoff, "_restrict_windows_acl"))
+        self.mock(patch.object(cli.sandbox, "network_restricted", return_value=False))
+        self.mock(patch.object(cli.sandbox, "is_codex_sandbox", return_value=False))
+
+        self.git = shutil.which("git")
+        self.command(self.root, "init", "-b", "main", "--template=")
+        self.command(self.root, "config", "user.name", "Local fixture")
+        self.command(self.root, "config", "user.email", "fixture@example.invalid")
+        (self.root / ".gitignore").write_text(".agora/\n.venv/\n__pycache__/\n", encoding="utf-8")
+        (self.root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        self.command(self.root, "add", ".")
+        self.command(self.root, "commit", "-m", "base")
+        self.base_sha = self.command(self.root, "rev-parse", "HEAD")
+
+        for path in (self.origin, self.remote):
+            self.command(self.base, "clone", "--bare", "--quiet", str(self.root), str(path))
+        self.command(self.root, "remote", "add", "origin", ORIGIN_URL)
+
+        self.record = {
+            "id": DUMMY_ID,
+            "full_name": NAME,
+            "private": True,
+            "visibility": "private",
+            "default_branch": "main",
+        }
+        self.api = self.mock(patch.object(ghapp, "handoff_repository", side_effect=self.repository))
+        self.token = self.mock(patch.object(ghapp, "handoff_installation_token", return_value=TOKEN))
+        self.effects = []
+        self.before_transport = None
+        real_git = handoff._run_git
+
+        def redirect_transport(binary, cwd, args, **kwargs):
+            if not any(arg.startswith("--config-env=") for arg in args):
+                return real_git(binary, cwd, args, **kwargs)
+            command = "push" if "push" in args else "ls-remote"
+            self.assertIn(HANDOFF_URL, args)
+            self.assertNotIn(ORIGIN_URL, args)
+            self.assertNotIn(TOKEN, " ".join(args))
+            if self.before_transport is not None:
+                self.before_transport(command, args)
+            self.effects.append((command, args[-1]))
+            kwargs["env"] = {**kwargs["env"], "GIT_ALLOW_PROTOCOL": "file"}
+            local_args = tuple(str(self.remote) if arg == HANDOFF_URL else arg for arg in args)
+            return real_git(binary, cwd, local_args, **kwargs)
+
+        self.mock(patch.object(handoff, "_run_git", side_effect=redirect_transport))
+        self.thread = self.root / ".agora" / "threads" / "20261219-210000-a7-test"
+        self.thread.mkdir(parents=True)
+        cli.save_state(self.thread, {"topic": "A7 test", "parties": {}, "messages": []})
+        (self.thread / "transcript.md").write_text("", encoding="utf-8")
+        (self.thread / "progress.md").write_text("# 工作進度\n", encoding="utf-8")
+        (self.thread / "control.json").write_text('{"stop_requested": false}\n', encoding="utf-8")
+        trust.grant(self.root)
+
+    def mock(self, patcher):
+        result = patcher.start()
+        self.addCleanup(patcher.stop)
+        return result
+
+    def command(self, root, *args, input_text=None):
+        result = subprocess.run(
+            [self.git, *args], cwd=root, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, check=True, input=input_text, timeout=15,
+            env={**os.environ, "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_CONFIG_GLOBAL": os.devnull},
+        )
+        return result.stdout.strip()
+
+    def repository(self, owner, name, token):
+        self.assertEqual(token, TOKEN)
+        target = f"{owner}/{name}"
+        if target == NAME:
+            return self.record.copy()
+        if target == ORIGIN:
+            raise ghapp.GhAppError("denied", status_code=404)
+        self.fail(f"Unexpected repository lookup: {target}")
+
+    def configure_handoff(self, *, authorized=True, via_cli_authorize=False):
+        self.command(self.root, "remote", "add", "handoff", HANDOFF_URL)
+        self.command(self.root, "config", "--local", handoff._REPO_ID_KEY, str(DUMMY_ID))
+        if authorized:
+            if via_cli_authorize:
+                with patch.object(handoff, "_interactive", return_value=True), patch("builtins.input", return_value=NAME):
+                    handoff.authorize(self.root, 7, emit=lambda _: None)
+            else:
+                now = handoff._now()
+                path = handoff._store_path(self.root)
+                records = handoff._read_store(path)
+                records[handoff._key(self.root)] = {
+                    "repo_id": DUMMY_ID,
+                    "full_name": NAME,
+                    "private": True,
+                    "ref_prefix": handoff.REF_PREFIX,
+                    "expires_at": (now + timedelta(days=7)).isoformat(),
+                    "created_at": now.isoformat(),
+                    "created_by": "test",
+                    "origin_url": ORIGIN_URL,
+                }
+                handoff._write_store(path, records)
+
+    def refs(self, path):
+        return self.command(path, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads").splitlines()
+
+    def prepare_dispatch(self, dispatch_id="abcdef1234567890", *, worker="antigravity", commit_policy="auto_on_check"):
+        meta = worktree.prepare(
+            self.root, dispatch_id, ["app.py"], self.thread, worker=worker, title="a7 test",
+        )
+        meta["commit_policy"] = commit_policy
+        meta["worker"] = worker
+        worktree.save(meta)
+        (Path(meta["worktree"]) / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+        Path(meta["commit_message"]).write_text(
+            "Update app value\n\n## 為什麼\nNeed updated value.\n\n"
+            "## 證據\nRun test_app_value: 1 passed.\n\n## 邊界\nOnly app.py.\n\nAgora-Doc: behavior\n",
+            encoding="utf-8",
+        )
+        worktree.record_doc_submission(meta)
+        relay = {
+            **{k: meta.get(k) for k in worktree.FIELDS},
+            "allowed_paths": meta["allowed_paths"],
+            "from": "claude",
+            "worker": worker,
+            "status": "running",
+            "pid": 999999,
+            "pid_started": None,
+            "dispatch_created": True,
+        }
+        state = cli.load_state(self.thread)
+        state["relay"] = relay
+        cli.save_state(self.thread, state)
+        cli.archive_relay(self.thread, relay)
+        return meta
+
+    def test_finalize_committed_pushes_idempotently_and_conflicts_without_force(self):
+        self.configure_handoff(via_cli_authorize=True)
+        meta = self.prepare_dispatch()
+
+        with patch.object(cli, "run_task_check", return_value={"exit_code": 0, "status": "ok"}), \
+             patch.object(cli.jobs, "pid_alive", return_value=False), \
+             redirect_stdout(io.StringIO()) as out:
+            cli.main(["--workspace", str(self.root), "finalize", self.thread.name, "--dispatch-id", meta["dispatch_id"]])
+
+        saved = worktree.load(meta)
+        self.assertEqual(saved["commit_status"], "committed")
+        commit_sha = saved["commit_sha"]
+        expected_ref = f"refs/heads/wip/{saved['branch']}"
+        hp = saved["handoff_push"]
+        self.assertEqual(hp["status"], "pushed")
+        self.assertEqual(hp["ref"], expected_ref)
+        self.assertEqual(hp["sha"], commit_sha)
+        self.assertIsNone(hp["error"])
+        self.assertTrue(hp["time"])
+        self.assertIn(f"{commit_sha} {expected_ref}", self.refs(self.remote))
+        self.assertEqual(self.refs(self.origin), [f"{self.base_sha} refs/heads/main"])
+        self.assertIn("已推送", out.getvalue())
+
+        pushes_before = sum(1 for op, _ in self.effects if op == "push")
+        again = handoff.push_dispatch(saved)
+        pushes_after = sum(1 for op, _ in self.effects if op == "push")
+        self.assertEqual(again["status"], "already")
+        self.assertEqual(pushes_before, pushes_after)
+
+        tree = self.command(self.remote, "mktree", input_text="")
+        different = self.command(
+            self.remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit-tree", tree, "-p", self.base_sha, "-m", "other commit",
+        )
+        self.command(self.remote, "update-ref", expected_ref, different)
+        pushes_before = sum(1 for op, _ in self.effects if op == "push")
+        conflict = handoff.push_dispatch(saved)
+        pushes_after = sum(1 for op, _ in self.effects if op == "push")
+        self.assertEqual(conflict["status"], "conflict")
+        self.assertIn("不同提交", conflict["error"])
+        self.assertEqual(pushes_before, pushes_after)
+        self.assertIn(f"{different} {expected_ref}", self.refs(self.remote))
+        self.assertEqual(self.refs(self.origin), [f"{self.base_sha} refs/heads/main"])
+
+    def test_accept_preexisting_and_uncommitted_not_pushed(self):
+        self.configure_handoff()
+        meta = self.prepare_dispatch(dispatch_id="preex1234567890")
+        fail_result = {"exit_code": 1, "status": "ok"}
+        comparison = {
+            "error": None,
+            "commands": meta.get("commands"),
+            "classifications": {"tests.test_x.TestX.test_old": "preexisting"},
+            "base": {"failed": ["tests.test_x.TestX.test_old"]},
+            "dispatch": {"failed": ["tests.test_x.TestX.test_old"]},
+        }
+        with patch.object(cli, "run_task_check", return_value=fail_result), \
+             patch("agoralib.baseline.compare", return_value=comparison), \
+             patch.object(cli.jobs, "pid_alive", return_value=False):
+            with self.assertRaises(SystemExit):
+                cli.main(["--workspace", str(self.root), "finalize", self.thread.name])
+        self.assertNotIn("handoff_push", worktree.load(meta))
+
+        with patch.object(cli, "run_task_check", return_value=fail_result), \
+             patch("agoralib.baseline.compare", return_value=comparison), \
+             patch.object(cli.jobs, "pid_alive", return_value=False), \
+             redirect_stdout(io.StringIO()):
+            cli.main([
+                "--workspace", str(self.root), "finalize", self.thread.name,
+                "--accept-preexisting", "--reason", "verified preexisting", "--from", "claude",
+            ])
+        saved = worktree.load(meta)
+        self.assertEqual(saved["commit_status"], "committed")
+        self.assertEqual(saved["handoff_push"]["status"], "pushed")
+
+        m_nochg = self.prepare_dispatch(dispatch_id="nochg123456789")
+        (Path(m_nochg["worktree"]) / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        with patch.object(cli, "run_task_check", return_value={"exit_code": 0, "status": "ok"}), \
+             patch.object(cli.jobs, "pid_alive", return_value=False), \
+             redirect_stdout(io.StringIO()):
+            cli.main(["--workspace", str(self.root), "finalize", self.thread.name, "--dispatch-id", m_nochg["dispatch_id"]])
+        saved_nochg = worktree.load(m_nochg)
+        self.assertEqual(saved_nochg["commit_status"], "no_changes")
+        self.assertNotIn("handoff_push", saved_nochg)
+
+    def test_skipped_expired_and_drift_pause(self):
+        meta = self.prepare_dispatch(dispatch_id="skip1234567890")
+        with patch.object(cli, "run_task_check", return_value={"exit_code": 0, "status": "ok"}), \
+             patch.object(cli.jobs, "pid_alive", return_value=False), \
+             redirect_stdout(io.StringIO()):
+            cli.main(["--workspace", str(self.root), "finalize", self.thread.name, "--dispatch-id", meta["dispatch_id"]])
+        saved = worktree.load(meta)
+        self.assertEqual(saved["handoff_push"]["status"], "skipped")
+        self.token.assert_not_called()
+
+        with redirect_stdout(io.StringIO()) as status_out:
+            cli.main(["--workspace", str(self.root), "status", self.thread.name])
+        self.assertIn("未啟用 handoff", status_out.getvalue())
+
+        with redirect_stdout(io.StringIO()) as watch_out:
+            cli.main(["--workspace", str(self.root), "watch", "--timeout", "0"])
+        self.assertIn(saved["commit_sha"], watch_out.getvalue())
+        self.assertNotIn("未啟用 handoff", watch_out.getvalue())
+        self.assertNotIn("handoff：", watch_out.getvalue())
+
+        self.configure_handoff(authorized=False)
+        self.assertEqual(handoff.push_dispatch(saved)["status"], "skipped")
+
+        with patch.object(handoff, "_interactive", return_value=True), patch("builtins.input", return_value=NAME):
+            handoff.authorize(self.root, 7, emit=lambda _: None)
+        expired_time = datetime.now(timezone.utc) + timedelta(days=10)
+        with patch.object(handoff, "_now", return_value=expired_time):
+            exp_res = handoff.push_dispatch(saved)
+        self.assertEqual(exp_res["status"], "paused")
+        self.assertIn("已過期", exp_res["error"])
+
+        self.record["private"] = False
+        self.record["visibility"] = "public"
+        drift_res = handoff.push_dispatch(saved)
+        self.assertEqual(drift_res["status"], "paused")
+        auth_records = json.loads((self.home / ".agora" / "handoff-auth.json").read_text(encoding="utf-8"))
+        self.assertIn("paused", auth_records[os.path.normcase(str(self.root))])
+
+    def test_push_failure_redacts_token_and_displays_status_and_hook(self):
+        self.configure_handoff()
+        meta = self.prepare_dispatch(dispatch_id="failpush123456")
+
+        def fail_push(command, args):
+            if command == "push":
+                raise handoff.HandoffError(f"git push failed: Authorization: Basic abc token={TOKEN}")
+
+        self.before_transport = fail_push
+        try:
+            with patch.object(cli, "run_task_check", return_value={"exit_code": 0, "status": "ok"}), \
+                 patch.object(cli.jobs, "pid_alive", return_value=False), \
+                 redirect_stdout(io.StringIO()):
+                cli.main(["--workspace", str(self.root), "finalize", self.thread.name, "--dispatch-id", meta["dispatch_id"]])
+        finally:
+            self.before_transport = None
+
+        saved = worktree.load(meta)
+        self.assertEqual(saved["commit_status"], "committed")
+        hp = saved["handoff_push"]
+        self.assertEqual(hp["status"], "failed")
+        self.assertNotIn(TOKEN, hp["error"])
+        self.assertNotIn("Basic abc", hp["error"])
+
+        with redirect_stdout(io.StringIO()) as status_out:
+            cli.main(["--workspace", str(self.root), "status", self.thread.name])
+        self.assertIn("handoff：推送失敗", status_out.getvalue())
+        self.assertIn("agora handoff push", status_out.getvalue())
+
+        with redirect_stdout(io.StringIO()) as json_out:
+            cli.main(["--workspace", str(self.root), "status", self.thread.name, "--json"])
+        self.assertEqual(json.loads(json_out.getvalue())["handoff_push"]["status"], "failed")
+
+        hook_out = io.BytesIO()
+        with patch("sys.stdin", io.BytesIO(b"{}")), \
+             patch.object(quota_hook, "project_root", return_value=self.root), \
+             patch.object(quota_hook.quota, "refresh_in_background"), \
+             patch.object(quota_hook.sys, "stdout", type("S", (), {"buffer": hook_out})()):
+            quota_hook.main()
+        hook_text = hook_out.getvalue().decode("utf-8")
+        self.assertIn("handoff：推送失敗", hook_text)
+        self.assertNotIn(TOKEN, hook_text)
+
+    def test_transient_retries_c4_and_deadline_do_not_pause_auth(self):
+        self.configure_handoff()
+        meta = self.prepare_dispatch(dispatch_id="retry123456789")
+
+        def transient_transport(command, args):
+            raise handoff.HandoffError("tmp", transient=True)
+
+        self.before_transport = transient_transport
+        try:
+            with patch.object(cli, "run_task_check", return_value={"exit_code": 0, "status": "ok"}), \
+                 patch.object(cli.jobs, "pid_alive", return_value=False), \
+                 patch.object(handoff.time, "sleep") as sleeper, \
+                 redirect_stdout(io.StringIO()):
+                cli.main(["--workspace", str(self.root), "finalize", self.thread.name, "--dispatch-id", meta["dispatch_id"]])
+        finally:
+            self.before_transport = None
+        self.assertEqual(sleeper.call_args_list, [((2,),), ((4,),), ((8,),)])
+        saved = worktree.load(meta)
+        self.assertEqual(saved["handoff_push"]["status"], "failed")
+        self.assertNotIn("paused", handoff.verify_push_authorization(self.root))
+
+        with patch.object(handoff, "_read_ref", side_effect=handoff.HandoffError("timeout", transient=True)), \
+             patch.object(handoff.time, "sleep") as capped_sleep:
+            capped = handoff.push_dispatch(saved, total_timeout=1.5)
+        self.assertEqual(capped["status"], "failed")
+        capped_sleep.assert_not_called()
+
+        attempts = {"count": 0}
+
+        def flaky_api(owner, name, token):
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                raise ghapp.GhAppError("server error", status_code=503)
+            return self.repository(owner, name, token)
+
+        with patch.object(ghapp, "handoff_repository", side_effect=flaky_api), \
+             patch.object(handoff.time, "sleep") as api_sleep:
+            res = handoff.push_dispatch(saved)
+        self.assertEqual(res["status"], "pushed")
+        self.assertEqual(api_sleep.call_args_list, [((2,),), ((4,),)])
+
+    def test_manual_handoff_push_and_dispatch_guard_and_accept_locks(self):
+        self.configure_handoff()
+        meta = self.prepare_dispatch(dispatch_id="manpush1234567")
+
+        with self.assertRaises(SystemExit) as exc:
+            cli.main(["--workspace", str(self.root), "handoff", "push", self.thread.name, "--dispatch-id", meta["dispatch_id"]])
+        self.assertIn("尚未提交", str(exc.exception))
+
+        def offline_transport(command, args):
+            if command == "push":
+                raise handoff.HandoffError("offline", transient=False)
+
+        self.before_transport = offline_transport
+        try:
+            with patch.object(cli, "run_task_check", return_value={"exit_code": 0, "status": "ok"}), \
+                 patch.object(cli.jobs, "pid_alive", return_value=False), \
+                 redirect_stdout(io.StringIO()):
+                cli.main(["--workspace", str(self.root), "finalize", self.thread.name, "--dispatch-id", meta["dispatch_id"]])
+        finally:
+            self.before_transport = None
+        self.assertEqual(worktree.load(meta)["handoff_push"]["status"], "failed")
+
+        for env_patch in (
+            {"AGORA_INVOKED": "1"},
+            {worktree.DISPATCH_ENV: meta["dispatch_id"]},
+            {worktree.MANIFEST_ENV: meta["manifest"]},
+            {worktree.WORK_ENV: meta["worktree"]},
+        ):
+            with self.subTest(env_patch=env_patch), patch.dict(os.environ, env_patch):
+                with self.assertRaises(SystemExit):
+                    cli.main(["--workspace", str(self.root), "handoff", "push", self.thread.name])
+        with self.assertRaises(SystemExit):
+            cli.main(["--workspace", meta["worktree"], "handoff", "push", self.thread.name])
+
+        shutil.rmtree(meta["worktree"])
+        with redirect_stdout(io.StringIO()) as out:
+            cli.main(["--workspace", str(self.root), "handoff", "push", self.thread.name, "--dispatch-id", meta["dispatch_id"]])
+        self.assertIn("已推送", out.getvalue())
+        saved = worktree.load(meta)
+        self.assertEqual(saved["handoff_push"]["status"], "pushed")
+
+        with redirect_stdout(io.StringIO()) as already_out:
+            cli.main(["--workspace", str(self.root), "handoff", "push", self.thread.name, "--dispatch-id", meta["dispatch_id"]])
+        self.assertIn("已存在相同提交", already_out.getvalue())
+
+        meta2 = self.prepare_dispatch(dispatch_id="accept12345678", commit_policy="user_approved")
+        with patch.object(cli, "run_task_check", return_value={"exit_code": 0, "status": "ok"}), \
+             patch.object(cli.jobs, "pid_alive", return_value=False), \
+             redirect_stdout(io.StringIO()):
+            cli.main(["--workspace", str(self.root), "finalize", self.thread.name, "--dispatch-id", meta2["dispatch_id"]])
+
+        real_auto_push = handoff.auto_push_dispatch
+        locks_free = []
+
+        def check_locks_free(m, **kwargs):
+            with shares.dispatch_lock(self.root, wait=0.1), cli.thread_lock(self.thread, wait=0.1):
+                locks_free.append(True)
+            return real_auto_push(m, **kwargs)
+
+        with patch.object(handoff, "auto_push_dispatch", side_effect=check_locks_free), \
+             patch.object(cli.jobs, "pid_alive", return_value=False), \
+             redirect_stdout(io.StringIO()):
+            cli.main([
+                "--workspace", str(self.root), "accept", self.thread.name,
+                "--dispatch-id", meta2["dispatch_id"], "--from", "user", "--instruction", "approved",
+            ])
+        self.assertEqual(locks_free, [True])
+        self.assertEqual(worktree.load(meta2)["handoff_push"]["status"], "pushed")
+        self.assertEqual(self.refs(self.origin), [f"{self.base_sha} refs/heads/main"])

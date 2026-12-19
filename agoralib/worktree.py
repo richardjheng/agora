@@ -45,7 +45,7 @@ FIELDS = ("dispatch_id", "source_branch", "base_sha", "branch", "branch_naming_v
           "preexisting_approval", "merge_record", "cleanup_record", "report_draft",
           "recovery_command", "check_priority", "doc_defects", "acceptance", "doc_exemption",
           "doc_submitted_sha", "doc_edit", "doc_confirmation",
-          "context_files", "context_restorations")
+          "context_files", "context_restorations", "handoff_push")
 AI_BRANCH_PREFIX = {"claude": "claude", "codex": "codex", "antigravity": "agy", "agy": "agy"}
 BRANCH_PREFIXES = ("claude", "codex", "agy")
 BRANCH_NAMING_VERSION = 2
