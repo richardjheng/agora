@@ -1,10 +1,13 @@
+import hashlib
 import io
 import json
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from agoralib import cli, commitdoc, config
 
@@ -135,6 +138,105 @@ class CommitCheckCliTests(unittest.TestCase):
 
     def test_commit_check_not_in_agent_commands(self):
         self.assertNotIn("commit-check", cli.AGENT_COMMANDS)
+
+    def test_commit_check_records_and_aggregates_results_in_control_root(self):
+        worktree = self.root / ".agora" / "worktrees" / "stats-test"
+        self._git("worktree", "add", "--detach", str(worktree))
+        log = self.root / ".agora" / "commit-check.jsonl"
+        msg_file = worktree / "COMMIT_MSG"
+        private_message = (
+            "Private commit summary\n\n## Why\nPrivate reason\n\n## Why\nPrivate detail\n\n"
+            "## Evidence\n\n## Evidence\nTBD\n"
+        )
+        msg_file.write_text(private_message, encoding="utf-8")
+        config.save(self.root, {"commit_doc": {"mode": "warn"}})
+        with patch.object(commitdoc.time, "time", return_value=datetime(2026, 12, 18, 23, 59).timestamp()):
+            code, out = self._run_cli("--workspace", str(worktree), "commit-check", str(msg_file))
+        self.assertEqual(code, 0)
+        self.assertIn("- why:", out)
+        self.assertEqual(out.count("- evidence:"), 2)
+        self.assertIn("本工作區累計警告 1 次", out.splitlines()[-1])
+        self.assertFalse((worktree / ".agora" / log.name).exists())
+
+        config.save(self.root, {"commit_doc": {"mode": "enforce"}})
+        with patch.object(commitdoc.time, "time", return_value=datetime(2026, 12, 19).timestamp()):
+            code, _ = self._run_cli("commit-check", "--rev", "HEAD")
+            self.assertEqual(code, 1)
+            msg_file.write_text(BEHAVIOR, encoding="utf-8")
+            code, _ = self._run_cli("commit-check", str(msg_file))
+            self.assertEqual(code, 0)
+
+        contents = log.read_text(encoding="utf-8")
+        self.assertNotIn("Private", contents)
+        self.assertNotIn("COMMIT_MSG", contents)
+        entries = [json.loads(line) for line in contents.splitlines()]
+        self.assertEqual(
+            [(entry["mode"], entry["source"], entry["result"]) for entry in entries],
+            [("warn", "message_file", "warned"), ("enforce", "rev", "blocked"),
+             ("enforce", "message_file", "passed")],
+        )
+        self.assertEqual(entries[0]["message_sha256"], hashlib.sha256(
+            (private_message.rstrip() + "\n").encode("utf-8")).hexdigest())
+        self.assertEqual(entries[0]["missing_fields"], ["Agora-Doc", "boundaries", "evidence", "why"])
+        self.assertEqual(entries[2]["missing_fields"], [])
+        code, out = self._run_cli("commit-check", "--stats", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {
+            "total": 3, "passed": 1, "warned": 1, "blocked": 1,
+            "missing_fields": {"summary": 0, "why": 2, "evidence": 2, "boundaries": 2, "Agora-Doc": 2},
+        })
+        code, out = self._run_cli("--workspace", str(worktree), "commit-check", "--stats", "--since", "2026-12-19")
+        self.assertEqual(code, 0)
+        self.assertIn("總次數 2（passed 1／warned 0／blocked 1）", out)
+        self.assertIn("- why 1", out)
+        self.assertEqual(log.read_text(encoding="utf-8"), contents)
+
+    def test_commit_check_write_failure_preserves_exit_status(self):
+        msg_file = self.root / "COMMIT_MSG"
+        for mode, message, expected in (("warn", "bad", 0), ("enforce", "bad", 1), ("enforce", BEHAVIOR, 0)):
+            with self.subTest(mode=mode, expected=expected):
+                config.save(self.root, {"commit_doc": {"mode": mode}})
+                msg_file.write_text(message, encoding="utf-8")
+                log = self.root / ".agora" / "commit-check.jsonl"
+                log.mkdir(exist_ok=True)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    code, _ = self._run_cli("commit-check", str(msg_file))
+                self.assertEqual(code, expected)
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
+                self.assertIn("統計紀錄無法更新", err.getvalue())
+
+    def test_commit_check_stats_empty_and_invalid_options(self):
+        config.save(self.root, {"commit_doc": {"mode": "off"}})
+        code, _ = self._run_cli("commit-check", "--rev", "HEAD")
+        self.assertEqual(code, 0)
+        code, out = self._run_cli("commit-check", "--stats", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["total"], 0)
+        self.assertFalse((self.root / ".agora" / "commit-check.jsonl").exists())
+        for args, expected in (
+            (("--stats", "--since", "2026-02-30"), "--since 請使用有效的"),
+            (("--stats", "--rev", "HEAD"), "--stats 不可與"),
+            (("--stats", "COMMIT_MSG"), "--stats 不可與"),
+            (("--rev", "HEAD", "--json"), "只能搭配 --stats"),
+            (("--rev", "HEAD", "--since", "2026-12-19"), "只能搭配 --stats"),
+        ):
+            with self.subTest(args=args):
+                code, out = self._run_cli("commit-check", *args)
+                self.assertIsInstance(code, str)
+                self.assertIn(expected, code)
+                self.assertEqual(out, "")
+
+    def test_commit_check_recovers_after_partial_record(self):
+        config.save(self.root, {"commit_doc": {"mode": "warn"}})
+        log = self.root / ".agora" / "commit-check.jsonl"
+        log.write_bytes(b'{"time":')
+        code, out = self._run_cli("commit-check", "--rev", "HEAD")
+        self.assertEqual(code, 0)
+        self.assertIn("本工作區累計警告 1 次", out.splitlines()[-1])
+        code, out = self._run_cli("commit-check", "--stats", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["total"], 1)
 
     def test_zhanlu_commit_spec_and_explicit_mode_precedence(self):
         msg_file = self.root / "COMMIT_MSG"

@@ -180,6 +180,11 @@ VSCode 面板分派狀態與終端皆會顯示獨立 branch、worktree 位置與
 agora commit-check "$1"
 ```
 
+試行時建議先在控制工作區的 `.agora/config.json` 設定 `"commit_doc": {"mode": "warn"}`（保留既有的其他設定），再將上面的指令接到 `commit-msg` hook。warn 會列出缺項及累計警告次數。
+
+每次完成檢查會在控制工作區的 `.agora/commit-check.jsonl` 追加 `passed`、`warned` 或 `blocked` 紀錄。worktree 共用該檔案，`off` 略過檢查時不計入。紀錄只保留時間、模式、來源類型、受檢內容的 SHA-256、缺項欄位及結果，省略訊息原文。
+用 `agora commit-check --stats` 查看總數、各結果及缺項欄位次數。同一次檢查的同一欄位只計一次。可加 `--since 2026-12-18` 從本地日期當天零時起統計，或加 `--json` 取得 JSON。
+
 `agora merge` 建立合併提交時，會從分派提交彙整摘要與「為什麼／證據／邊界」三段（舊格式無三段時註記「原提交未採用三段格式」並照常附摘要），於「證據」段標明分派驗證對應的 commit SHA 與 tree SHA（及已核准既有失敗／doc 例外／補寫與確認資訊），並附上 `Agora-Commit`（及若有補寫則保留 `Agora-Doc-Edited-By`、`Agora-Doc-Confirmed`）trailer。整合驗證於 merge commit 建立後在合併結果上執行，結果與實際驗證的 `merge_sha`、`merge_tree_sha` 記錄於分派 manifest 的 `merge_record`，**不 amend 或改寫已建立的 merge commit**。
 
 `commit_policy` 預設為 `auto_on_check`。設為 `user_approved` 時，驗證完成後會停在

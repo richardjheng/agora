@@ -1,8 +1,13 @@
 """Structural checks for dispatch commit messages."""
 
 import fnmatch
+import hashlib
+import json
 import re
 import subprocess
+import sys
+import time
+from datetime import date, datetime
 from pathlib import Path
 
 from agoralib import checkqueue, config, executables, quota
@@ -223,6 +228,71 @@ def _strip_trailing_git_comments(message: str) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _commit_check_log(control_root: Path) -> Path:
+    return control_root / ".agora" / "commit-check.jsonl"
+
+
+def _append_check_record(control_root: Path, record: dict) -> None:
+    path = _commit_check_log(control_root)
+    line = (json.dumps(record) + "\n").encode("utf-8")
+    # Serialize appends across processes, including on Windows.
+    with config._config_lock(path), path.open("a+b") as handle:
+        if handle.tell():
+            handle.seek(-1, 2)
+            if handle.read(1) != b"\n":
+                # Isolate a partial record left by an interrupted write.
+                line = b"\n" + line
+        handle.write(line)
+
+
+def commit_check_stats(control_root: Path, *, since=None) -> dict:
+    """Count recorded checks, optionally from the given local calendar day."""
+    start = None
+    if since is not None:
+        try:
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", since):
+                raise ValueError
+            start = date.fromisoformat(since)
+        except ValueError as exc:
+            raise ValueError("--since 請使用有效的 YYYY-MM-DD 日期。") from exc
+
+    counts = dict.fromkeys(("passed", "warned", "blocked"), 0)
+    missing = dict.fromkeys(("summary", "why", "evidence", "boundaries", "Agora-Doc"), 0)
+    try:
+        handle = _commit_check_log(control_root).open("rb")
+    except FileNotFoundError:
+        return {"total": 0, **counts, "missing_fields": missing}
+
+    with handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            result = entry.get("result")
+            timestamp = entry.get("time")
+            fields = entry.get("missing_fields")
+            if (
+                not isinstance(result, str) or result not in counts
+                or type(timestamp) not in (int, float)
+                or not isinstance(fields, list)
+            ):
+                continue
+            if start is not None:
+                try:
+                    if datetime.fromtimestamp(timestamp).date() < start:
+                        continue
+                except (ValueError, OSError, OverflowError):
+                    continue
+            counts[result] += 1
+            for field in missing:
+                if field in fields:
+                    missing[field] += 1
+    return {"total": sum(counts.values()), **counts, "missing_fields": missing}
+
+
 def run_commit_check(root: Path, control_root: Path, *, message_file=None, rev=None):
     """Run commit-doc check on a message file (staged changes) or an existing commit (--rev)."""
     if bool(message_file) == bool(rev):
@@ -248,6 +318,22 @@ def run_commit_check(root: Path, control_root: Path, *, message_file=None, rev=N
 
     paths = [p for p in raw_paths.split("\0") if p]
     defects = check(message, paths, rules)
+    mode = rules["mode"]
+    result = {"warn": "warned", "enforce": "blocked"}[mode] if defects else "passed"
+    warning_total = None
+    try:
+        _append_check_record(control_root, {
+            "time": time.time(),
+            "mode": mode,
+            "source": "rev" if rev else "message_file",
+            "message_sha256": hashlib.sha256(message.encode("utf-8")).hexdigest(),
+            "missing_fields": sorted({item["field"] for item in defects}),
+            "result": result,
+        })
+        if result == "warned":
+            warning_total = commit_check_stats(control_root)["warned"]
+    except (OSError, ValueError) as exc:
+        print(f"commit-check 統計紀錄無法更新：{exc}", file=sys.stderr)
     if not defects:
         return 0, [*output, f"commit-check 通過（mode={rules['mode']}）。"]
 
@@ -259,5 +345,7 @@ def run_commit_check(root: Path, control_root: Path, *, message_file=None, rev=N
     output.append(template(rules).rstrip())
     if rules["mode"] == "warn":
         output.append("commit_doc 模式為 warn，僅提醒不阻擋。")
+        if warning_total is not None:
+            output.append(f"本工作區累計警告 {warning_total} 次（agora commit-check --stats 查看）")
         return 0, output
     return 1, output
