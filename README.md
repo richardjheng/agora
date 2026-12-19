@@ -115,7 +115,7 @@ $A stop <id>                                        # 停止進行中的討論
 $A list / show <id> --last 3
 $A prune [--days 30] [--verbose]                    # 列出不再需要的討論串（不會刪除）
 $A prune --yes [--keep-sessions]                    # 確認刪除討論串
-$A prune --merged [--thread <id>] [--delete-branch] [--yes]  # 只清理已合併但未清的分派 worktree（預設保留分支，加 --delete-branch 才刪；不刪討論串）
+$A prune --merged [--thread <id>] [--delete-branch] [--yes]  # 清理已合併或已結案且無變更的分派 worktree
 $A keep <id> [--off]                                # 標記保留，prune 不會清理
 $A report list [--json]                             # 列出本機問題回報草稿
 $A report show <id>                                 # 檢視草稿摘要與全文
@@ -446,7 +446,9 @@ Agora 在建立訊息、背景 job 或派工 worktree 前立即回報 sandbox �
 - 沒有分派工作，或分派的工作已完成（隔離分派須已合併並已清理）；暫停、失敗、等待中、尚未合併清理的都保留
 - 目前沒有人在使用
 
-另提供 `agora prune --merged [--thread <id>] [--delete-branch] [--yes]`，專門清理**已合併但未清理**的分派 worktree（預設保留分支，加 `--delete-branch` 才以 `git branch -d` 刪分支；預設只列出，加 `--yes` 執行）。可清理的未追蹤產物包括 `.venv`、`*.egg-info/`、`.pytest_cache/`、`.mypy_cache/`、`.ruff_cache/`、`__pycache__/`、`*.pyc` 與 manifest 記錄的 `build_outputs`。未知檔案和未提交的已追蹤變更會阻擋清理，討論串與控制紀錄會保留。
+另提供 `agora prune --merged [--thread <id>] [--delete-branch] [--yes]`。分派須有 `committed` 紀錄，且記錄的提交 SHA 已是合併目標的祖先。已結案（`done`）且明確記錄為 `no_changes` 的分派，若仍停在基準 SHA，也可以清理。預覽會列出候選及保留原因，加 `--yes` 才開始清理。預設保留分支，加 `--delete-branch` 才以 `git branch -d` 刪分支。
+
+可清理的未追蹤產物包括 `.venv`、`*.egg-info/`、`.pytest_cache/`、`.mypy_cache/`、`.ruff_cache/`、`__pycache__/`、`*.pyc` 與 manifest 記錄的 `build_outputs`。未知檔案和未提交的已追蹤變更會阻擋清理，討論串與控制紀錄會保留。
 
 刪除討論串時，會一併刪除 Agora 為它在各 CLI 開的對話紀錄（`--keep-sessions` 可保留）；使用者用 `--session` 帶進來的對話不會刪：
 
