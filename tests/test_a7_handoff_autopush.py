@@ -98,7 +98,7 @@ class HandoffMissingOriginTests(unittest.TestCase):
             root.mkdir()
             env = {
                 k: v for k, v in os.environ.items()
-                if k not in handoff._AI_ENV
+                if k not in trust._AI_ENV
                 and not k.startswith("AGORA_")
                 and not k.upper().startswith("GIT_")
             }
