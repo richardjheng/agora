@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import cli, completions, config, parties, shares, snapshot, targeted, worktree
+from agoralib import cli, completions, config, parties, shares, snapshot, targeted, trust, worktree
 try:
     from . import test_worktree as fixtures
 except ImportError:
@@ -71,6 +71,7 @@ class ResumeTests(unittest.TestCase):
             },
             "check": [sys.executable, "-c", "pass"],
         })
+        trust.grant(self.root)
 
     def read_meta(self, meta):
         return json.loads(Path(meta["manifest"]).read_text(encoding="utf-8"))
@@ -246,6 +247,7 @@ class ResumeTests(unittest.TestCase):
         cfg = ws.config()
         framework = {"output": "unittest", "rerun": ["app.py", "{ids}"], "target_format": "module"}
         config.save(self.root, {**cfg, "check_framework": framework})
+        trust.grant(self.root)
         self.resume_call(ws)
         relay = cli.load_state(self.thread)["relay"]
         call = self.run_worker(ws, "d1", pause_again, run_id=relay["run_id"])

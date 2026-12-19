@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from agoralib import checkqueue, checksummary, commitdoc, config, executables, ghapp, jobs, parties, quota, snapshot
+from agoralib import checkqueue, checksummary, commitdoc, config, executables, ghapp, jobs, parties, quota, snapshot, trust
 from agoralib.atomicfile import atomic_write_text
 
 try:
@@ -897,6 +897,7 @@ def _editable_requirement(meta, target):
 
 
 def _install_dependencies(meta, target, hashes):
+    trust.ensure_trusted(Path(meta["control_root"]), interactive=False)
     pip = [str(python_path(target)), "-m", "pip", "install"]
     specs = [["-r", name] for name in hashes if _top_level_requirement(name)]
     if any(name in hashes for name in _PROJECT_DECLARATIONS):
@@ -910,6 +911,7 @@ def _install_dependencies(meta, target, hashes):
 
 
 def _install_from_wheelhouse(meta, target, hashes, cache_dir):
+    trust.ensure_trusted(Path(meta["control_root"]), interactive=False)
     lock_path = cache_dir / "requirements.lock"
     lock_lines = [line.strip() for line in lock_path.read_text(encoding="utf-8").splitlines()
                   if line.strip() and not line.strip().startswith("#")]
@@ -991,6 +993,7 @@ def _cleanup_stale_wheelhouse(wheelhouse_root, current_key, cache_hours):
 
 
 def _build_wheelhouse_snapshot(meta, target, hashes, key, cache_hours, *, force=False):
+    trust.ensure_trusted(Path(meta["control_root"]), interactive=False)
     wheelhouse_root = _wheelhouse_root(meta)
     dest = wheelhouse_root / key
     try:
@@ -1101,6 +1104,7 @@ def _remove_failed_venv(path):
 
 def ensure_environment(meta, target, *, refresh=False, recover=False):
     """Verify or install while the caller holds the dispatch environment lock."""
+    trust.ensure_trusted(Path(meta["control_root"]), interactive=False)
     status = meta.get("environment_status")
     install = status in ("pending", "failed")
     if install and not recover:

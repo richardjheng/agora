@@ -384,10 +384,11 @@ class Verification:
         self.slot_path = None
 
     @contextmanager
-    def acquire(self, *, label, stop_check=None):
+    def acquire(self, *, label, stop_check=None, trust_check=None):
         wait_start = time.monotonic()
         try:
-            with acquire_slot(self.control_root, label=label, stop_check=stop_check, verification=self) as slot:
+            with acquire_slot(self.control_root, label=label, stop_check=stop_check,
+                              verification=self, trust_check=trust_check) as slot:
                 self.slot_path = slot["slot_path"]
                 self.run_start = slot["started_monotonic"]
                 self.wait_seconds = round(self.run_start - wait_start, 3)
@@ -459,6 +460,7 @@ def acquire_slot(
     dirname: str = SLOTS_DIRNAME,
     verification: Optional[Verification] = None,
     priority: str = "normal",
+    trust_check: Optional[Callable[[], None]] = None,
 ):
     """取得跨分派驗證槽位（支援 normal／urgent 優先序，同級 FIFO），離開（含例外／KeyboardInterrupt／SystemExit）時必釋放。"""
     control_root = Path(control_root).resolve()
@@ -469,6 +471,8 @@ def acquire_slot(
 
     if stop_check is not None and stop_check():
         raise CheckStopped("已要求停止（stop_requested），取消等待驗證，未執行測試。")
+    if trust_check is not None:
+        trust_check()
 
     pid = os.getpid()
     started = jobs.pid_started(pid)
@@ -526,6 +530,8 @@ def acquire_slot(
                 idx = wait_paths.index(wait_path)
                 free = effective_limit - len(slots)
                 if idx < free:
+                    if trust_check is not None:
+                        trust_check()
                     started_at = jobs.now_str()
                     started_monotonic = time.monotonic()
                     slot_entry = {**entry, "started_at": started_at, "started_ts": time.time()}

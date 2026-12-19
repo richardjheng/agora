@@ -17,10 +17,11 @@ from __future__ import annotations   # 支援 Python 3.9（型別標註用到 X 
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agoralib import completions, config, consent, quota, routing, shares  # noqa: E402
+from agoralib import completions, config, consent, quota, routing, shares, trust  # noqa: E402
 
 STATE_FILE = quota.AGORA_HOME / "hook_state.json"
 NAMES = quota.LABELS
@@ -75,6 +76,15 @@ def project_root() -> Path | None:
         return None
     if not explicit and config.is_global_agora_dir(root / ".agora"):
         return None
+    if not explicit:
+        # 測試將 HOME 指向暫存目錄時，不要從暫存路徑往上把真實家目錄誤判為專案工作區
+        try:
+            temp_dir = Path(tempfile.gettempdir()).resolve()
+            resolved_root = root.resolve()
+            if resolved_root != temp_dir and temp_dir.is_relative_to(resolved_root):
+                return None
+        except OSError:
+            pass
     return root
 
 
@@ -106,6 +116,31 @@ def consent_summary_line(me: str, root: Path | None) -> str | None:
         return None
 
 
+def _hook_payload_output(mode: str, payload: dict, *, status: str | None = None, text: str | None = None,
+                         route: str | None = None, consent_line: str | None = None,
+                         notice: str | None = None, already: bool = False) -> dict:
+    if mode in ("claude-prompt", "codex-prompt"):
+        lines = [line for line in (status, text, route, consent_line, notice) if line]
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n".join(lines)}} if lines else {}
+    if mode == "claude-tool":
+        msgs = ([status, text] if status and text and not already else []) + ([notice] if notice else [])
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n".join(msgs)}} if msgs else {}
+    first = payload.get("invocationNum", 1) <= 1
+    msgs = [status] if (first and status) else []
+    if text and (first or not already):
+        msgs.append(text)
+    if first and route:
+        msgs.append(route)
+    if notice:
+        msgs.append(notice)
+    return {"injectSteps": [{"ephemeralMessage": "\n".join(msgs)}]} if msgs else {}
+
+
+def _write_json_out(out: dict) -> None:
+    sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "claude-prompt"
     if mode == "agy-tool":
@@ -127,6 +162,40 @@ def main():
         payload = {}
 
     me = "antigravity" if mode.startswith("agy") else "codex" if mode.startswith("codex") else "claude"
+    root = project_root()
+    if root is not None and not trust.is_trusted(root):
+        has_state = (root / ".agora" / "threads").is_dir() or (root / ".agora" / "completions").is_dir()
+        if not has_state or os.getenv("AGORA_INVOKED"):
+            sys.stdout.buffer.write(b"{}\n")
+            sys.stdout.buffer.flush()
+            return
+        # 未信任時不使用工作區設定產生路由或分工提示。
+        # 完成通知只讀取 Agora 的執行紀錄，仍照常向使用者回報。
+        usages = quota.all_usage()
+        status = "【額度】" + "｜".join(quota.describe(NAMES[k], u) for k, u in usages.items())
+        emitted = False
+
+        def emit_completions(items):
+            nonlocal emitted
+            if items:
+                notice = "【Agora】上次回報後已結束的分派／討論：" + "；".join(
+                    completions.describe(item) for item in items
+                )
+                out = _hook_payload_output(mode, payload, status=status, notice=notice)
+            else:
+                out = {}
+            _write_json_out(out)
+            emitted = True
+
+        try:
+            completions.deliver(root, emit_completions)
+        except (OSError, ValueError, TimeoutError) as exc:
+            print(f"Agora 完成補報暫不可用：{exc}", file=sys.stderr)
+            if not emitted:
+                fallback = _hook_payload_output(mode, payload, status=status) if mode in ("claude-prompt", "codex-prompt") else {}
+                _write_json_out(fallback)
+        return
+
     parties = set(project_parties()) | {me}
     usages = {p: u for p, u in quota.all_usage().items() if p in parties}
     max_age = quota.wanted_max_age(*usages.values())
@@ -136,7 +205,6 @@ def main():
         except OSError:
             pass
 
-    root = project_root()
     level, text = advice(me, usages, config.shares(root) if root else None, shares.recent_work(root) if root else None)
     status = "【額度】" + "｜".join(quota.describe(NAMES[k], u) for k, u in usages.items())
 
@@ -153,24 +221,12 @@ def main():
         nonlocal emitted
         notice = ("【Agora】上次回報後已結束的分派／討論："
                   + "；".join(completions.describe(item) for item in items)) if items else None
-        if mode in ("claude-prompt", "codex-prompt"):
-            route = routing_line(me, str(payload.get("prompt") or ""))
-            consent_line = consent_summary_line(me, root)
-            lines = [status] + [line for line in (text, route, consent_line, notice) if line]
-            out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n".join(lines)}}
-        elif mode == "claude-tool":
-            msgs = ([status, text] if text and not already else []) + ([notice] if notice else [])
-            out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n".join(msgs)}} if msgs else {}
-        else:  # agy-pre: completion reports apply on every invocation, not just the first
-            first = payload.get("invocationNum", 1) <= 1
-            msgs = [status] if first else []
-            if text and (first or not already):
-                msgs.append(text)
-            route = routing_line(me) if first else None
-            msgs += [line for line in (route, notice) if line]
-            out = {"injectSteps": [{"ephemeralMessage": "\n".join(msgs)}]} if msgs else {}
-        sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
-        sys.stdout.buffer.flush()
+        route = routing_line(me, str(payload.get("prompt") or "")) if mode in ("claude-prompt", "codex-prompt") else (routing_line(me) if mode == "agy-pre" else None)
+        consent_line = consent_summary_line(me, root) if mode in ("claude-prompt", "codex-prompt") else None
+        out = _hook_payload_output(
+            mode, payload, status=status, text=text, route=route, consent_line=consent_line, notice=notice, already=already
+        )
+        _write_json_out(out)
         emitted = True
 
     if root and not os.getenv("AGORA_INVOKED"):

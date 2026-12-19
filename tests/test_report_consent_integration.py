@@ -36,6 +36,7 @@ from agoralib import (  # noqa: E402
     quota_hook,
     report,
     sandbox,
+    trust,
     worktree,
 )
 
@@ -75,6 +76,8 @@ class IsolatedIntegrationBase(unittest.TestCase):
             os.environ.pop(key, None)
         os.environ[report.HISTORY_ENV] = str(self.history_file)
         os.environ[consent.STORE_ENV] = str(self.consents_file)
+        os.environ.update(HOME=str(self.outside), USERPROFILE=str(self.outside))
+        trust.grant(self.root)
 
         for patcher in (
             patch.object(sandbox, "network_restricted", return_value=False),
@@ -455,6 +458,10 @@ class TestDispatchDraftingAndNotificationsE1E2E3(unittest.TestCase):
             commands={"build": None, "check": ["python", "-m", "unittest", "discover", "-s", "tests"]},
         )
         worktree.save(meta)
+        cfg = config.load(self.root)
+        cfg["check"] = meta["commands"]["check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         self.modify(meta)
         self.message(meta)
         return meta
@@ -591,6 +598,10 @@ class TestDispatchDraftingAndNotificationsE1E2E3(unittest.TestCase):
         venv.EnvBuilder(with_pip=False).create(Path(meta2["worktree"]) / ".venv")
         meta2.update(environment_status="ready", commands={"build": None, "check": ["python", "-m", "unittest", "discover", "-s", "tests"]})
         worktree.save(meta2)
+        cfg = config.load(self.root)
+        cfg["check"] = meta2["commands"]["check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         self.modify(meta2, text="VALUE = 5\n")
         self.message(meta2)
         cli.update_relay(
@@ -744,6 +755,10 @@ class TestDispatchDraftingAndNotificationsE1E2E3(unittest.TestCase):
         venv.EnvBuilder(with_pip=False).create(Path(meta["worktree"]) / ".venv")
         meta.update(environment_status="ready", commands={"build": None, "check": [sys.executable, "-c", "pass"]})
         worktree.save(meta)
+        cfg = config.load(self.root)
+        cfg["check"] = meta["commands"]["check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         cli.save_state(self.thread, {
             "topic": "perm-test",
             "parties": {"claude": cli.new_party(), "codex": cli.new_party()},

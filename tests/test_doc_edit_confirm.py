@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import cli, config, merge, worktree
+from agoralib import cli, config, merge, trust, worktree
 
 try:
     from . import test_worktree as fixtures
@@ -31,6 +31,7 @@ class DocEditAndConfirmationTests(unittest.TestCase):
             },
             "check": None,
         })
+        trust.grant(self.root)
         cli.save_state(self.thread, {
             "topic": "補寫提交說明測試",
             "parties": {worker: cli.new_party()},

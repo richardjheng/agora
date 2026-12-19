@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import cli, config, consent, parties, prune, report, snapshot, worktree
+from agoralib import cli, config, consent, parties, prune, report, snapshot, trust, worktree
 
 
 @contextmanager
@@ -116,6 +116,7 @@ class WorktreeTests(unittest.TestCase):
         self.addCleanup(self._agora_home_tmp.cleanup)
         os.environ[report.HISTORY_ENV] = str(Path(self._agora_home_tmp.name).resolve() / "report_history.json")
         os.environ[consent.STORE_ENV] = str(Path(self._agora_home_tmp.name).resolve() / "consents.json")
+        os.environ.update(HOME=self._agora_home_tmp.name, USERPROFILE=self._agora_home_tmp.name)
         worktree.git(self.root, "init", "-b", "main")
         worktree.git(self.root, "config", "user.email", "test@localhost")
         worktree.git(self.root, "config", "user.name", "Test")
@@ -130,6 +131,7 @@ class WorktreeTests(unittest.TestCase):
         self.thread.mkdir(parents=True)
         cli.save_state(self.thread, {"topic": "test", "parties": {}, "messages": []})
         (self.thread / "transcript.md").write_text("", encoding="utf-8")
+        trust.grant(self.root)
 
     def task(self, key="one", allowed=None):
         return worktree.prepare(self.root, key, allowed or ["app.py", "demo/*"], self.thread)
@@ -162,9 +164,14 @@ class WorktreeTests(unittest.TestCase):
     def venv(self, meta):
         venv.EnvBuilder(with_pip=False).create(Path(meta["worktree"]) / ".venv")
         meta["environment_status"] = "ready"
-        meta["commands"] = {"check": [sys.executable, "-c",
+        py = getattr(sys, "_base_executable", sys.executable) or sys.executable
+        meta["commands"] = {"check": [py, "-c",
             "import app, demo, pathlib; assert app.VALUE == 2; assert pathlib.Path(demo.__file__).is_relative_to(pathlib.Path.cwd())"]}
         worktree.save(meta)
+        cfg = config.load(self.root)
+        cfg["check"] = meta["commands"]["check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
 
     def test_two_tasks_same_ai_and_repeated_thread_have_independent_resources(self):
         one, two = self.task(), self.task("two")
@@ -437,6 +444,7 @@ class WorktreeTests(unittest.TestCase):
 
     def assign_task(self, subagents=None, fail_spawn=False, allowed=None):
         config.save(self.root, {"parties": {"codex": {"subagents": True}, "antigravity": {"enabled": False}}})
+        trust.grant(self.root)
         args = argparse.Namespace(thread="t1", sender="claude", to=None, message="Fix app", file=None,
             session=None, from_summary=False, yes=False, tier=None, model=None, effort=None,
             subagents=subagents, trigger=None, allow=allowed if allowed is not None else ["app.py"], dispatch_id="worker")
@@ -533,6 +541,7 @@ class WorktreeTests(unittest.TestCase):
                     {"event": "result", "result": {"status": "SUCCESS", "response": "done", "conversation_id": "s"}},
                     {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}], "")) as run, \
                     patch.object(parties.quota, "find_codex", return_value="codex"), \
+                    patch.object(parties, "find_agy", return_value="mock-agy"), \
                     patch.object(parties.quota, "find_claude", return_value="claude"):
                 caller("test", None, opts, True, Path(meta["worktree"]), 10, self.thread)
             self.assertIn(str(self.thread), run.call_args.args[0])
@@ -594,6 +603,7 @@ class WorktreeTests(unittest.TestCase):
         ignored.mkdir()
         (ignored / "broken.py").write_text("not valid python !", encoding="utf-8")
         config.save(self.root, {"check": [sys.executable, "-c", "pass"]})
+        trust.grant(self.root)
         with patch("sys.stdout", io.StringIO()) as out, self.assertRaises(SystemExit) as exit:
             cli.cmd_check(cli.Workspace(self.root), argparse.Namespace())
         self.assertEqual(exit.exception.code, 0)

@@ -12,20 +12,12 @@ import venv
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import baseline, cli, completions, config, merge, parties, targeted, worktree
+from agoralib import baseline, cli, completions, config, merge, parties, targeted, trust, worktree
 
 try:
     from . import test_worktree as fixtures
 except ImportError:
     import test_worktree as fixtures
-
-
-class _NoopCtx:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
 
 
 class TestCheckFrameworkValidation(unittest.TestCase):
@@ -122,14 +114,17 @@ class TestCheckFrameworkValidation(unittest.TestCase):
                 subagents=None, trigger=None, allow=["app.py"], dispatch_id="badcf1",
                 reason=None, user_override=False, resume=None, name=None,
             )
-            with patch.dict(os.environ, {cli.NESTED_ENV: ""}), \
+            with tempfile.TemporaryDirectory() as home, \
+                    patch.dict(os.environ, {cli.NESTED_ENV: "", "HOME": home, "USERPROFILE": home}), \
                     patch.object(cli.sandbox, "network_restricted", return_value=False), \
                     patch.object(cli.sandbox, "is_codex_sandbox", return_value=False):
+                trust.grant(root)
                 with self.assertRaises(SystemExit) as caught:
                     cli.cmd_assign(ws, args)
                 for invalid in (-1, 1.5):
                     with self.subTest(check_timeout_seconds=invalid):
                         config.save(root, {"check_timeout_seconds": invalid})
+                        trust.grant(root)
                         with self.assertRaisesRegex(SystemExit, "check_timeout_seconds"):
                             cli.cmd_assign(ws, args)
             self.assertIn("check_framework", str(caught.exception.code))
@@ -229,6 +224,11 @@ class TestCheckFrameworkBaselineComparison(unittest.TestCase):
             commands={"build": None, "check": check_cmd, "check_framework": cf},
         )
         worktree.save(meta)
+        cfg = config.load(self.root)
+        cfg["check"] = check_cmd
+        cfg["check_framework"] = cf
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         self.modify(meta)
         self.message(meta)
         return meta
@@ -250,6 +250,10 @@ class TestCheckFrameworkBaselineComparison(unittest.TestCase):
         # Changing check_framework changes cache_key
         meta["commands"]["check_framework"]["env"]["EXTRA_VAR"] = "2"
         worktree.save(meta)
+        cfg = config.load(self.root)
+        cfg["check_framework"] = meta["commands"]["check_framework"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         with self.assertRaises(worktree.WorktreeError):
             worktree.finalize(meta, self._run_check)
         self.assertFalse(meta["baseline_comparison"]["cache_hit"])
@@ -481,30 +485,36 @@ class TestTargetedCustomFramework(unittest.TestCase):
             "target_format": "module",
         }
         meta["commands"] = {"build": None, "check": ["python", "-c", "pass"], "check_framework": cf}
-        worktree.save(meta)
         wt = Path(meta["worktree"])
+        venv.EnvBuilder(with_pip=False).create(wt / ".venv")
+        meta["environment_status"] = "ready"
+        worktree.save(meta)
+        config.save(self.root, {"check": ["python", "-c", "pass"], "check_framework": cf})
         targets_file = targeted.targets_file_path(meta)
         targets_file.write_text("tests/test_a.py\ntests/sub/test_b.py\n", encoding="utf-8")
 
-        env = worktree.environment(meta)
-        env[parties.LOCKED_ENV] = json.dumps(meta["commands"], ensure_ascii=False)
-        out = io.StringIO()
-        with patch.dict(os.environ, env), \
-                patch.object(cli, "checked_task_environment", lambda ws, refresh=False: _NoopCtx()), \
-                patch.object(worktree, "python_path", return_value=Path(sys.executable)), \
-                patch("sys.stdout", out):
-            code = targeted.run_targeted_tests(cli.Workspace(wt), timeout=30)
-        self.assertEqual(code, 0, out.getvalue())
-        self.assertIn("Ran 2 tests", out.getvalue())
+        with tempfile.TemporaryDirectory() as store_dir:
+            env = worktree.environment(meta)
+            env[parties.LOCKED_ENV] = json.dumps(meta["commands"], ensure_ascii=False)
+            env.update(HOME=store_dir, USERPROFILE=store_dir)
+            out = io.StringIO()
+            with patch.dict(os.environ, env), patch("sys.stdout", out):
+                trust.grant(self.root)
+                code = targeted.run_targeted_tests(cli.Workspace(wt), timeout=30)
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertIn("Ran 2 tests", out.getvalue())
 
-        # Without target_format, run_targeted_tests exits non-zero with message
-        meta["commands"]["check_framework"] = {"output": "unittest", "rerun": ["ops/run_tests.py", "{ids}"]}
-        env[parties.LOCKED_ENV] = json.dumps(meta["commands"], ensure_ascii=False)
-        with patch.dict(os.environ, env):
-            with self.assertRaises(SystemExit) as caught:
-                targeted.run_targeted_tests(cli.Workspace(wt), timeout=30)
-        self.assertIn("自訂測試入口未宣告 target_format", str(caught.exception.code))
-        self.assertTrue(str(caught.exception.code).endswith(targeted.UNAVAILABLE_GUIDANCE))
+            # Without target_format, run_targeted_tests exits non-zero with message
+            meta["commands"]["check_framework"] = {"output": "unittest", "rerun": ["ops/run_tests.py", "{ids}"]}
+            worktree.save(meta)
+            config.save(self.root, {"check": ["python", "-c", "pass"], "check_framework": meta["commands"]["check_framework"]})
+            env[parties.LOCKED_ENV] = json.dumps(meta["commands"], ensure_ascii=False)
+            with patch.dict(os.environ, env):
+                trust.grant(self.root)
+                with self.assertRaises(SystemExit) as caught:
+                    targeted.run_targeted_tests(cli.Workspace(wt), timeout=30)
+            self.assertIn("自訂測試入口未宣告 target_format", str(caught.exception.code))
+            self.assertTrue(str(caught.exception.code).endswith(targeted.UNAVAILABLE_GUIDANCE))
 
     def test_cmd_work_omits_agora_test_when_check_framework_lacks_target_format(self):
         worktree.git(self.root, "init", "-b", "main")
@@ -524,6 +534,7 @@ class TestTargetedCustomFramework(unittest.TestCase):
             meta = worktree.prepare(self.root, did, ["**"], thread, worker="codex", title="cf")
             meta["commands"] = {"build": None, "check": ["python", "-c", "pass"], "check_framework": cf}
             worktree.save(meta)
+            config.save(self.root, {"check": ["python", "-c", "pass"], "check_framework": cf})
             state = {
                 "topic": "cf",
                 "parties": {"claude": {"session_id": None, "seen": 0, "model": None},
@@ -547,7 +558,9 @@ class TestTargetedCustomFramework(unittest.TestCase):
                 seen["prompt"] = prompt
                 return "完成\n【已暫停】", "s1", "1s"
 
-            with patch.dict(cli.CALLERS, {"codex": fake_codex}), \
+            with tempfile.TemporaryDirectory() as store_dir, \
+                    patch.dict(os.environ, {"HOME": store_dir, "USERPROFILE": store_dir}), \
+                    patch.dict(cli.CALLERS, {"codex": fake_codex}), \
                     patch.object(cli.sandbox, "network_restricted", return_value=False), \
                     patch.object(cli.sandbox, "is_codex_sandbox", return_value=False), \
                     patch.object(cli, "party_usage", return_value={"remaining_pct": 80, "resets_at": time.time() + 3600, "updated_at": time.time()}), \
@@ -558,6 +571,7 @@ class TestTargetedCustomFramework(unittest.TestCase):
                     patch.object(cli.shares, "dispatch_state", return_value={"dispatches": {did: {}}}), \
                     patch.object(cli.shares, "recover_dispatch", return_value={"dispatches": {did: {}}}), \
                     patch("sys.stdout", io.StringIO()):
+                trust.grant(self.root)
                 cli.cmd_work(ws, argparse.Namespace(thread="t1", dispatch_id=did, run_id=None))
 
             normalized = seen["prompt"].replace(cli.agora_cmd(), "agora")

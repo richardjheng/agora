@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agoralib import cli, config, jobs, merge, worktree
+from agoralib import cli, config, jobs, merge, trust, worktree
 
 try:
     from . import test_finalize as fixtures
@@ -103,6 +103,10 @@ class CommitPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "規則已改變"):
             self.accept(meta)
         self.assertEqual(self.read_meta(meta)["commit_status"], "pending")
+        cfg = config.load(self.root)
+        cfg["check"] = ["other-check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         self.finalize()
         cli.invalidate_manual_acceptance(self.read_meta(meta))
         with self.assertRaisesRegex(SystemExit, "awaiting_acceptance"):

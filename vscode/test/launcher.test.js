@@ -23,7 +23,7 @@ function setup({ root, bundled = core, stderr = staleTraceback, code = 1 } = {})
   const notifications = [];
   const vscode = {
     workspace: {
-      getConfiguration: () => ({ get: (key) => key === "root" ? root : undefined }),
+      getConfiguration: () => ({ inspect: (key) => ({ globalValue: key === "root" ? root : undefined }) }),
       workspaceFolders: [{ uri: { scheme: "file", fsPath: workspace } }],
     },
     window: { showErrorMessage: (message) => notifications.push(message) },

@@ -13,6 +13,12 @@
     "Other"
   ],
   "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "執行 Agora 指令前須信任 VS Code 工作區。"
+    }
+  },
   "activationEvents": [
     "workspaceContains:.agora",
     "onStartupFinished"
@@ -123,6 +129,16 @@
       {
         "command": "agora.check",
         "title": "執行工作區驗證",
+        "category": "Agora"
+      },
+      {
+        "command": "agora.trust",
+        "title": "審閱並信任此工作區（agora trust）",
+        "category": "Agora"
+      },
+      {
+        "command": "agora.revokeTrust",
+        "title": "撤銷此工作區信任（agora trust revoke）",
         "category": "Agora"
       },
       {
@@ -328,11 +344,13 @@
       "properties": {
         "agora.root": {
           "type": "string",
+          "scope": "application",
           "default": "",
           "markdownDescription": "Agora 程式所在的資料夾（含 `agora.py`）。留空時依序使用 PATH 上的 `agora` 指令（`pip install -e`）、擴充套件內建的核心（同步到 `~/.agora/core`）。"
         },
         "agora.pythonPath": {
           "type": "string",
+          "scope": "application",
           "default": "python",
           "description": "執行 agora.py 的 Python（使用 agora.root 或內建核心時）。保持 python 表示自動尋找：PATH 上的 Python（略過 Microsoft Store 的佔位程式）、常見安裝位置、py 啟動器；也可以填 python.exe 的完整路徑。"
         },

@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from agoralib import cli, config, worktree
+from agoralib import cli, config, trust, worktree
 
 try:
     from . import test_worktree as fixtures
@@ -107,6 +107,8 @@ class EnvironmentTests(unittest.TestCase):
         self.setup()
         pip = self.mock_pip()
         ws = cli.Workspace(self.target)
+        config.save(self.root, {"check": ["fake-test"]})
+        trust.grant(self.root)
         events = []
         pip.side_effect = lambda *args, **kwargs: events.append("pip") or subprocess.CompletedProcess([], 0, "", "")
 
@@ -158,9 +160,12 @@ class EnvironmentTests(unittest.TestCase):
                    f"import os; assert not set({hidden!r}) & os.environ.keys(); "
                    f"assert os.environ['VIRTUAL_ENV'] == {env['VIRTUAL_ENV']!r}; "
                    f"assert os.environ['PATH'].split(os.pathsep)[0] == {env['PATH'].split(os.pathsep)[0]!r}"]
+        config.save(self.root, {"check": command})
+        trust.grant(self.root)
         env.update({cli.failure_baseline.RECORD_ENV: str(record),
                     cli.LOCKED_ENV: json.dumps({"check": command}),
-                    cli.jobs.JOB_ENV: str(self.thread)})
+                    cli.jobs.JOB_ENV: str(self.thread),
+                    "HOME": os.environ["HOME"], "USERPROFILE": os.environ["USERPROFILE"]})
         with patch.dict(os.environ, env, clear=True), \
                 patch("sys.stdout", io.StringIO()) as out, self.assertRaises(SystemExit) as exit_code:
             cli.cmd_check(cli.Workspace(self.target), argparse.Namespace(task=None))

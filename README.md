@@ -539,6 +539,33 @@ Agora 偵測到疑似自身缺陷的事件時（例如 `CallError(kind="unknown"
 - **去識別的範圍**：公開稿採白名單結構化組裝，僅包含固定錯誤碼、操作、Agora 版本、公開 BUILD、OS、三方 CLI 版本與去識別後的摘要；自動清理憑證與 token、工作區與家目錄路徑、絕對路徑、專案名與 git remote、使用者名稱、email、討論串 ID／標題及 40 碼與短 SHA。原始例外、stderr、cwd 與原始碼只留本機 `evidence.json`。送出前一律重跑殘留掃描，命中任何敏感資訊即拒絕送出。
 - **只有使用者可以送出**：問題回報**絕不自動送出**，也**不納入外送總授權**。在 `AGORA_INVOKED=1` 或分派環境下，`agora report submit` 會直接拒絕執行；AI 只能提示使用者查看草稿，必須由使用者本人檢視並確認送出。
 
+## 工作區信任邊界（`.agora` 設定視同程式碼）
+
+工作區的 `.agora/config.json` 與 hook 啟動器等設定等同可執行程式碼：任何人複製陌生 repository 後若直接執行 `agora`、VS Code 擴充套件或 hook，就可能執行對方提交的建置／測試指令或放寬後的權限。因此所有專案的設定在生效前皆受使用者層信任邊界保護（#44）：
+
+- **使用者層信任清單**位於工作區外的 `~/.agora/trusted_workspaces.json`。每筆記錄包含正規化控制根路徑、SHA-256 設定指紋、核准時間及可取得的 Git 倉庫身分。指紋涵蓋 `build`、`check`、`test`、`check_framework`（含腳本與 `env`）、`parties.*.sandbox`、`add_dirs` 和 `parties.*.subagents`。指紋不符或倉庫身分變更時須重新核准。
+- **只有使用者可以信任與撤銷**：
+  ```bash
+  agora trust show [--json]    # 唯讀：預覽此工作區將被信任的指令／權限全文與目前狀態
+  agora trust list [--json]    # 唯讀：查看使用者信任清單的所有紀錄
+  agora trust                  # 僅限使用者本人：顯示全文並確認加入信任清單
+  agora trust revoke           # 僅限使用者本人：撤銷此工作區的信任
+  ```
+  與 `agora report submit` 相同，在 `AGORA_INVOKED=1`、分派環境或子工作區執行時，`agora trust` 與 `agora trust revoke` 會直接拒絕；**AI 不能代為執行核准或撤銷**，只能請使用者本人確認。
+- **執行前查核與排隊重驗**：
+  - `agora build`、`agora check`、`finalize`、`merge`、自動偵測測試、分派 worktree 依賴安裝，以及套用 `sandbox`、`add_dirs` 或 `subagents` 放寬權限前，Agora 會查核信任。未信任或指紋不符時會拒絕執行並提示 `agora trust`。
+  - 排隊中（`checkqueue`）或背景執行（`_work` 各輪、`baseline`、`agora test`、`finalize`、`merge`）會在實際啟動前重新驗證信任與凍結設定；排隊或等待期間撤銷信任，立即停止且不執行測試。
+  - 非互動呼叫一律拒絕，絕不降級為警告。唯讀查詢（`list`、`show`、`status`、`activity`、`quota`、`route`、`parties` 檢視、`report list/show`、`consent show`、`trust show/list`、`install --status`）照常可用。
+- **Hook 啟動器隔離**：
+- Codex（`.codex/hooks.json`）與 Antigravity（`.agents/hooks.json`）從使用者層 `~/.agora/hook_runner.py` 或 `~/.agora/core/agoralib/quota_hook.py` 啟動。`.agora/hook.py` 僅供辨識安裝來源。未信任時略過工作區路由與分工提示，完成通知仍可照常讀取執行紀錄。
+  - 若工作區保留 `.agora/hook.py`，僅在內容完全符合 Agora 產生的範本、且 `AGORA_ROOT` 屬於 `~/.agora/core` 或曾由 `agora install` 登記於 `~/.agora/known_cores.json` 的可信來源時才採用該核心路徑，且絕不直接執行該工作區檔案。
+  - 執行 `agora doctor` 可檢查信任與啟動器狀態；執行 `agora install` 或 `agora doctor --fix` 會辨識並替換舊版啟動器，並寫入 `~/.agora/hook_runner.py`（不會自動信任工作區）。
+- **既有工作區遷移步驟**：
+  1. 升級後**不會**自動信任既有工作區，原有 `.agora/config.json` 與討論／分派紀錄完整保留。
+  2. 先在專案目錄執行 `agora doctor --fix`（或 `agora install`）將 hook 啟動器更新為使用者層驗證模式。
+  3. 執行 `agora trust` 檢視將生效的指令與權限全文並確認核准；互動終端首次觸發需信任的動作時也會印出全文供本人確認一次，非互動模式則一律拒絕並提示 `agora trust`。
+4. VS Code 處於受限模式時會停用執行設定指令的功能。當 Agora 拒絕未信任的工作區時，使用者可從通知開啟完整設定，並確認核准所顯示的指紋。`agora.root` 與 `agora.pythonPath` 僅採使用者層設定。
+
 ## 外送同意（總授權）
 
 針對跨 AI 協作時需要外送工作區資料給其他 AI（例如 Codex 執行 `agora send`／`assign` 提權時），使用者可為個別專案建立明確、有範圍、有時效且可隨時撤銷的外送同意紀錄：
@@ -731,6 +758,7 @@ agoralib/quota.py      三方額度
 agoralib/quota_hook.py 額度提醒、依勾選分工與 Codex 外送同意摘要的 hook
 agoralib/report.py     問題回報草稿、去識別、殘留掃描、指紋歷史與送出
 agoralib/consent.py    工作區外送同意紀錄、範圍檢查與摘要文字
+agoralib/trust.py      使用者層工作區信任清單、設定指紋與啟動器安全驗證
 agoralib/routing.py    依勾選分工：對話框所在的 AI 該怎麼處理使用者的訊息
 agoralib/statusline.py Claude Code status line（選用）
 skills/                各 AI 的使用說明（claude：.claude/skills；agents：Antigravity 與 Codex 共用的 .agents/skills）

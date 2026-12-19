@@ -39,9 +39,24 @@ let bundledCore;   // 內建核心同步到 ~/.agora/core 後的位置（activat
 
 // ───────────────────────── 執行 agora.py ─────────────────────────
 
-/** 明確指定的 Agora 位置：設定 agora.root，或直接從 repo 載入擴充套件（開發模式） */
+/** 僅讀取使用者層級設定（globalValue），不接受工作區 .vscode/settings.json 覆寫執行檔或核心路徑 */
+function userSetting(key) {
+  const cfg = vscode.workspace.getConfiguration("agora");
+  return cfg?.inspect?.(key)?.globalValue;
+}
+
+function isWorkspaceTrusted() {
+  return vscode.workspace.isTrusted !== false;
+}
+
+function isAgoraUntrustedMessage(msg) {
+  const text = String(msg || "");
+  return text.includes("工作區未信任") || text.includes("agora trust");
+}
+
+/** 明確指定的 Agora 位置：僅讀取使用者層設定 agora.root，或直接從 repo 載入擴充套件（開發模式） */
 function agoraRoot() {
-  const configured = vscode.workspace.getConfiguration("agora").get("root");
+  const configured = userSetting("root");
   const candidates = [configured];
   try {
     candidates.push(path.resolve(fs.realpathSync(extensionPath), ".."));
@@ -232,9 +247,9 @@ function resolveWindowsSystemExecutable(name) {
   return isExecutableFile(candidate) || undefined;
 }
 
-/** 執行 Agora 的方式，依序：設定 agora.root → PATH 上的 agora 指令（pip install -e）→ 擴充套件內建的核心 */
+/** 執行 Agora 的方式，依序：使用者層設定 agora.root → PATH 上的 agora 指令（pip install -e）→ 擴充套件內建的核心 */
 function agoraCommand() {
-  const python = findPython({ configured: vscode.workspace.getConfiguration("agora").get("pythonPath") });
+  const python = findPython({ configured: userSetting("pythonPath") });
   const root = agoraRoot();
   if (root) return { cmd: python.cmd, prefix: [...python.args, path.join(root, "agora.py")], source: root, python };
   const exe = findOnPath("agora");
@@ -248,7 +263,7 @@ function agoraCommand() {
 /** 子程序的環境變數：找到的 Python 與它的 Scripts 放在 PATH 最前面，
  * 讓 Agora 呼叫的 CLI（例如 Claude 的額度 hook：python …/quota_hook.py）也找得到同一個 Python */
 function childEnv(agora) {
-  const env = { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" };
+  const env = { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1", AGORA_NONINTERACTIVE: "1" };
   const cmd = agora.python && agora.python.cmd;
   if (cmd && path.isAbsolute(cmd) && !/py\.exe$/i.test(cmd)) {
     const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
@@ -293,6 +308,9 @@ function killTree(proc) {
 
 /** 執行 agora.py；失敗時丟出 AgoraError（訊息為 agora.py 印在 stderr 的最後一段） */
 function runAgora(args, { input, token, onProgress, log = true, captureOutput = false } = {}) {
+  if (!isWorkspaceTrusted()) {
+    return Promise.reject(new AgoraError("此 VS Code 工作區尚未受信任（Restricted Mode），已停用 Agora 指令執行。"));
+  }
   const agora = agoraCommand();
   const ws = workspaceRoot();
   if (!agora) {
@@ -311,7 +329,7 @@ function runAgora(args, { input, token, onProgress, log = true, captureOutput = 
     }
   }
   const fullArgs = [...agora.prefix, "--workspace", ws, ...args];
-  if (log) {
+  if (log && output && typeof output.appendLine === "function") {
     output.appendLine(`$ agora ${args.join(" ")}`);
   }
   return new Promise((resolve, reject) => {
@@ -326,11 +344,11 @@ function runAgora(args, { input, token, onProgress, log = true, captureOutput = 
     proc.stderr.setEncoding("utf8");
     proc.stdout.on("data", (d) => {
       stdout += d;
-      if (log) output.append(d);
+      if (log && output && typeof output.append === "function") output.append(d);
     });
     proc.stderr.on("data", (d) => {
       stderr += d;
-      if (log) output.append(d);
+      if (log && output && typeof output.append === "function") output.append(d);
       const line = d.trim().split("\n").pop();
       if (onProgress && line) onProgress(line);
     });
@@ -387,8 +405,69 @@ async function runLong(title, args, input) {
   }
 }
 
+async function promptVscodeWorkspaceTrust() {
+  const choice = await vscode.window.showWarningMessage(
+    "Agora：此工作區在 VS Code 處於未信任（Restricted Mode），已停用會執行設定指令的功能。",
+    "管理工作區信任",
+  );
+  if (choice === "管理工作區信任") {
+    await vscode.commands.executeCommand("workbench.action.manageTrust");
+  }
+}
+
+async function reviewAndTrustWorkspace() {
+  if (!isWorkspaceTrusted()) {
+    await promptVscodeWorkspaceTrust();
+    return false;
+  }
+  const info = await runJson(["trust", "show", "--json"]);
+  if (!info.fingerprint || !info.preview) {
+    throw new AgoraError(info.message || "無法讀取工作區信任設定。");
+  }
+  if (output && typeof output.appendLine === "function" && info.preview) {
+    output.appendLine(info.preview);
+  }
+  const confirmLabel = "信任此工作區（agora trust）";
+  const choice = await vscode.window.showWarningMessage(
+    "請審閱將被信任的工作區 `.agora` 設定與權限（完整內容同步寫入 Agora 輸出面板）：",
+    { modal: true, detail: info.preview },
+    confirmLabel,
+  );
+  if (choice !== confirmLabel) return false;
+  await runAgora(["trust", "--yes", "--fingerprint", info.fingerprint]);
+  vscode.window.showInformationMessage(`Agora：已信任工作區 ${info.workspace}。`);
+  return true;
+}
+
+async function promptAgoraUntrusted(rawMessage) {
+  if (!isWorkspaceTrusted()) {
+    await promptVscodeWorkspaceTrust();
+    return false;
+  }
+  const firstLine = String(rawMessage || "工作區未信任，拒絕執行設定指令。").trim().split("\n")[0];
+  const reviewBtn = "審閱並信任（agora trust）";
+  const choice = await vscode.window.showWarningMessage(
+    `Agora：${firstLine}`,
+    reviewBtn,
+  );
+  if (choice === reviewBtn) {
+    return reviewAndTrustWorkspace();
+  }
+  return false;
+}
+
 function showError(e) {
   if (e instanceof AgoraError) {
+    if (!isWorkspaceTrusted()) {
+      void promptVscodeWorkspaceTrust();
+      return;
+    }
+    if (isAgoraUntrustedMessage(e.message)) {
+      void promptAgoraUntrusted(e.message).catch((err) => {
+        vscode.window.showErrorMessage(`Agora：${err && err.message || err}`);
+      });
+      return;
+    }
     vscode.window.showErrorMessage(`Agora：${e.message}`);
   } else {
     output.appendLine(String(e && e.stack || e));
@@ -1022,6 +1101,7 @@ class Model {
   snapshot() {
     return {
       workspace: workspaceRoot(),
+      workspaceTrusted: isWorkspaceTrusted(),
       agoraFound: !!agoraCommand(),
       install: this.install,
       parties: this.parties,
@@ -1094,6 +1174,22 @@ class PartiesView {
 
   async onMessage(msg) {
     const m = this.model;
+    if (msg.type === "manageTrust") {
+      await vscode.commands.executeCommand("workbench.action.manageTrust");
+      return;
+    }
+    if (msg.type === "settings") {
+      await vscode.commands.executeCommand("workbench.action.openSettings", "agora.");
+      return;
+    }
+    if (!isWorkspaceTrusted()) {
+      if (msg.type === "ready") {
+        this.post();
+        return;
+      }
+      await promptVscodeWorkspaceTrust();
+      return;
+    }
     switch (msg.type) {
       case "ready":
         this.post();
@@ -1543,8 +1639,28 @@ function activate(context) {
     model.loadParties();
   };
 
-  const command = (id, fn) => context.subscriptions.push(
-    vscode.commands.registerCommand(id, (...a) => Promise.resolve(fn(...a)).catch(showError)));
+  const command = (id, fn, { allowUntrusted = false } = {}) => context.subscriptions.push(
+    vscode.commands.registerCommand(id, (...a) => {
+      if (!allowUntrusted && !isWorkspaceTrusted()) {
+        return promptVscodeWorkspaceTrust().catch(showError);
+      }
+      return Promise.resolve(fn(...a)).catch(showError);
+    }));
+
+  command("agora.trust", async () => {
+    await reviewAndTrustWorkspace();
+    refreshAll();
+  });
+  command("agora.revokeTrust", async () => {
+    const ok = await vscode.window.showWarningMessage(
+      "要撤銷目前工作區的 Agora 信任嗎？之後執行設定指令與背景分派會被拒絕。",
+      { modal: true },
+      "撤銷信任",
+    );
+    if (ok !== "撤銷信任") return;
+    await runAgora(["trust", "revoke"]);
+    vscode.window.showInformationMessage("Agora：已撤銷目前工作區信任。");
+  });
 
   command("agora.reportDrafts", showReportDrafts);
   command("agora.outboundConsent", showOutboundConsent);
@@ -1882,8 +1998,10 @@ function activate(context) {
     { coreVersion: () => model.coreVersion, refresh: () => { refreshAll(); model.loadVersion(); } });
   command("agora.update", () => oneClick.run(false));
   command("agora.repair", () => oneClick.run(true));
-  // 一鍵更新重新載入後接續：補齊此專案的檔案（等啟動時的其他查詢先跑）
-  const resumeDelay = setTimeout(() => oneClick.resume().catch(showError), 3 * 1000);
+  // 一鍵更新重新載入後接續：補齊此專案的檔案（等啟動時的其他查詢先跑；未信任工作區不自動執行）
+  const resumeDelay = setTimeout(() => {
+    if (isWorkspaceTrusted()) oneClick.resume().catch(showError);
+  }, 3 * 1000);
   context.subscriptions.push({ dispose: () => clearTimeout(resumeDelay) });
   const updateDelay = setTimeout(() => updater.check(), 15 * 1000);   // 不和啟動時的其他查詢搶時間
   const updateTimer = setInterval(() => updater.check(), 3600 * 1000);   // 是否真的查詢由 UPDATE_INTERVAL 決定
@@ -1897,12 +2015,13 @@ function activate(context) {
     vscode.workspace.registerTextDocumentContentProvider("agora-base", new BaselineProvider()),
   );
 
-  // 討論串與設定檔變動時自動更新（AI 回覆、背景接手、從終端機改設定）
+  // 討論串與設定檔變動時自動更新（AI 回覆、背景接手、從終端機改設定；未信任工作區停用指令執行）
   const ws = workspaceRoot();
   if (ws) {
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(ws, ".agora/**/*.json"));
     let timer;
     const onChange = (uri) => {
+      if (!isWorkspaceTrusted()) return;
       clearTimeout(timer);
       timer = setTimeout(() => {
         threads.refresh();
@@ -1918,21 +2037,34 @@ function activate(context) {
   }
 
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
-    if (e.affectsConfiguration("agora")) refreshAll();
+    if (e.affectsConfiguration("agora") && isWorkspaceTrusted()) refreshAll();
   }));
+  if (typeof vscode.workspace.onDidGrantWorkspaceTrust === "function") {
+    context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => {
+      panel.post();
+      if (ws && fs.existsSync(path.join(ws, ".agora"))) {
+        refreshAll();
+        model.loadQuota();
+        activity.load();
+      }
+      oneClick.resume().catch(showError);
+    }));
+  }
 
   const minutes = vscode.workspace.getConfiguration("agora").get("quotaRefreshMinutes");
-  if (ws && fs.existsSync(path.join(ws, ".agora"))) {
+  if (ws && isWorkspaceTrusted() && fs.existsSync(path.join(ws, ".agora"))) {
     model.loadParties();
     model.loadQuota();
     activity.load();
   }
   const activityTimer = setInterval(() => {
-    if (activity.items?.length || activity.failedChecks.size) activity.load();
+    if (isWorkspaceTrusted() && (activity.items?.length || activity.failedChecks.size)) activity.load();
   }, 30 * 1000);
   context.subscriptions.push({ dispose: () => clearInterval(activityTimer) });
   if (minutes > 0) {
-    const interval = setInterval(() => model.loadQuota(), minutes * 60 * 1000);
+    const interval = setInterval(() => {
+      if (isWorkspaceTrusted()) model.loadQuota();
+    }, minutes * 60 * 1000);
     context.subscriptions.push({ dispose: () => clearInterval(interval) });
   }
 }
@@ -1948,6 +2080,12 @@ module.exports = {
   killTree,
   collectExcludedRoots,
   collectExactExcludedDirs,
+  userSetting,
+  isWorkspaceTrusted,
+  isAgoraUntrustedMessage,
+  reviewAndTrustWorkspace,
+  promptAgoraUntrusted,
+  agoraRoot,
   agoraCommand,
   runAgora,
   BaselineProvider,

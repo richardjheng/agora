@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agoralib import cli, config, parties, quota  # noqa: E402
+from agoralib import cli, config, parties, quota, trust  # noqa: E402
 
 # 測試不能動到使用者真正的「無法使用」標記（~/.agora/blocked.json）
 _TEST_HOME = Path(tempfile.mkdtemp())
@@ -22,6 +22,12 @@ quota.BLOCKED_FILE = _TEST_HOME / "blocked.json"
 cli.INSTALL_WRITES = _TEST_HOME / "install_writes.jsonl"
 os.environ.pop(parties.NESTED_ENV, None)
 os.environ.pop(parties.LOCKED_ENV, None)
+
+
+def setUpModule():
+    home = patch.dict(os.environ, {"HOME": str(_TEST_HOME), "USERPROFILE": str(_TEST_HOME)})
+    home.start()
+    unittest.addModuleCleanup(home.stop)
 
 
 def state_with(party_list, messages=()):
@@ -99,6 +105,7 @@ class TestWorkRoundReporting(unittest.TestCase):
     def test_work_round_reporting_and_headings(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = cli.Workspace(Path(tmp))
+            trust.grant(ws.root)
             thread = ws.threads / "t1"
             thread.mkdir(parents=True)
             state = state_with(["claude", "antigravity"])
@@ -159,6 +166,7 @@ class TestWorkRoundReporting(unittest.TestCase):
 
     def make_thread(self, tmp, **fields):
         ws = cli.Workspace(Path(tmp))
+        trust.grant(ws.root)
         thread = ws.threads / "t1"
         thread.mkdir(parents=True)
         state = state_with(["claude", "antigravity"])

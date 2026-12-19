@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
-from agoralib import cli, jobs, parties, quota, sandbox
+from agoralib import cli, config, jobs, parties, quota, sandbox, trust
 
 
 class DetectionTests(unittest.TestCase):
@@ -92,15 +92,19 @@ class OperationTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        trust_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(trust_tmp.cleanup)
         for patcher in (
                 patch.dict(os.environ, {"CODEX_SANDBOX_NETWORK_DISABLED": "1", parties.NESTED_ENV: "",
                                         jobs.JOB_ENV: "", cli.worktree.WORK_ENV: "", cli.worktree.CONTROL_ENV: "",
                                         cli.worktree.MANIFEST_ENV: "", cli.worktree.DISPATCH_ENV: "",
-                                        parties.LOCKED_ENV: "", cli.failure_baseline.RECORD_ENV: ""}),
+                                        parties.LOCKED_ENV: "", cli.failure_baseline.RECORD_ENV: "",
+                                        "HOME": trust_tmp.name, "USERPROFILE": trust_tmp.name}),
                 patch.object(sandbox, "token_username", return_value=None),
                 patch.object(quota, "BLOCKED_FILE", self.root / "blocked.json")):
             patcher.start()
             self.addCleanup(patcher.stop)
+        trust.grant(self.root)
         self.ws = cli.Workspace(self.root)
         self.thread = self.ws.threads / "t1"
         self.thread.mkdir(parents=True)
@@ -187,6 +191,7 @@ class OperationTests(unittest.TestCase):
             "status": "ERROR", "error": "authentication failed or timed out"}}])
         events.exit_code = 1
         with patch.object(sandbox, "token_username", return_value="CodexSandboxOnline123"), \
+                patch.object(parties, "find_agy", return_value="mock-agy"), \
                 patch.object(parties, "_run", return_value=(events, "auth stderr evidence")) as run, \
                 patch.object(parties, "agy_version", return_value="test"), \
                 patch.object(quota, "mark_blocked") as mark:
@@ -237,11 +242,14 @@ class OperationTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_check_remains_available_with_local_command(self):
-        with patch.object(cli, "command_config", return_value={"check": ["python", "-m", "unittest"]}), \
+        config.save(self.root, {"check": ["python", "-m", "unittest"]})
+        trust.grant(self.root)
+        with patch.dict(os.environ), \
                 patch.object(cli, "check_slot_context", return_value=(self.root, None, "test")), \
                 patch.object(cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
                 patch.object(cli, "run_configured_command", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
                 patch("sys.stdout", io.StringIO()):
+            os.environ.pop(parties.LOCKED_ENV, None)
             with self.assertRaises(SystemExit) as caught:
                 cli.cmd_check(self.ws, argparse.Namespace(task=None))
             self.assertEqual(caught.exception.code, 0)

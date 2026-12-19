@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import cli, completions, config, merge, prune, worktree
+from agoralib import cli, completions, config, merge, prune, trust, worktree
 
 try:
     from . import test_worktree as fixtures
@@ -40,6 +40,7 @@ class MergeTestBase(unittest.TestCase):
             },
             "check": [sys._base_executable, "-c", "pass"],
         })
+        trust.grant(self.root)
 
     def make_committed_dispatch(
         self,
@@ -434,6 +435,7 @@ class TestAgoraMerge(MergeTestBase):
         meta["commands"] = {"check_timeout_seconds": 1}
         worktree.save(meta)
         config.save(self.root, {"check": [sys._base_executable, "-c", "import time; time.sleep(60)"]})
+        trust.grant(self.root)
         first = merge.merge_dispatch(ws, self.thread, keep=True)
         saved = self.read_meta(meta)["merge_record"]
         self.assertFalse(first["ok"])
@@ -444,6 +446,7 @@ class TestAgoraMerge(MergeTestBase):
         self.assertTrue(Path(meta["worktree"]).is_dir())
         head = worktree.git(self.root, "rev-parse", "HEAD")
         config.save(self.root, {"check": [sys._base_executable, "-c", "pass"]})
+        trust.grant(self.root)
         second = merge.merge_dispatch(ws, self.thread, keep=True)
         self.assertTrue(second["already_merged"])
         self.assertTrue(second["check_passed"], second["check_result"])
@@ -462,6 +465,7 @@ class TestAgoraMerge(MergeTestBase):
         ready = self.root / ".agora" / "integration-started"
         script = "from pathlib import Path; import sys, time; Path(sys.argv[1]).touch(); time.sleep(60)"
         config.save(self.root, {"check": [sys._base_executable, "-c", script, str(ready)]})
+        trust.grant(self.root)
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(merge.merge_dispatch, ws, self.thread, keep=True)
             deadline = time.monotonic() + 45
@@ -483,6 +487,7 @@ class TestAgoraMerge(MergeTestBase):
         for check in (None, [sys._base_executable, "-m", "pytest", "-q"]):
             with self.subTest(check=check):
                 config.save(self.root, {"check": check})
+                trust.grant(self.root)
                 with patch.object(cli, "has_module", return_value=False) as probe, \
                         patch.object(merge, "run_main_check") as integration:
                     with self.assertRaisesRegex(merge.MergeError, r"整合環境缺失.*pytest.*python -m venv"):
@@ -509,6 +514,7 @@ class TestAgoraMerge(MergeTestBase):
         self.venv(meta)
         python = worktree.python_path(Path(meta["worktree"]))
         config.save(self.root, {"check": [str(python), "-m", "pytest"]})
+        trust.grant(self.root)
         head = worktree.git(self.root, "rev-parse", "HEAD")
         with self.assertRaisesRegex(merge.MergeError, "整合環境缺失.*分派 worktree"):
             merge.merge_dispatch(ws, self.thread)
@@ -955,6 +961,7 @@ class TestMergeDependencyPreflight(MergeTestBase):
         for check in (None, [sys._base_executable, "-m", "unittest", "discover", "-s", "tests"]):
             with self.subTest(check=check):
                 config.save(self.root, {"check": check})
+                trust.grant(self.root)
                 with patch.object(merge, "run_main_check") as integration:
                     with self.assertRaisesRegex(
                         merge.MergeError,
@@ -1111,6 +1118,7 @@ class TestMergeDependencyPreflight(MergeTestBase):
         if os.name != "nt":
             fake_pytest.chmod(0o755)
         config.save(self.root, {"check": [fake_pytest.name, "-q"]})
+        trust.grant(self.root)
         result = merge.merge_dispatch(ws, self.thread, keep=True, run_check=lambda r: {"exit_code": 0})
         self.assertTrue(result["ok"])
         self.assertTrue(any("未預檢依賴" in w and "Python 直譯器" in w for w in result["preflight_warnings"]))

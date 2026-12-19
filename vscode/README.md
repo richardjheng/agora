@@ -15,6 +15,7 @@
 - **進行中**：討論串顯示誰正在回覆（例如「Codex 回覆中 3 分鐘」），狀態列顯示進行中的討論與分派數量，完成或中斷時通知。
   討論在背景執行，關閉視窗也會繼續；進度通知按取消只是停止等待，要停止討論請在討論串上按右鍵「停止討論」。
 - **即時回覆**：AI 回覆或接手工作時，討論串上的「開啟即時回覆」按鈕會開啟進行中的內容（文字與讀檔、執行指令等動作），完成後才正式寫進逐字稿；進度通知也會顯示目前的動作。
+- **工作區信任與受限模式**：`.agora` 設定視同程式碼。VS Code 處於 Restricted Mode 時，擴充套件會停用執行設定指令與啟動任務的功能。當 Agora 拒絕未信任的工作區時，可按「審閱並信任（agora trust）」查看完整設定，再確認核准畫面上的設定指紋。
 - **版本**：面板底部顯示 Agora 核心與擴充套件的版本；兩者不一致時提示重新打包安裝擴充套件。
 - **狀態列**：顯示參與中 AI 的剩餘額度，低於門檻時變色。
 
@@ -69,8 +70,8 @@ npm run package          # 先把核心複製進 core/，再產生 agora-<版本
 
 | 設定 | 預設 | 說明 |
 |---|---|---|
-| `agora.root` | （空白） | 含 `agora.py` 的資料夾；留空時使用 PATH 上的 `agora` 或內建核心 |
-| `agora.pythonPath` | `python` | 執行 agora.py 的 Python |
+| `agora.root` | （空白） | 含 `agora.py` 的資料夾；**僅讀取使用者層（application / `globalValue`）設定，`.vscode/settings.json` 無法覆寫**。留空時使用 PATH 上的 `agora` 或內建核心 |
+| `agora.pythonPath` | `python` | 執行 agora.py 的 Python；**僅讀取使用者層（application / `globalValue`）設定，`.vscode/settings.json` 無法覆寫** |
 | `agora.quotaRefreshMinutes` | 10 | 狀態列額度更新間隔，0 表示不自動更新 |
 | `agora.autoUpdate` | `auto` | 從 GitHub Releases 更新擴充套件：`auto` 自動安裝、`notify` 只通知、`off` 不自動檢查 |
 
