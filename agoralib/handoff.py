@@ -153,7 +153,7 @@ def _single_config(binary, root, key):
     return values[0] if values else None
 
 
-def _project(control_root):
+def _control_repo(control_root):
     root = Path(control_root).resolve()
     if root != config.resolve_control_root(root).resolve():
         raise HandoffError("請在控制根目錄執行 handoff，分派 worktree 無法設定")
@@ -167,6 +167,11 @@ def _project(control_root):
         raise HandoffError("無法辨識 Git 專案根目錄，請確認目前目錄與 Git 存取權限") from None
     if not top or Path(top).resolve() != root:
         raise HandoffError("請在 Git 專案的控制根目錄執行 handoff")
+    return root, binary
+
+
+def _project(control_root):
+    root, binary = _control_repo(control_root)
     origin = _single_config(binary, root, "remote.origin.url")
     if origin is None:
         raise HandoffError("找不到 origin remote，請先設定 GitHub origin")
@@ -777,17 +782,27 @@ def push_dispatch(meta, *, total_timeout=None):
         return _push_result("failed", ref, sha, "分派缺少有效的 wip branch 名稱")
     try:
         control_root = Path(meta["control_root"]).resolve()
-        project = _project(control_root)
+        root, binary = _control_repo(control_root)
+        has_remote = any(
+            _single_config(binary, root, key) is not None
+            for key in ("remote.handoff.url", "remote.handoff.pushurl", _REPO_ID_KEY)
+        )
+        records = _read_store(_store_path(root))
     except (KeyError, TypeError, OSError, HandoffError) as exc:
+        return _push_result("failed", ref, sha, exc)
+    record = records.get(_key(root))
+    if not has_remote and record is None:
+        return _push_result("skipped", ref, sha)
+    try:
+        project = _project(root)
+    except HandoffError as exc:
         return _push_result("failed", ref, sha, exc)
     if project.handoff_url is None or project.repo_id is None:
         return _push_result("skipped", ref, sha)
     try:
         _check_remote(project, project.handoff_url)
-        records = _read_store(_store_path(project.root))
     except HandoffError as exc:
         return _push_result("failed", ref, sha, exc)
-    record = records.get(_key(project.root))
     if record is None:
         return _push_result("skipped", ref, sha)
     if not isinstance(record, dict):
