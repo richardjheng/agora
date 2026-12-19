@@ -402,13 +402,7 @@ def guard_network():
 
 def is_agora_or_dispatch_env(ws: Optional["Workspace"] = None) -> bool:
     """是否處於 Agora 呼叫（AGORA_INVOKED=1）或分派 worktree／背景環境。"""
-    if (
-        os.getenv(NESTED_ENV)
-        or os.getenv(worktree.DISPATCH_ENV)
-        or os.getenv(worktree.MANIFEST_ENV)
-        or os.getenv(worktree.WORK_ENV)
-        or os.getenv(jobs.JOB_ENV)
-    ):
+    if trust.is_agora_invocation():
         return True
     if ws is not None:
         try:
@@ -420,9 +414,9 @@ def is_agora_or_dispatch_env(ws: Optional["Workspace"] = None) -> bool:
 
 
 def guard_user_only(action: str, ws: Optional["Workspace"] = None):
-    """僅允許使用者本人於一般環境執行（AGORA_INVOKED=1 或分派環境一律拒絕）。"""
-    if is_agora_or_dispatch_env(ws):
-        sys.exit(f"只有使用者本人可以執行 {action}；AI 透過 Agora 或在分派環境執行時禁止操作。")
+    """僅允許使用者本人於一般環境執行。"""
+    if is_agora_or_dispatch_env(ws) or trust.is_ai_cli_session():
+        sys.exit(f"只有使用者本人可以執行 {action}；AI 或分派環境禁止操作。")
 
 
 def guard_host_only(action: str):
@@ -6185,22 +6179,9 @@ def cmd_trust(ws: Workspace, args):
     expected = info["fingerprint"]
     if not expected:
         sys.exit(info["message"])
-    if getattr(args, "yes", False):
-        expected = getattr(args, "fingerprint", None)
-        if not expected:
-            sys.exit("請先執行 agora trust 審閱設定，或以 agora trust show 取得審閱後的指紋。")
-    else:
-        print(trust.format_preview(ws.control_root, info))
-        if not trust.is_interactive_session(is_ai_or_dispatch=False):
-            sys.exit(
-                "請由使用者本人審閱以上完整設定後，在互動終端確認。"
-            )
-        try:
-            answer = input("\n確認信任以上設定並寫入使用者信任清單？[y/N] ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            answer = ""
-        if answer not in ("y", "yes"):
-            sys.exit("未確認，未寫入信任清單。")
+    print(trust.format_preview(ws.control_root, info), flush=True)
+    if not trust.require_human_confirmation("agora trust", "\n確認信任以上設定並寫入使用者信任清單？[y/N] "):
+        sys.exit("未確認，未寫入信任清單。")
 
     rec = trust.grant(ws.control_root, expected_fingerprint=expected)
     if as_json:
@@ -6690,8 +6671,6 @@ def _main(argv):
     p.add_argument("--show", action="store_true", help="查看此工作區信任狀態與設定全文")
     p.add_argument("--list", dest="list_all", action="store_true", help="列出使用者層信任清單全部紀錄")
     p.add_argument("--revoke", action="store_true", help="撤銷此工作區信任")
-    p.add_argument("--yes", action="store_true", help="明確確認核准信任（仍限使用者本人執行，AI 禁止使用）")
-    p.add_argument("--fingerprint", help="搭配 --yes 核准剛審閱的設定指紋")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_trust)
 

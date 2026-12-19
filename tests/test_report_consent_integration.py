@@ -41,8 +41,10 @@ from agoralib import (  # noqa: E402
 )
 
 try:
+    from ._human_env import isolate_human_environment
     from . import test_worktree as fixtures
 except ImportError:
+    from _human_env import isolate_human_environment
     import test_worktree as fixtures
 
 
@@ -58,19 +60,12 @@ class IsolatedIntegrationBase(unittest.TestCase):
         self.history_file = self.outside / "report_history.json"
         self.consents_file = self.outside / "consents.json"
 
-        env_patch = patch.dict(os.environ, os.environ.copy(), clear=True)
-        env_patch.start()
-        self.addCleanup(env_patch.stop)
+        isolate_human_environment(self)
         for key in (
             "AGORA_WORKSPACE",
-            parties.NESTED_ENV,
             parties.LOCKED_ENV,
             worktree.CONTROL_ENV,
-            worktree.WORK_ENV,
-            worktree.DISPATCH_ENV,
-            worktree.MANIFEST_ENV,
             baseline.RECORD_ENV,
-            jobs.JOB_ENV,
             worktree.INTEGRATION_CHECK_ENV,
         ):
             os.environ.pop(key, None)

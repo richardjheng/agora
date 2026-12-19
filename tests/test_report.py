@@ -20,6 +20,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agoralib import parties, report  # noqa: E402
 
+try:
+    from ._human_env import isolate_human_environment
+except ImportError:
+    from _human_env import isolate_human_environment
+
 
 class TestClassify(unittest.TestCase):
     def test_draft_events(self):
@@ -939,6 +944,7 @@ class TestReportRepoAndAppIdentity(unittest.TestCase):
         import io
         from agoralib import cli, config
 
+        isolate_human_environment(self)
         with tempfile.TemporaryDirectory() as tmp:
             ws_root = Path(tmp) / "cli-report-ws"
             ws_root.mkdir()
@@ -949,15 +955,7 @@ class TestReportRepoAndAppIdentity(unittest.TestCase):
                 history_file=Path(tmp) / "history.json",
             )
             args = argparse.Namespace(report_action="submit", id=draft["id"], comment=None, yes=True)
-            clean_env = {
-                cli.NESTED_ENV: "",
-                cli.worktree.DISPATCH_ENV: "",
-                cli.worktree.MANIFEST_ENV: "",
-                cli.worktree.WORK_ENV: "",
-                cli.jobs.JOB_ENV: "",
-            }
-            with patch.dict(os.environ, clean_env), \
-                    patch("agoralib.report.find_existing", return_value=[]) as mock_find, \
+            with patch("agoralib.report.find_existing", return_value=[]) as mock_find, \
                     patch("agoralib.report.submit", return_value={"submitted": True, "url": "https://github.com/acme/my-agora/issues/1"}) as mock_sub, \
                     patch("sys.stdout", new_callable=io.StringIO) as out:
                 cli.cmd_report(cli.Workspace(ws_root), args)

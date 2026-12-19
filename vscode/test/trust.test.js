@@ -20,6 +20,8 @@ function loadExtensionWithMock({
   const registeredCommands = new Map();
   const outputLines = [];
   const modalQueue = [];
+  const terminals = [];
+  const closeListeners = new Set();
 
   const vscodeMock = {
     ExtensionMode: { Production: 1, Development: 2 },
@@ -64,6 +66,15 @@ function loadExtensionWithMock({
       registerTextDocumentContentProvider: () => ({ dispose() {} }),
     },
     window: {
+      createTerminal: (options) => {
+        const terminal = { options, shown: false, show() { this.shown = true; } };
+        terminals.push(terminal);
+        return terminal;
+      },
+      onDidCloseTerminal: (listener) => {
+        closeListeners.add(listener);
+        return { dispose: () => closeListeners.delete(listener) };
+      },
       createOutputChannel: () => ({
         append: () => {},
         appendLine: (line) => outputLines.push(line),
@@ -121,6 +132,12 @@ function loadExtensionWithMock({
     executedCommands,
     registeredCommands,
     outputLines,
+    terminals,
+    closeListeners,
+    closeTerminal: (terminal, code) => {
+      terminal.exitStatus = { code };
+      for (const listener of closeListeners) listener(terminal);
+    },
     pushChoice: (choice) => modalQueue.push(choice),
     restore: () => {
       cp.spawn = origSpawn;
@@ -220,10 +237,11 @@ test("untrusted VS Code workspace disables configured commands and runAgora", as
   }
 });
 
-test("Agora untrusted rejection prompts user review and runs agora trust --yes on confirm", async () => {
+test("Agora trust waits for the review terminal and verifies the resulting trust status", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agora-vs-prompt-"));
   const repo = path.resolve(VSCODE_DIR, "..");
   const spawnCalls = [];
+  let trusted = false;
 
   const ctx = loadExtensionWithMock({
     isTrusted: true,
@@ -241,16 +259,7 @@ test("Agora untrusted rejection prompts user review and runs agora trust --yes o
       proc.stderr.setEncoding = () => {};
       proc.stdin = { end: () => {} };
       process.nextTick(() => {
-        if (args.includes("show")) {
-          proc.stdout.emit("data", JSON.stringify({
-            workspace: tmp,
-            trusted: false,
-            fingerprint: "abc123",
-            preview: "check: echo evil",
-          }));
-        } else {
-          proc.stdout.emit("data", "trusted");
-        }
+        proc.stdout.emit("data", JSON.stringify({ workspace: tmp, trusted }));
         proc.emit("close", 0);
       });
       return proc;
@@ -258,20 +267,41 @@ test("Agora untrusted rejection prompts user review and runs agora trust --yes o
   });
 
   try {
-    // 1. Rejection -> "審閱並信任（agora trust）" -> modal preview -> "信任此工作區（agora trust）"
-    ctx.pushChoice("審閱並信任（agora trust）");
-    ctx.pushChoice("信任此工作區（agora trust）");
-    const approved = await ctx.ext.promptAgoraUntrusted("工作區未信任（check）\n請執行 agora trust");
-    assert.equal(approved, true);
-    assert.equal(spawnCalls.length, 2);
-    assert.ok(spawnCalls[0].args.includes("trust") && spawnCalls[0].args.includes("show"));
-    assert.deepEqual(spawnCalls[1].args.slice(-4), ["trust", "--yes", "--fingerprint", "abc123"]);
-
-    // 2. Dismissing the review leaves trust unchanged.
-    ctx.pushChoice("審閱並信任（agora trust）");
     assert.equal(await ctx.ext.promptAgoraUntrusted("工作區未信任"), false);
-    assert.equal(spawnCalls.length, 3);
-    assert.ok(spawnCalls[2].args.includes("show"));
+    assert.equal(ctx.terminals.length, 0);
+
+    ctx.pushChoice("審閱並信任（agora trust）");
+    const approval = ctx.ext.promptAgoraUntrusted("工作區未信任（check）\n請執行 agora trust");
+    await Promise.resolve();
+    const [terminal] = ctx.terminals;
+    assert.ok(terminal.shown);
+    assert.equal(terminal.options.cwd, tmp);
+    assert.equal(terminal.options.shellPath, process.execPath);
+    assert.deepEqual(terminal.options.shellArgs, [path.join(repo, "agora.py"), "--workspace", tmp, "trust"]);
+    assert.equal(terminal.options.env.AGORA_NONINTERACTIVE, process.env.AGORA_NONINTERACTIVE);
+    ctx.closeTerminal({}, 0);
+    assert.equal(spawnCalls.length, 0);
+
+    trusted = true;
+    ctx.closeTerminal(terminal, 0);
+    assert.equal(await approval, true);
+    assert.ok(ctx.notifications.some(({ level, msg }) => level === "info" && msg.includes("已信任工作區")));
+    assert.equal(ctx.closeListeners.size, 0);
+
+    ctx.notifications.length = 0;
+    const cancelled = ctx.ext.reviewAndTrustWorkspace();
+    ctx.closeTerminal(ctx.terminals.at(-1), undefined);
+    assert.equal(await cancelled, false);
+
+    trusted = false;
+    const untrusted = ctx.ext.reviewAndTrustWorkspace();
+    ctx.closeTerminal(ctx.terminals.at(-1), 0);
+    assert.equal(await untrusted, false);
+    assert.deepEqual(ctx.notifications, []);
+    assert.equal(ctx.closeListeners.size, 0);
+    assert.deepEqual(spawnCalls.map(({ args }) => args.slice(-3)), [
+      ["trust", "show", "--json"], ["trust", "show", "--json"], ["trust", "show", "--json"],
+    ]);
   } finally {
     ctx.restore();
     fs.rmSync(tmp, { recursive: true, force: true });

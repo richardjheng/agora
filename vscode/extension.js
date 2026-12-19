@@ -262,8 +262,9 @@ function agoraCommand() {
 
 /** 子程序的環境變數：找到的 Python 與它的 Scripts 放在 PATH 最前面，
  * 讓 Agora 呼叫的 CLI（例如 Claude 的額度 hook：python …/quota_hook.py）也找得到同一個 Python */
-function childEnv(agora) {
-  const env = { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1", AGORA_NONINTERACTIVE: "1" };
+function childEnv(agora, { interactive = false } = {}) {
+  const env = { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" };
+  if (!interactive) env.AGORA_NONINTERACTIVE = "1";
   const cmd = agora.python && agora.python.cmd;
   if (cmd && path.isAbsolute(cmd) && !/py\.exe$/i.test(cmd)) {
     const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
@@ -306,18 +307,17 @@ function killTree(proc) {
   }
 }
 
-/** 執行 agora.py；失敗時丟出 AgoraError（訊息為 agora.py 印在 stderr 的最後一段） */
-function runAgora(args, { input, token, onProgress, log = true, captureOutput = false } = {}) {
+function agoraInvocation() {
   if (!isWorkspaceTrusted()) {
-    return Promise.reject(new AgoraError("此 VS Code 工作區尚未受信任（Restricted Mode），已停用 Agora 指令執行。"));
+    throw new AgoraError("此 VS Code 工作區尚未受信任（Restricted Mode），已停用 Agora 指令執行。");
   }
   const agora = agoraCommand();
   const ws = workspaceRoot();
   if (!agora) {
-    return Promise.reject(new AgoraError("找不到 Agora：擴充套件內建的核心無法使用，請在設定 agora.root 指定 Agora 程式所在的資料夾，或執行 pip install -e <Agora 資料夾>。"));
+    throw new AgoraError("找不到 Agora：擴充套件內建的核心無法使用，請在設定 agora.root 指定 Agora 程式所在的資料夾，或執行 pip install -e <Agora 資料夾>。");
   }
   if (!ws) {
-    return Promise.reject(new AgoraError("請先開啟一個資料夾。"));
+    throw new AgoraError("請先開啟一個資料夾。");
   }
   let cmd = agora.cmd;
   if (!path.isAbsolute(cmd)) {
@@ -325,15 +325,20 @@ function runAgora(args, { input, token, onProgress, log = true, captureOutput = 
     if (resolved) {
       cmd = resolved;
     } else if (!agora.python || hasExecutableInExcludedRoots(cmd, [ws])) {
-      return Promise.reject(new AgoraError(`找不到可用的 ${cmd} 執行檔（已排除工作區與 .agora/worktrees）。`));
+      throw new AgoraError(`找不到可用的 ${cmd} 執行檔（已排除工作區與 .agora/worktrees）。`);
     }
   }
-  const fullArgs = [...agora.prefix, "--workspace", ws, ...args];
+  return { agora, cmd, ws, prefix: [...agora.prefix, "--workspace", ws] };
+}
+
+/** 執行 agora.py；失敗時丟出 AgoraError（訊息為 agora.py 印在 stderr 的最後一段） */
+async function runAgora(args, { input, token, onProgress, log = true, captureOutput = false } = {}) {
+  const { agora, cmd, ws, prefix } = agoraInvocation();
   if (log && output && typeof output.appendLine === "function") {
     output.appendLine(`$ agora ${args.join(" ")}`);
   }
   return new Promise((resolve, reject) => {
-    const proc = cp.spawn(cmd, fullArgs, {
+    const proc = cp.spawn(cmd, [...prefix, ...args], {
       cwd: ws,
       env: childEnv(agora),
       windowsHide: true,
@@ -420,21 +425,29 @@ async function reviewAndTrustWorkspace() {
     await promptVscodeWorkspaceTrust();
     return false;
   }
+  const { agora, cmd, ws, prefix } = agoraInvocation();
+  if (!path.isAbsolute(cmd)) {
+    throw new AgoraError("找不到可用的 Agora 執行檔。請在使用者設定指定 agora.pythonPath 的完整路徑。");
+  }
+  // Run one CLI command as the terminal process, with its arguments passed directly.
+  const terminal = vscode.window.createTerminal({
+    name: "Agora: trust",
+    shellPath: cmd,
+    shellArgs: [...prefix, "trust"],
+    cwd: ws,
+    env: childEnv(agora, { interactive: true }),
+    strictEnv: true,
+  });
+  const exitCode = await new Promise((resolve) => {
+    const listener = vscode.window.onDidCloseTerminal((closed) => {
+      if (closed !== terminal) return;
+      listener.dispose();
+      resolve(closed.exitStatus?.code);
+    });
+    terminal.show();
+  });
   const info = await runJson(["trust", "show", "--json"]);
-  if (!info.fingerprint || !info.preview) {
-    throw new AgoraError(info.message || "無法讀取工作區信任設定。");
-  }
-  if (output && typeof output.appendLine === "function" && info.preview) {
-    output.appendLine(info.preview);
-  }
-  const confirmLabel = "信任此工作區（agora trust）";
-  const choice = await vscode.window.showWarningMessage(
-    "請審閱將被信任的工作區 `.agora` 設定與權限（完整內容同步寫入 Agora 輸出面板）：",
-    { modal: true, detail: info.preview },
-    confirmLabel,
-  );
-  if (choice !== confirmLabel) return false;
-  await runAgora(["trust", "--yes", "--fingerprint", info.fingerprint]);
+  if (exitCode !== 0 || !info.trusted) return false;
   vscode.window.showInformationMessage(`Agora：已信任工作區 ${info.workspace}。`);
   return true;
 }

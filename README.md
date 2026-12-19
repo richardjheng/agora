@@ -550,7 +550,7 @@ Agora 偵測到疑似自身缺陷的事件時（例如 `CallError(kind="unknown"
 
 工作區的 `.agora/config.json` 與 hook 啟動器等設定等同可執行程式碼：任何人複製陌生 repository 後若直接執行 `agora`、VS Code 擴充套件或 hook，就可能執行對方提交的建置／測試指令或放寬後的權限。因此所有專案的設定在生效前皆受使用者層信任邊界保護（#44）：
 
-- **使用者層信任清單**位於工作區外的 `~/.agora/trusted_workspaces.json`。每筆記錄包含正規化控制根路徑、SHA-256 設定指紋、核准時間及可取得的 Git 倉庫身分。指紋涵蓋 `build`、`check`、`test`、`check_framework`（含腳本與 `env`）、`parties.*.sandbox`、`add_dirs` 和 `parties.*.subagents`。指紋不符或倉庫身分變更時須重新核准。
+- **使用者層信任清單**位於工作區外的 `~/.agora/trusted_workspaces.json`。每筆記錄包含正規化控制根路徑、SHA-256 設定指紋、核准時間及可取得的 Git 倉庫身分。指紋涵蓋 `build`、`check`、`test`、`check_framework`（含腳本與 `env`）、`add_dirs`，以及各 AI 的 `sandbox`、`subagents` 和 `env_passthrough`。指紋不符或倉庫身分變更時須重新核准。
 - **只有使用者可以信任與撤銷**：
   ```bash
   agora trust show [--json]    # 唯讀：預覽此工作區將被信任的指令／權限全文與目前狀態
@@ -558,7 +558,7 @@ Agora 偵測到疑似自身缺陷的事件時（例如 `CallError(kind="unknown"
   agora trust                  # 僅限使用者本人：顯示全文並確認加入信任清單
   agora trust revoke           # 僅限使用者本人：撤銷此工作區的信任
   ```
-  與 `agora report submit` 相同，在 `AGORA_INVOKED=1`、分派環境或子工作區執行時，`agora trust` 與 `agora trust revoke` 會直接拒絕；**AI 不能代為執行核准或撤銷**，只能請使用者本人確認。
+  授予信任時，標準輸入與輸出都須連到互動終端，由使用者審閱設定後輸入 `y`。授予指令已移除 `--yes` 與 `--fingerprint`。Agora 會拒絕在辨識到的 AI CLI、Agora 呼叫或分派環境授予或撤銷信任。使用者可以從非互動終端撤銷信任。
 - **執行前查核與排隊重驗**：
   - `agora build`、`agora check`、`finalize`、`merge`、自動偵測測試、分派 worktree 依賴安裝，以及套用 `sandbox`、`add_dirs` 或 `subagents` 放寬權限前，Agora 會查核信任。未信任或指紋不符時會拒絕執行並提示 `agora trust`。
   - 排隊中（`checkqueue`）或背景執行（`_work` 各輪、`baseline`、`agora test`、`finalize`、`merge`）會在實際啟動前重新驗證信任與凍結設定；排隊或等待期間撤銷信任，立即停止且不執行測試。
@@ -571,7 +571,7 @@ Agora 偵測到疑似自身缺陷的事件時（例如 `CallError(kind="unknown"
   1. 升級後**不會**自動信任既有工作區，原有 `.agora/config.json` 與討論／分派紀錄完整保留。
   2. 先在專案目錄執行 `agora doctor --fix`（或 `agora install`）將 hook 啟動器更新為使用者層驗證模式。
   3. 執行 `agora trust` 檢視將生效的指令與權限全文並確認核准；互動終端首次觸發需信任的動作時也會印出全文供本人確認一次，非互動模式則一律拒絕並提示 `agora trust`。
-4. VS Code 處於受限模式時會停用執行設定指令的功能。當 Agora 拒絕未信任的工作區時，使用者可從通知開啟完整設定，並確認核准所顯示的指紋。`agora.root` 與 `agora.pythonPath` 僅採使用者層設定。
+  4. VS Code 處於受限模式時會停用執行設定指令的功能。當 Agora 拒絕未信任的工作區時，使用者可從通知開啟整合終端，在終端審閱設定並輸入 `y`。指令結束後，擴充套件會重新查詢信任狀態。`agora.root` 與 `agora.pythonPath` 僅採使用者層設定。
 
 ## 外送同意（總授權）
 
