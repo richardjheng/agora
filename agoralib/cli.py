@@ -4224,12 +4224,31 @@ def cmd_test(ws: Workspace, args):
 
 def cmd_commit_check(ws: Workspace, args):
     """檢查 commit 訊息是否符合 .agora/config.json 的 commit_doc 規範"""
+    message_file = getattr(args, "message_file", None)
+    rev = getattr(args, "rev", None)
+    since = getattr(args, "since", None)
+    json_output = getattr(args, "json", False)
     try:
+        if getattr(args, "stats", False):
+            if message_file is not None or rev is not None:
+                raise ValueError("--stats 不可與訊息檔或 --rev 同時使用。")
+            stats = commitdoc.commit_check_stats(ws.control_root, since=since)
+            if json_output:
+                print(json.dumps(stats, ensure_ascii=False, indent=2))
+            else:
+                print(f"總次數 {stats['total']}（passed {stats['passed']}／"
+                      f"warned {stats['warned']}／blocked {stats['blocked']}）")
+                print("缺項欄位次數")
+                for field, count in stats["missing_fields"].items():
+                    print(f"- {field} {count}")
+            sys.exit(0)
+        if since is not None or json_output:
+            raise ValueError("--since 與 --json 只能搭配 --stats 使用。")
         code, lines = commitdoc.run_commit_check(
             ws.root,
             ws.control_root,
-            message_file=getattr(args, "message_file", None),
-            rev=getattr(args, "rev", None),
+            message_file=message_file,
+            rev=rev,
         )
     except (ValueError, OSError) as exc:
         sys.exit(str(exc))
@@ -6102,6 +6121,9 @@ def _main(argv):
     p = sub.add_parser("commit-check", help="檢查 commit 訊息是否符合 .agora/config.json 的 commit_doc 規範")
     p.add_argument("message_file", nargs="?", help="提交訊息檔路徑（例如 git commit-msg hook 傳入的 .git/COMMIT_MSG）")
     p.add_argument("--rev", help="檢查既有 commit（例如 HEAD 或 commit SHA；merge commit 取 first-parent 差異）")
+    p.add_argument("--stats", action="store_true", help="顯示控制工作區的 commit-check 紀錄統計")
+    p.add_argument("--since", help="搭配 --stats，從指定日期起計算（YYYY-MM-DD，本地日期）")
+    p.add_argument("--json", action="store_true", help="搭配 --stats，輸出 JSON")
     p.set_defaults(func=cmd_commit_check)
 
     p = sub.add_parser("quota", help="三方剩餘額度")
