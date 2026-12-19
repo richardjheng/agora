@@ -1237,7 +1237,7 @@ class Updater {
       await vscode.commands.executeCommand("workbench.extensions.installExtension", vscode.Uri.file(file));
     } catch (e) {
       output.appendLine(`更新擴充套件失敗：${e.message}`);
-      this.failed(`更新到 ${info.version} 失敗：${e.message}`);
+      this.failed(`更新到 ${info.version} 失敗：${e.message}`, info.page);
       return false;
     } finally {
       if (file) fs.rmSync(file, { force: true });
@@ -1253,9 +1253,9 @@ class Updater {
       .then((choice) => choice && vscode.commands.executeCommand("workbench.action.reloadWindow"));
   }
 
-  failed(message) {
+  failed(message, page = updates.RELEASES_PAGE) {
     vscode.window.showWarningMessage(`Agora：${message}`, "開啟 Releases 頁面")
-      .then((choice) => choice && vscode.env.openExternal(vscode.Uri.parse(updates.RELEASES_PAGE)));
+      .then((choice) => choice && vscode.env.openExternal(vscode.Uri.parse(page || updates.RELEASES_PAGE)));
   }
 }
 

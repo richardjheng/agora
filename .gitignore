@@ -3,6 +3,10 @@ __pycache__/
 .agora/
 *.log
 .env
+.env.*
+!.env.example
+*.pem
+*.key
 vscode/*.vsix
 vscode/core/
 *.egg-info/
