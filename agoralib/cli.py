@@ -39,7 +39,7 @@ try:
 except ImportError:  # Python 3.9 and 3.10
     tomllib = None
 
-from agoralib import __version__, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, worktree
+from agoralib import __version__, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, trust, worktree
 from agoralib import baseline as failure_baseline
 from agoralib import executables
 from agoralib.atomicfile import atomic_write_text
@@ -430,6 +430,41 @@ def guard_host_only(action: str):
     guard_nested()
     if os.getenv(worktree.MANIFEST_ENV) or os.getenv(worktree.DISPATCH_ENV) or os.getenv(worktree.WORK_ENV):
         sys.exit(f"只有主持方可用 {action}。")
+
+
+def require_workspace_trust(
+    ws: "Workspace",
+    *,
+    frozen_commands: Optional[dict] = None,
+    allow_interactive: bool = True,
+) -> dict:
+    """查核工作區信任；非互動一律拒絕，互動模式僅於使用者本人終端允許確認一次。"""
+    interactive = allow_interactive and trust.is_interactive_session(is_ai_or_dispatch=is_agora_or_dispatch_env(ws))
+    try:
+        return trust.ensure_trusted(
+            ws.control_root,
+            interactive=interactive,
+            frozen_commands=frozen_commands,
+        )
+    except trust.TrustError as exc:
+        sys.exit(str(exc))
+
+
+def _has_privilege_relaxation(ws: "Workspace") -> bool:
+    try:
+        cfg = config.load(ws.control_root, strict=True)
+    except (OSError, ValueError):
+        return True
+    if not isinstance(cfg, dict):
+        return True
+    if cfg.get("add_dirs"):
+        return True
+    for s in config.party_settings(ws.control_root, cfg).values():
+        if s.get("subagents") is True:
+            return True
+        if s.get("sandbox") not in (None, "workspace-write", "read-only"):
+            return True
+    return False
 
 
 def validate_priority_args(
@@ -963,6 +998,8 @@ def cmd_send(ws: Workspace, args):
     sender = canonical(args.sender)
     if targets_for(load_state(thread), sender, args.to, ws.enabled(), ws.config_path()):
         guard_network()
+        if _has_privilege_relaxation(ws):
+            require_workspace_trust(ws, allow_interactive=not bool(os.getenv(jobs.JOB_ENV)))
     guard_nested()
     text = read_message(args)
     blind = getattr(args, "blind", False)
@@ -995,6 +1032,8 @@ def cmd_send(ws: Workspace, args):
 def cmd_reply(ws: Workspace, args):
     guard_network()
     guard_nested()
+    if _has_privilege_relaxation(ws):
+        require_workspace_trust(ws, allow_interactive=not bool(os.getenv(jobs.JOB_ENV)))
     thread = ws.resolve_thread(args.thread)
     party = require_enabled(ws, canonical(args.party))
     in_background(ws, thread, "reply", ["reply", thread.name, "--party", party])
@@ -1018,6 +1057,8 @@ def cmd_auto(ws: Workspace, args):
     targets = args.order.split(",") if args.order else thread_parties(load_state(thread), ws.enabled())
     if args.rounds > 0 and targets:
         guard_network()
+        if _has_privilege_relaxation(ws):
+            require_workspace_trust(ws, allow_interactive=not bool(os.getenv(jobs.JOB_ENV)))
     guard_nested()
     in_background(ws, thread, "auto", ["auto", thread.name, "--rounds", str(args.rounds)]
                   + (["--order", args.order] if args.order else []))
@@ -1141,6 +1182,8 @@ def cmd_summarize(ws: Workspace, args):
     """請指定的一方用新的對話讀完整逐字稿，產出共識、取捨、異議與工作單（存成 summary.md）"""
     guard_network()
     guard_nested()
+    if _has_privilege_relaxation(ws):
+        require_workspace_trust(ws, allow_interactive=not bool(os.getenv(jobs.JOB_ENV)))
     thread = ws.resolve_thread(args.thread)
     by = args.by or ws.config().get("summarizer")
     if not by:
@@ -1426,6 +1469,7 @@ def pick_worker(ws: Workspace, owner: str, candidates: List[str], state: dict, t
 def cmd_assign(ws: Workspace, args):
     guard_network()
     guard_nested()
+    require_workspace_trust(ws)
     with shares.dispatch_lock(ws.control_root):
         recover_assignments(ws)
         try:
@@ -1669,6 +1713,7 @@ def _cmd_resume_locked(ws: Workspace, args):
                 # 主持方可在續跑前補上 check_framework 或 target_format，原有驗證指令仍沿用分派設定。
                 config.validate_check_framework(configured_framework, root=work_root)
                 meta["commands"]["check_framework"] = json.loads(json.dumps(configured_framework))
+            require_workspace_trust(ws, frozen_commands=meta["commands"], allow_interactive=False)
             if allow_arg:
                 added_paths = worktree.extend_scope(meta, allow_arg, reason, owner, at=now_str())
             else:
@@ -2215,6 +2260,7 @@ def cmd_finalize(ws: Workspace, args):
     if reason and not (accept or doc_exempt or doc_adopt):
         sys.exit("--reason 必須搭配 --accept-preexisting、--doc-exempt 或 --doc-adopt")
     thread = ws.resolve_thread(args.thread)
+    require_workspace_trust(ws)
     started = False
     recovered_commit = False
     relay = None
@@ -2248,6 +2294,7 @@ def cmd_finalize(ws: Workspace, args):
                     ) from exc
                 if not meta.get("commit_sha"):
                     worktree.validate(meta)
+                    require_workspace_trust(ws, frozen_commands=meta.get("commands"))
                     message = Path(meta["commit_message"])
                     if ("commit_doc" not in meta and
                             (not message.is_file() or not message.read_text(encoding="utf-8").strip())):
@@ -2285,9 +2332,14 @@ def cmd_finalize(ws: Workspace, args):
                 extra["doc_adopt"] = True
             effective_sender = HUMAN if doc_adopt else (getattr(args, "sender", None) or relay.get("from") or HUMAN)
             try:
+                trust.ensure_trusted(ws.control_root, interactive=False, frozen_commands=meta.get("commands"))
                 meta = worktree.finalize(meta, run_task_check, lambda: not stop_requested(thread),
                                          accept_preexisting=accept, reason=reason, **extra,
                                          sender=effective_sender)
+            except trust.TrustError as exc:
+                if started:
+                    finish_finalize(thread, relay, meta, exc)
+                sys.exit(f"finalize 未提交：{exc}")
             except worktree.DocConfirmationRequired as exc:
                 owner = getattr(args, "sender", None) or relay.get("from") or HUMAN
                 try:
@@ -2663,11 +2715,18 @@ def cmd_work(ws: Workspace, args):
                 return   # 建立中斷或已被新工作取代，絕不執行未提交的分派
     worker, owner = relay["worker"], relay["from"]
     log = lambda msg: print(f"[{now_str()}] {msg}", flush=True)  # noqa: E731
+    try:
+        trust.ensure_trusted(ws.control_root, interactive=False)
+    except trust.TrustError as exc:
+        update_relay(thread, status="failed", error=str(exc))
+        append_progress(thread, "工作區信任驗證失敗", str(exc))
+        return
     task = None
     work_root = ws.root
     if relay.get("worktree"):
         try:
             task = worktree.load(relay)
+            trust.ensure_trusted(ws.control_root, interactive=False, frozen_commands=task.get("commands"))
             worktree.recover_commit(task)
             work_root = worktree.validate(task)
             if task.get("commit_sha"):
@@ -2677,6 +2736,10 @@ def cmd_work(ws: Workspace, args):
                 return
             worktree.setup_environment(task)
             update_relay(thread, environment_status=task["environment_status"])
+        except trust.TrustError as exc:
+            update_relay(thread, status="failed", error=str(exc), environment_status="failed")
+            append_progress(thread, "工作區信任驗證失敗", str(exc))
+            return
         except (worktree.WorktreeError, OSError, subprocess.SubprocessError) as exc:
             if task and task.get("commit_status") == "needs_doc":
                 update_relay(thread, status="needs_doc", error=str(exc))
@@ -2718,6 +2781,15 @@ def cmd_work(ws: Workspace, args):
             update_relay(thread, status="stopped", waiting_until=None)
             add_system_note(thread, f"🔁 {NAMES[owner]} 已收回工作，{NAMES[worker]} 停止接手。")
             return
+        try:
+            round_approval = trust.ensure_trusted(
+                ws.control_root, frozen_commands=task.get("commands") if task else None,
+            )
+        except trust.TrustError as exc:
+            update_relay(thread, status="stopped", waiting_until=None, error=str(exc))
+            add_system_note(thread, f"⛔ {exc}")
+            append_progress(thread, "工作區信任已變更或撤銷", str(exc))
+            return
 
         if config.shares(ws.control_root)[worker] == 0 and not (relay.get("user_override") and relay.get("reason")):
             update_relay(thread, status="stopped", error="零權重實作未取得使用者明確覆寫。")
@@ -2758,7 +2830,9 @@ def cmd_work(ws: Workspace, args):
             if not test_warning:
                 try:
                     targeted.resolve_runner(
-                        work_root, worktree.rebase_command(cfg.get("check"), task),
+                        work_root, worktree.rebase_command(
+                            None if cfg.get("_auto_check") is True else cfg.get("check"), task,
+                        ),
                         env=task_env, check_framework=cfg.get("check_framework"),
                     )
                 except targeted.TargetedError as exc:
@@ -2875,7 +2949,6 @@ def cmd_work(ws: Workspace, args):
         state = load_state(thread)
         before = git_status(work_root)
         log(f"第 {relay['rounds'] + 1} 輪：呼叫 {NAMES[worker]}")
-        live = Live(live_path(thread, "work"), f"{NAMES[worker]}（接手）", work_root)
         config_before = read_config_text(ws.control_root)
         files_before, round_ts = protected_files(work_root), time.time()
         opts = call_opts(ws, state, worker)
@@ -2885,7 +2958,10 @@ def cmd_work(ws: Workspace, args):
                 opts["subagents"] = relay["subagents"]
         opts["_stats"] = {}
         # 接手方執行的 agora build / check 用這輪開始時的指令，這輪中途改設定檔也不會被執行
-        opts["env"] = {LOCKED_ENV: json.dumps({k: cfg[k] for k in LOCKED_KEYS if k in cfg}, ensure_ascii=False)}
+        locked = {k: cfg[k] for k in LOCKED_KEYS if k in cfg}
+        if task and cfg.get("_auto_check") is True:
+            locked["_auto_check"] = True
+        opts["env"] = {LOCKED_ENV: json.dumps(locked, ensure_ascii=False)}
         opts["subagents"] = relay.get("subagents") is True
         if task:
             opts["env"].update(task_env)
@@ -2898,6 +2974,16 @@ def cmd_work(ws: Workspace, args):
         # 呼叫前固定本輪請求；結束時與回報一起保存，執行中仍顯示上一輪完整的請求／回報。
         requested = {"model": opts.get("model") or None, "effort": opts.get("effort") or None}
         last_requested = {"last_model_requested": requested["model"], "last_effort_requested": requested["effort"]}
+        try:
+            trust.ensure_trusted(
+                ws.control_root, frozen_commands=cfg, expected_fingerprint=round_approval["fingerprint"],
+            )
+        except trust.TrustError as exc:
+            update_relay(thread, status="stopped", waiting_until=None, error=str(exc))
+            add_system_note(thread, f"⛔ {exc}")
+            append_progress(thread, "工作區信任已變更或撤銷", str(exc))
+            return
+        live = Live(live_path(thread, "work"), f"{NAMES[worker]}（接手）", work_root)
         try:
             reply, session_id, meta = call_party(worker, prompt, relay.get("session_id"), opts,
                                                  True, work_root, WORK_TIMEOUT, thread, live=live)
@@ -3094,6 +3180,7 @@ def cmd_work(ws: Workspace, args):
                     worktree.record_doc_submission(task)
                 update_relay(thread, status="checking")
                 try:
+                    trust.ensure_trusted(ws.control_root, interactive=False, frozen_commands=task.get("commands"))
                     # A successful CLI return must include confirmed process exit.
                     if "終止失敗" in meta:
                         raise worktree.WorktreeError("程序退出未確認，不能提交")
@@ -3101,6 +3188,12 @@ def cmd_work(ws: Workspace, args):
                     update_relay(thread, **{k: task.get(k) for k in worktree.FIELDS})
                     append_progress(thread, "Agora 驗證與提交", json.dumps(
                         {k: task.get(k) for k in worktree.FIELDS}, ensure_ascii=False))
+                except trust.TrustError as exc:
+                    task.update(error=str(exc), commit_status="failed")
+                    worktree.save(task)
+                    update_relay(thread, status="stopped", error=str(exc), **{k: task.get(k) for k in worktree.FIELDS})
+                    append_progress(thread, "工作區信任已變更或撤銷", str(exc))
+                    return
                 except (worktree.WorktreeError, snapshot.SnapshotError, OSError, subprocess.SubprocessError) as exc:
                     if isinstance(exc, worktree.CommitDocError):
                         if stop_requested(thread):
@@ -3572,6 +3665,7 @@ def has_module(python: str, module: str, *, root=None, env=None) -> bool:
 def default_check(root: Path, *, fallback_python=None, env=None, strict_pytest=False, incoming=None) -> Tuple[Optional[list], str]:
     """沒有設定 check 時的驗證指令與來源說明：工作區有 .venv／venv 就用它的 Python（否則用 Agora 的）；
     專案有 pytest 設定、而且那個 Python 裝了 pytest 就跑 pytest，否則有 tests/ 才跑 unittest"""
+    trust.ensure_trusted(trust.control_root_for(root), interactive=False)
     venv = project_python(root)
     python = str(venv) if venv else (fallback_python or sys.executable)
     source = f"自動偵測 {venv.relative_to(root).parts[0]}" if venv else "自動偵測，工作區沒有 .venv／venv，用 Agora 的 Python"
@@ -3918,6 +4012,7 @@ def preflight_integration_check(
     merged_tree_error: Optional[str] = None,
 ) -> List[str]:
     check = ws.config().get("check")
+    approval = trust.ensure_trusted(ws.control_root, frozen_commands={"check": check})
     notices: List[str] = []
     target_pythons: List[str] = []
     non_python_programs: List[str] = []
@@ -3957,10 +4052,13 @@ def preflight_integration_check(
                     if executable not in target_pythons:
                         target_pythons.append(executable)
                     if command[1:3] == ["-m", "pytest"]:
+                        trust.ensure_trusted(ws.control_root, expected_fingerprint=approval["fingerprint"])
                         if not has_module(executable, "pytest", root=ws.root, env=env):
                             raise ValueError(f"{executable} 缺少 pytest")
                 else:
                     non_python_programs.append(Path(program).name)
+    except trust.TrustError:
+        raise
     except ValueError as exc:
         venv = ".venv\\Scripts\\python.exe" if os.name == "nt" else ".venv/bin/python"
         raise ValueError(
@@ -3991,6 +4089,7 @@ def preflight_integration_check(
         return notices
 
     for target_python in target_pythons:
+        trust.ensure_trusted(ws.control_root, expected_fingerprint=approval["fingerprint"])
         missing, notice = _check_python_dependencies(target_python, ws.root, env, requirements, constraints)
         if notice:
             notices.append(notice)
@@ -4040,9 +4139,12 @@ def missing_agy_commands(agora: str) -> Tuple[str, ...]:
     return tuple(sub for sub in AGENT_COMMANDS if f"command({agora} {sub})" not in allow)
 
 
-def run_configured_command(spec, cwd: Path, *, pytest_without_cache=False, verification=None) -> subprocess.CompletedProcess:
+def run_configured_command(spec, cwd: Path, *, pytest_without_cache=False, verification=None,
+                           frozen_commands=None, expected_fingerprint=None) -> subprocess.CompletedProcess:
     """執行 .agora/config.json 設定的指令：字串交給 shell；字串清單直接執行（不經 shell，
     Windows 上先找出 .exe/.cmd 的完整路徑）；清單的清單依序執行，遇到失敗就停"""
+    trust.ensure_trusted(trust.control_root_for(cwd), frozen_commands=frozen_commands,
+                         expected_fingerprint=expected_fingerprint)
     kw = dict(cwd=cwd, env=worktree.project_environment(os.environ), capture_output=True, text=True, encoding="utf-8",
               errors="replace", **quota.NO_WINDOW)
     if pytest_without_cache:
@@ -4055,7 +4157,8 @@ def run_configured_command(spec, cwd: Path, *, pytest_without_cache=False, verif
         outputs, proc = [], None
         for sub in spec:
             proc = run_configured_command(sub, cwd, pytest_without_cache=pytest_without_cache,
-                                          verification=verification)
+                                          verification=verification, frozen_commands=frozen_commands,
+                                          expected_fingerprint=expected_fingerprint)
             outputs.append((proc.stdout + proc.stderr).strip())
             if proc.returncode or (verification and verification.status in checkqueue.INTERRUPTED):
                 break
@@ -4145,6 +4248,7 @@ def invalidate_manual_acceptance(meta):
 
 
 def run_task_check(meta, *, manual=False):
+    trust.ensure_trusted(Path(meta["control_root"]), frozen_commands=meta["commands"])
     if manual and meta.get("commit_status") == "awaiting_acceptance":
         invalidate_manual_acceptance(meta)
     env = worktree.environment(meta)
@@ -4170,6 +4274,7 @@ def run_task_check(meta, *, manual=False):
     # only the command that actually ran, never a parent's fallback detection.
     if not meta["commands"].get("check") and evidence.get("complete"):
         meta["commands"]["check"] = evidence.get("check_command")
+        meta["commands"]["_auto_check"] = True
         worktree.save(meta)
     raw = evidence.get("output", output)
     log = record.with_suffix(".log")
@@ -4186,13 +4291,17 @@ def run_task_check(meta, *, manual=False):
 
 def cmd_build(ws: Workspace, args):
     """專案建置：執行 .agora/config.json 的 build 指令"""
+    task = active_task(ws)
+    info = require_workspace_trust(ws, frozen_commands=(task or {}).get("commands"))
     with checked_task_environment(ws):
-        build = command_config(ws).get("build")
+        commands = command_config(ws)
+        build = commands.get("build")
         if not build:
             sys.exit("未設定 build 指令。可在 .agora/config.json 加入 \"build\"（例如 \"west build\" 或 [\"make\"]）。")
         try:
-            proc = run_configured_command(build, ws.root)
-        except ValueError as e:
+            proc = run_configured_command(build, ws.root, frozen_commands=commands,
+                                          expected_fingerprint=info["fingerprint"])
+        except (ValueError, trust.TrustError) as e:
             sys.exit(str(e))
     print(f"建置指令：{command_label(build)}（exit={proc.returncode}）")
     print((proc.stdout + proc.stderr).strip()[-3000:])
@@ -4269,6 +4378,7 @@ def cmd_check(ws: Workspace, args):
             meta = worktree.load(relay)
         except worktree.WorktreeError as e:
             sys.exit(str(e))
+        require_workspace_trust(ws, frozen_commands=meta.get("commands"))
         result = run_task_check(meta, manual=True)
         print(result["output_tail"])
         print(f"任務驗證（{meta['worktree']}）：exit={result['exit_code']}｜完整紀錄：{result['log']}")
@@ -4278,6 +4388,7 @@ def cmd_check(ws: Workspace, args):
     task = active_task(ws)
     if task and task.get("commit_status") == "awaiting_acceptance":
         invalidate_manual_acceptance(task)
+    require_workspace_trust(ws, frozen_commands=(task or {}).get("commands"))
     with checked_task_environment(ws, refresh=True):
         check_workspace(ws)
 
@@ -4300,7 +4411,19 @@ def _check_slot_priority(ws: Workspace, integration_context: Optional[dict] = No
 
 def check_workspace(ws: Workspace):
     cmd_cfg = command_config(ws)
-    check = cmd_cfg.get("check")
+    task = active_task(ws)
+    frozen_cmds = (task or {}).get("commands")
+    try:
+        info = trust.ensure_trusted(ws.control_root, frozen_commands=frozen_cmds)
+        trust.ensure_trusted(ws.control_root, frozen_commands=cmd_cfg, expected_fingerprint=info["fingerprint"])
+    except trust.TrustError as exc:
+        sys.exit(str(exc))
+
+    def trust_check():
+        trust.ensure_trusted(ws.control_root, frozen_commands=cmd_cfg, expected_fingerprint=info["fingerprint"])
+
+    auto_check = cmd_cfg.get("_auto_check") is True and info["payload"].get("check") is None
+    check = None if auto_check else cmd_cfg.get("check")
     check_framework = cmd_cfg.get("check_framework")
     source = ("分派當輪的設定" if os.getenv(LOCKED_ENV) is not None else ".agora/config.json") if check else None
     manifest = os.getenv(worktree.MANIFEST_ENV)
@@ -4354,9 +4477,17 @@ def check_workspace(ws: Workspace):
     if manual:
         record = Path(manifest).with_name(f"manual-check-{verification.identity['batch_id']}.json")
     try:
-        with verification.acquire(label=slot_label, stop_check=stop_check):
-            proc = run_configured_command(check, ws.root, pytest_without_cache=isolated, verification=verification)
+        with verification.acquire(
+            label=slot_label,
+            stop_check=stop_check,
+            trust_check=trust_check,
+        ):
+            proc = run_configured_command(check, ws.root, pytest_without_cache=isolated,
+                                          verification=verification, frozen_commands=cmd_cfg,
+                                          expected_fingerprint=info["fingerprint"])
             verification.finish(passed=not errors and proc.returncode == 0)
+    except trust.TrustError as e:
+        sys.exit(str(e))
     except checkqueue.CheckStopped as e:
         if verification.status != "aborted":
             sys.exit(str(e))
@@ -5365,9 +5496,7 @@ SKILL_LABELS = {"claude": "Claude Code", "agents": "Antigravity／Codex 共用"}
 
 
 HOOK_LAUNCHER_REL = ".agora/hook.py"
-# Codex 的 .codex/hooks.json 可能納入版控且透過 shell 執行：
-# 以 -c "..." 沿 AGORA_CONTROL_ROOT、cwd 與上層目錄尋找 .agora/hook.py；找不到時以 exit 0 靜默略過（不可回傳 exit 2 擋下輸入）
-CODEX_HOOK_CODE = (
+LEGACY_CODEX_HOOK_CODE = (
     "import os,pathlib,runpy;"
     "c=pathlib.Path.cwd().resolve();"
     "e=os.getenv('AGORA_CONTROL_ROOT');"
@@ -5375,10 +5504,8 @@ CODEX_HOOK_CODE = (
     "f=next((d/'.agora/hook.py' for d in ds if (d/'.agora/hook.py').is_file()),None);"
     "f and runpy.run_path(str(f),run_name='__main__')"
 )
-CODEX_HOOK_CMD = f'python -c "{CODEX_HOOK_CODE}"'
-# Antigravity 的 .agents/hooks.json 可能納入版控，且執行 hook 時不處理引號（直接依空白切參數）：
-# 指令不含任何引號與參數內空白，同樣沿 AGORA_CONTROL_ROOT、cwd 與上層目錄尋找 .agora/hook.py，找不到時以 exit 0 靜默略過
-AGY_HOOK_CODE = (
+LEGACY_CODEX_HOOK_CMD = f'python -c "{LEGACY_CODEX_HOOK_CODE}"'
+LEGACY_AGY_HOOK_CODE = (
     "(P:=__import__(bytes((112,97,116,104,108,105,98)).decode()).Path,"
     "I:=__import__(bytes((105,116,101,114,116,111,111,108,115)).decode()),"
     "C:=P.cwd().resolve(),"
@@ -5391,10 +5518,34 @@ AGY_HOOK_CODE = (
     "I.repeat(bytes((46,97,103,111,114,97,47,104,111,111,107,46,112,121)).decode()))),1)),"
     "I.repeat(None),I.repeat(bytes((95,95,109,97,105,110,95,95)).decode()))))"
 )
-AGY_HOOK_CMD = f"python -c {AGY_HOOK_CODE}"
+LEGACY_AGY_HOOK_CMD = f"python -c {LEGACY_AGY_HOOK_CODE}"
+# Codex 的 .codex/hooks.json 可能納入版控且透過 shell 執行：
+# 固定呼叫使用者層 ~/.agora/hook_runner.py（或 ~/.agora/core/agoralib/quota_hook.py），
+# 絕不執行任意工作區 .agora/hook.py；找不到或工作區未信任時以 exit 0 靜默略過
+CODEX_HOOK_CODE = (
+    "import pathlib,runpy;"
+    "a=pathlib.Path.home()/'.agora';"
+    "f=next((p for p in (a/'hook_runner.py',a/'core/agoralib/quota_hook.py') if p.is_file()),None);"
+    "f and runpy.run_path(str(f),run_name='__main__')"
+)
+CODEX_HOOK_CMD = f'python -I -c "{CODEX_HOOK_CODE}"'
+# Antigravity 的 .agents/hooks.json 可能納入版控，且執行 hook 時不處理引號（直接依空白切參數）：
+# 指令不含任何引號與參數內空白，固定呼叫使用者層 ~/.agora/hook_runner.py（或 ~/.agora/core/agoralib/quota_hook.py），
+# 絕不執行任意工作區 .agora/hook.py；找不到或工作區未信任時以 exit 0 靜默略過
+AGY_HOOK_CODE = (
+    "(P:=__import__(bytes((112,97,116,104,108,105,98)).decode()).Path,"
+    "I:=__import__(bytes((105,116,101,114,116,111,111,108,115)).decode()),"
+    "A:=P.home()/bytes((46,97,103,111,114,97)).decode(),"
+    "list(map(__import__(bytes((114,117,110,112,121)).decode()).run_path,"
+    "map(str,I.islice(filter(P.is_file,"
+    "(A/bytes((104,111,111,107,95,114,117,110,110,101,114,46,112,121)).decode(),"
+    "A/bytes((99,111,114,101,47,97,103,111,114,97,108,105,98,47,113,117,111,116,97,95,104,111,111,107,46,112,121)).decode())),"
+    "1)),I.repeat(None),I.repeat(bytes((95,95,109,97,105,110,95,95)).decode()))))"
+)
+AGY_HOOK_CMD = f"python -I -c {AGY_HOOK_CODE}"
 HOOK_LAUNCHER_ROOT = re.compile(r'^AGORA_ROOT\s*=\s*Path\((.+)\)\s*$', re.M)
 HOOK_ROOT = re.compile(
-    r"python\s+\"?(.+?)(?:[/\\]agoralib[/\\](?:quota_hook|quota_~\d+)\.py|[/\\]agora\.py\b)",
+    r"^\s*(?:\S+[/\\])?python(?:\d+(?:\.\d+)*|\.exe)?\s+(?!-)(?:-I\s+)?\"?(.+?)(?:[/\\]agoralib[/\\](?:quota_hook|quota_~\d+)\.py|[/\\]agora\.py\b)",
     re.I,
 )
 AGORA_HOOK_CMD = re.compile(
@@ -5442,7 +5593,12 @@ def _is_agora_hook_command(command: str) -> bool:
     return bool(
         isinstance(command, str)
         and (
-            command.startswith((f"{CODEX_HOOK_CMD} ", f"{AGY_HOOK_CMD} "))
+            command.startswith((
+                f"{CODEX_HOOK_CMD} ",
+                f"{AGY_HOOK_CMD} ",
+                f"{LEGACY_CODEX_HOOK_CMD} ",
+                f"{LEGACY_AGY_HOOK_CMD} ",
+            ))
             or AGORA_HOOK_CMD.search(command)
         )
     )
@@ -5628,12 +5784,23 @@ def install_status(ws: Workspace) -> dict:
     )
     if launcher_path.exists():
         check("Hook 啟動器（.agora/hook.py）", True,
-              lambda pl, text=launcher_text: _normalized(text) == _normalized(render_hook_launcher(pl["root"])))
+              lambda pl, text=launcher_text, lp=launcher_path: (
+                  _normalized(text) == _normalized(render_hook_launcher(pl["root"]))
+                  and trust.parse_validated_launcher(lp, render_hook_launcher) is not None
+              ))
     elif has_legacy_hook:
         checked.append("Hook 啟動器（.agora/hook.py）")
         outdated.append("Hook 啟動器（.agora/hook.py）")
     else:
         check("Hook 啟動器（.agora/hook.py）", False, lambda pl: False)
+    if codex_cmds or agy_cmds:
+        runner_path = trust.hook_runner_path()
+        runner_text = runner_path.read_text(encoding="utf-8") if runner_path.exists() else ""
+        check("使用者層 hook 啟動器（~/.agora/hook_runner.py）", runner_path.exists(),
+              lambda pl, text=runner_text: (
+                  _normalized(text) == _normalized(trust.render_hook_runner())
+                  and trust.is_trusted_core(pl["root"])
+              ))
     if agy_cmds:   # 指令權限是全域設定，不能用來判斷這個專案有沒有裝；裝過才比對是否缺了新的指令
         check("Antigravity 指令權限", True, lambda pl: not missing_agy_commands(pl["cmd"]))
     present = len(checked) - len(missing)
@@ -5701,6 +5868,12 @@ def cmd_install(ws: Workspace, args):
         changed.append(agents_md)
     elif old_section == "broken":
         done.append("⚠️ AGENTS.md 的 Agora 標記不完整，沒有修改；請手動移除 Agora 的內容與標記")
+
+    trust.register_core(root)
+    hook_runner = trust.hook_runner_path()
+    if write_if_changed(hook_runner, trust.render_hook_runner()):
+        changed.append(hook_runner)
+    done.append(f"使用者層 hook 啟動器 → {hook_runner}")
 
     hook_launcher = ws.root / HOOK_LAUNCHER_REL
     if write_if_changed(hook_launcher, render_hook_launcher(root)):
@@ -5822,7 +5995,12 @@ def check_advice(ws: Workspace) -> List[str]:
     current = ws.config().get("check")
     if not venv or (current and not legacy_default_check(current, venv)):
         return []
-    suggested, _ = default_check(ws.root)
+    try:
+        suggested, _ = default_check(ws.root)
+    except trust.TrustError:
+        return [
+            f"偵測到虛擬環境 {venv}；此工作區尚未信任，未自動偵測測試環境（請由使用者執行 agora trust 後再驗證）。"
+        ]
     if not suggested:
         return [f"偵測到虛擬環境 {venv}，但沒有 tests/ 或 pytest 設定；需要驗證時請在 .agora/config.json 設定 check。"]
     snippet = json.dumps({"check": suggested}, ensure_ascii=False)
@@ -5834,6 +6012,169 @@ def check_advice(ws: Workspace) -> List[str]:
                 f"{command_label(suggested)}。要固定下來，可在 .agora/config.json 加入：")
     return [head, f"    {snippet}",
             "build 不會自動偵測；專案需要建置步驟時，另外設定 \"build\"（接手方只能透過 agora build 執行它）。"]
+
+
+def cmd_trust(ws: Workspace, args):
+    """管理使用者層工作區信任清單（~/.agora/trusted_workspaces.json）"""
+    action = getattr(args, "trust_action", None)
+    if not action:
+        if getattr(args, "list_all", False):
+            action = "list"
+        elif getattr(args, "show", False):
+            action = "show"
+        elif getattr(args, "revoke", False):
+            action = "revoke"
+        else:
+            action = "grant"
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "list":
+        records = trust.list_records()
+        if as_json:
+            print(json.dumps({"store": str(trust.default_store_path()), "records": records}, ensure_ascii=False, indent=2))
+            return
+        if not records:
+            print(f"使用者信任清單目前沒有紀錄（{trust.default_store_path()}）。")
+            return
+        print(f"使用者信任清單（{trust.default_store_path()}）：")
+        for rec in records:
+            status = "已撤銷" if rec.get("revoked_at") else "已信任"
+            fp = str(rec.get("fingerprint") or "")[:12]
+            when = rec.get("revoked_at") or rec.get("approved_at") or ""
+            print(f"  - [{status}] {rec.get('workspace')}｜sha256:{fp}｜{when}")
+        return
+
+    if action == "show":
+        info = trust.inspect_workspace(ws.control_root)
+        if as_json:
+            out = {
+                "workspace": info["workspace"],
+                "trusted": info["trusted"],
+                "reason": info["reason"],
+                "message": info["message"],
+                "fingerprint": info["fingerprint"],
+                "payload": info["payload"],
+                "record": info["record"],
+                "config_exists": info["config_exists"],
+                "preview": trust.format_preview(ws.control_root, info),
+            }
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return
+        print(trust.format_preview(ws.control_root, info))
+        return
+
+    if action == "revoke":
+        guard_user_only("agora trust revoke", ws)
+        changed = trust.revoke(ws.control_root)
+        info = trust.inspect_workspace(ws.control_root)
+        if as_json:
+            print(json.dumps({"workspace": info["workspace"], "revoked": changed, "trusted": False},
+                             ensure_ascii=False, indent=2))
+            return
+        if changed:
+            print(f"已撤銷工作區信任：{info['workspace']}")
+        else:
+            print(f"工作區原本即未信任或已撤銷：{info['workspace']}")
+        return
+
+    guard_user_only("agora trust", ws)
+    info = trust.inspect_workspace(ws.control_root)
+    expected = info["fingerprint"]
+    if not expected:
+        sys.exit(info["message"])
+    if getattr(args, "yes", False):
+        expected = getattr(args, "fingerprint", None)
+        if not expected:
+            sys.exit("請先執行 agora trust 審閱設定，或以 agora trust show 取得審閱後的指紋。")
+    else:
+        print(trust.format_preview(ws.control_root, info))
+        if not trust.is_interactive_session(is_ai_or_dispatch=False):
+            sys.exit(
+                "請由使用者本人審閱以上完整設定後，在互動終端確認。"
+            )
+        try:
+            answer = input("\n確認信任以上設定並寫入使用者信任清單？[y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer not in ("y", "yes"):
+            sys.exit("未確認，未寫入信任清單。")
+
+    rec = trust.grant(ws.control_root, expected_fingerprint=expected)
+    if as_json:
+        print(json.dumps({"workspace": rec["workspace"], "trusted": True, "record": rec}, ensure_ascii=False, indent=2))
+        return
+    print(f"已將工作區加入使用者信任清單：{rec['workspace']}")
+    print(f"設定指紋（SHA-256）：{rec['fingerprint']}")
+    print(f"儲存位置：{trust.default_store_path()}")
+
+
+def cmd_doctor(ws: Workspace, args):
+    """檢查工作區 hook 啟動器、使用者層 runner 與信任狀態；--fix 可自動替換舊版或異常啟動器"""
+    fix = bool(getattr(args, "fix", False))
+    as_json = bool(getattr(args, "json", False))
+    if fix:
+        guard_nested()
+        cmd_install(ws, argparse.Namespace(status=False, json=False))
+        return
+
+    status = install_status(ws)
+    launcher_path = ws.root / HOOK_LAUNCHER_REL
+    validated_launcher = trust.parse_validated_launcher(launcher_path, render_hook_launcher) if launcher_path.exists() else None
+    codex_cmds = _hook_commands(ws.root / ".codex" / "hooks.json", lambda d: [
+        h.get("command", "") for g in ((d.get("hooks") or {}).get("UserPromptSubmit") or []) for h in g.get("hooks", [])])
+    agy_cmds = _hook_commands(ws.root / ".agents" / "hooks.json", lambda d: [
+        h.get("command", "") for h in ((d.get("agora-quota") or {}).get("PreInvocation") or [])])
+    agy_sub_cmds = _hook_commands(ws.root / ".agents" / "hooks.json", lambda d: [
+        h.get("command", "") for g in ((d.get("agora-subagents") or {}).get("PreToolUse") or [])
+        for h in g.get("hooks", [])])
+    legacy_hooks = [
+        c for c in (*codex_cmds, *agy_cmds, *agy_sub_cmds)
+        if _is_agora_hook_command(c) and not c.startswith((f"{CODEX_HOOK_CMD} ", f"{AGY_HOOK_CMD} "))
+    ]
+    runner_path = trust.hook_runner_path()
+    runner_ok = runner_path.is_file() and _normalized(runner_path.read_text(encoding="utf-8")) == _normalized(trust.render_hook_runner())
+    trust_info = trust.inspect_workspace(ws.control_root)
+    launcher_issue = None
+    if launcher_path.exists() and validated_launcher is None:
+        launcher_issue = ".agora/hook.py 內容不符合範本或 AGORA_ROOT 非可信來源"
+    issues = list(status.get("missing") or []) + list(status.get("outdated") or [])
+    if legacy_hooks and "legacy_hooks" not in issues:
+        issues.append(f"偵測到舊版直接執行工作區 hook.py 的設定（{len(legacy_hooks)} 筆）")
+    if launcher_issue and launcher_issue not in issues:
+        issues.append(launcher_issue)
+    if not runner_ok:
+        issues.append(f"使用者層 hook 啟動器缺失或非最新版（{runner_path}）")
+
+    report_data = {
+        "workspace": trust_info["workspace"],
+        "trusted": trust_info["trusted"],
+        "trust_reason": trust_info["reason"],
+        "install_state": status["state"],
+        "hook_runner": str(runner_path),
+        "hook_runner_ok": runner_ok,
+        "workspace_launcher_exists": launcher_path.exists(),
+        "workspace_launcher_valid": validated_launcher is not None,
+        "legacy_hook_commands": legacy_hooks,
+        "issues": issues,
+        "healthy": not issues,
+    }
+    if as_json:
+        print(json.dumps(report_data, ensure_ascii=False, indent=2))
+        return
+    print(f"工作區：{report_data['workspace']}（信任狀態：{'已信任' if report_data['trusted'] else report_data['trust_reason']}）")
+    print(f"安裝狀態：{status['state']}")
+    print(f"使用者層 runner（{runner_path}）：{'正常' if runner_ok else '缺失或需更新'}")
+    if launcher_path.exists():
+        print(f"工作區啟動器（{HOOK_LAUNCHER_REL}）：{'有效' if validated_launcher is not None else '無效／非可信來源'}")
+    if legacy_hooks:
+        print(f"⚠️ 偵測到 {len(legacy_hooks)} 筆舊版 hook 指令（執行 `agora doctor --fix` 或 `agora install` 替換）。")
+    if issues:
+        print("待修復項目：")
+        for item in issues:
+            print(f"  - {item}")
+        print("執行 `agora doctor --fix` 或 `agora install` 可更新 hook 啟動器（不會自動信任工作區）。")
+    else:
+        print("hook 啟動器與安裝設定皆為最新且安全。")
 
 
 INSTALL_LOG = Path(".agora") / "install.log"          # 工作區內、給人看的紀錄
@@ -6240,6 +6581,22 @@ def _main(argv):
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_install)
 
+    p = sub.add_parser("trust", help="管理使用者層工作區信任清單（~/.agora/trusted_workspaces.json；僅限使用者本人核准或撤銷）")
+    p.add_argument("trust_action", nargs="?", choices=("grant", "show", "list", "revoke"),
+                   help="動作：grant（預設，顯示設定全文並核准）、show（查看此工作區狀態）、list（列出全部紀錄）、revoke（撤銷信任）")
+    p.add_argument("--show", action="store_true", help="查看此工作區信任狀態與設定全文")
+    p.add_argument("--list", dest="list_all", action="store_true", help="列出使用者層信任清單全部紀錄")
+    p.add_argument("--revoke", action="store_true", help="撤銷此工作區信任")
+    p.add_argument("--yes", action="store_true", help="明確確認核准信任（仍限使用者本人執行，AI 禁止使用）")
+    p.add_argument("--fingerprint", help="搭配 --yes 核准剛審閱的設定指紋")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_trust)
+
+    p = sub.add_parser("doctor", help="檢查 hook 啟動器、使用者層 runner 與安裝健康狀態（--fix 可替換舊啟動器）")
+    p.add_argument("--fix", action="store_true", help="更新 ~/.agora/hook_runner.py 並替換舊版或異常的工作區 hook 啟動器")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_doctor)
+
     p = sub.add_parser("_work", help=argparse.SUPPRESS)
     p.add_argument("thread")
     p.add_argument("--dispatch-id")
@@ -6327,6 +6684,8 @@ def _main(argv):
         args.func(ws, args)
         if sys.stdout is not None:
             sys.stdout.flush()
+    except trust.TrustError as exc:
+        sys.exit(str(exc))
     except Exception as exc:
         record_report_event(
             ws.control_root,

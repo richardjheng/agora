@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agoralib import cli, config, parties, quota  # noqa: E402
+from agoralib import cli, config, parties, quota, trust  # noqa: E402
 
 
 def _git(root: Path, *args: str) -> str:
@@ -67,6 +67,7 @@ class TestPortableHooks(unittest.TestCase):
         out = io.StringIO()
         ctx_root = patch.object(cli, "AGORA_ROOT_DIR", agora_root) if agora_root else patch.object(cli, "AGORA_ROOT_DIR", cli.AGORA_ROOT_DIR)
         with patch.object(Path, "home", return_value=home), ctx_root, \
+                patch.object(cli, "INSTALL_WRITES", home / ".agora" / "install_writes.jsonl"), \
                 patch.object(parties, "_CMD", "agora"), patch("sys.stdout", out), patch.dict(os.environ):
             os.environ.pop(parties.NESTED_ENV, None)
             cli.cmd_install(ws, None)
@@ -126,9 +127,9 @@ class TestPortableHooks(unittest.TestCase):
                 self.assertNotIn('"', cmd)
                 self.assertNotIn("'", cmd)
                 parts = cmd.split(" ")
-                self.assertEqual(len(parts), 4, cmd)
-                self.assertEqual(parts[:2], ["python", "-c"])
-                self.assertIn(parts[3], ("agy-pre", "agy-tool"))
+                self.assertEqual(len(parts), 5, cmd)
+                self.assertEqual(parts[:3], ["python", "-I", "-c"])
+                self.assertIn(parts[4], ("agy-pre", "agy-tool"))
 
     def test_migrates_legacy_formats_and_install_status_detects_them(self):
         """舊格式（絕對路徑、8.3 短路徑、舊 legacy agora.py、舊版相對路徑）能被 install_status 判為 outdated 並遷移"""
@@ -293,6 +294,7 @@ class TestPortableHooks(unittest.TestCase):
             agora_home.mkdir(exist_ok=True)
             (agora_home / "refresh.lock").touch()
             config.update_parties(ws.root, disable=["claude"])
+            trust.grant(ws.root, store_path=agora_home / "trusted_workspaces.json")
 
             codex_cmd = json.loads((ws.root / ".codex" / "hooks.json").read_text(encoding="utf-8"))[
                 "hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]

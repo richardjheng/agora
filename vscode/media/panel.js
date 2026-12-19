@@ -342,6 +342,10 @@
     const children = [];
     if (!state.workspace) {
       children.push(el("p", { class: "muted" }, "請先開啟一個資料夾。"));
+    } else if (state.workspaceTrusted === false) {
+      children.push(el("div", { class: "notice" },
+        "此 VS Code 視窗處於受限模式（工作區尚未信任）。`.agora` 設定視同程式碼，未信任前已停用所有會執行設定指令或啟動背景任務的功能。",
+        el("button", { onclick: () => vscode.postMessage({ type: "manageTrust" }) }, "管理工作區信任")));
     } else if (!state.agoraFound) {
       children.push(el("div", { class: "notice" }, "找不到 Agora。請執行 pip install -e <Agora 資料夾>，或在設定中指定 agora.root。",
         el("button", { onclick: () => vscode.postMessage({ type: "settings" }) }, "開啟設定")));

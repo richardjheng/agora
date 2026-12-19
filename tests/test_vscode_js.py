@@ -116,7 +116,7 @@ let configValues = {};
 const vscodeMock = {
   workspace: {
     workspaceFolders: [{ uri: { scheme: "file", fsPath: ws } }],
-    getConfiguration: () => ({ get: (key) => configValues[key] }),
+    getConfiguration: () => ({ inspect: (key) => ({ globalValue: configValues[key] }) }),
   },
   Uri: { from: (x) => x },
 };

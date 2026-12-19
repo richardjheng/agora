@@ -15,10 +15,10 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agoralib import cli, config, consent, jobs, parties, prune, quota, quota_hook, report, sandbox, shares, snapshot  # noqa: E402
+from agoralib import cli, config, consent, jobs, parties, prune, quota, quota_hook, report, sandbox, shares, snapshot, trust  # noqa: E402
 from agoralib.parties import HUMAN, canonical  # noqa: E402
 
-# 測試不能動到使用者真正的「無法使用」標記（~/.agora/blocked.json）與回報／同意紀錄
+# 測試不能動到使用者真正的「無法使用」標記（~/.agora/blocked.json）與回報／同意／信任紀錄
 _TEST_HOME = Path(tempfile.mkdtemp())
 quota.BLOCKED_FILE = _TEST_HOME / "blocked.json"
 cli.INSTALL_WRITES = _TEST_HOME / "install_writes.jsonl"
@@ -35,6 +35,9 @@ for name in ("AGORA_WORKSPACE", cli.worktree.CONTROL_ENV, cli.worktree.WORK_ENV,
 
 
 def setUpModule():
+    home = patch.dict(os.environ, {"HOME": str(_TEST_HOME), "USERPROFILE": str(_TEST_HOME)})
+    home.start()
+    unittest.addModuleCleanup(home.stop)
     # These tests mock CLI/network boundaries and model an ordinary caller.
     # Sandbox behavior is exercised separately in test_sandbox.py.
     for patcher in (patch.object(sandbox, "network_restricted", return_value=False),
@@ -693,7 +696,10 @@ class TestSubagents(unittest.TestCase):
             seen.update(cmd=cmd, stdin=stdin_text, env=extra_env or {})
             return events or [], ""
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run), \
+                patch.object(quota, "find_claude", return_value="mock-claude"), \
+                patch.object(quota, "find_codex", return_value="mock-codex"), \
+                patch.object(parties, "find_agy", return_value="mock-agy"):
             try:
                 result = caller("問題", None, opts, False, Path(tmp), 60, Path(tmp))
             except parties.CallError:
@@ -779,7 +785,8 @@ class TestAntigravityMode(unittest.TestCase):
             seen["cmd"] = cmd
             return [{"event": "result", "result": {"status": "SUCCESS", "response": "ok", "conversation_id": "c1"}}], ""
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run), \
+                patch.object(parties, "find_agy", return_value="mock-agy"):
             parties.call_antigravity("hi", None, {}, work, Path(tmp), 60, Path(tmp))
         return seen["cmd"]
 
@@ -799,7 +806,8 @@ class TestAntigravityStreamInterrupted(unittest.TestCase):
         def fake_run(cmd, workspace, stdin_text, timeout, on_event=None, extra_env=None):
             return [{"event": "result", "result": {"conversation_id": "c1", **result}}], ""
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run), \
+                patch.object(parties, "find_agy", return_value="mock-agy"):
             return parties.call_antigravity("hi", "c1", {}, False, Path(tmp), 60, Path(tmp))
 
     def test_success_has_no_warning(self):
@@ -955,6 +963,7 @@ class TestTiers(unittest.TestCase):
             self.assertIn("已退出", str(ctx.exception.code))
 
     def assign(self, ws, **kw):
+        trust.grant(ws.root)
         args = {"thread": "t1", "sender": "claude", "to": None, "message": "做事", "file": None, "session": None,
                 "from_summary": False, "yes": False, "tier": None, "model": None, "effort": None, "subagents": None,
                 "trigger": None, "reason": "測試：使用者指定接手方" if kw.get("to") else None, **kw}
@@ -1051,6 +1060,8 @@ class TestTiers(unittest.TestCase):
             control = thread / "control.json"
             control.write_text('{"stop_requested": true}', encoding="utf-8")
             meta = {"commands": {"build": "frozen-build"}}
+            config.save(ws.root, {**ws.config(), "build": "frozen-build"})
+            trust.grant(ws.root)
             with patch.object(cli, "load_recovery_target", return_value=("d1", meta, relay, relay)), \
                     patch.object(cli, "verify_recovery_inactive"), patch.object(cli.worktree, "validate"), \
                     patch.object(cli, "party_usage", return_value=pct(80)), \
@@ -1077,6 +1088,7 @@ class TestTiers(unittest.TestCase):
                               "status": "starting", "worktree": str(ws.root)}
             cli.save_state(thread, state)
             (thread / "transcript.md").write_text("", encoding="utf-8")
+            trust.grant(ws.root)
             with patch.object(cli, "agora_cmd", return_value="agora"), \
                     patch.object(cli, "missing_agy_commands", side_effect=[("test",), ("check",)]) as permissions, \
                     patch.object(cli.worktree, "load", return_value=task), \
@@ -1119,6 +1131,7 @@ class TestTiers(unittest.TestCase):
             cli.save_state(thread, state)
             (thread / "transcript.md").write_text("", encoding="utf-8")
             config.update_parties(ws.root, models={"antigravity": "changed-mid-way"})   # 分派後才改專案設定
+            trust.grant(ws.root)
             seen = {}
 
             def agy(prompt, session_id, opts, work, workspace, timeout, scratch, live=None):
@@ -1269,6 +1282,7 @@ class TestTiers(unittest.TestCase):
             with patch.dict(cli.CALLERS, {"codex": codex}), patch.object(cli, "party_usage", return_value=pct(80)), \
                     patch.object(cli, "git_status", return_value=""), patch.object(quota, "refresh"), \
                     patch.object(cli, "MAX_WORK_ROUNDS", 2), patch("sys.stdout", io.StringIO()):
+                trust.grant(ws.root)
                 cli.cmd_work(ws, type("Args", (), {"thread": "t1"})())
             self.assertEqual(models_seen, [None, "gpt-6-astra"])   # 第二輪起明確使用第一輪回報的模型
             self.assertTrue(cli.load_state(thread)["relay"]["model_known"])
@@ -1370,6 +1384,7 @@ class TestRouting(unittest.TestCase):
     def test_prompt_hooks_inject_routing(self):
         with tempfile.TemporaryDirectory() as tmp:
             config.update_parties(Path(tmp), disable=["claude"])
+            trust.grant(Path(tmp))
             for mode in ("claude-prompt", "codex-prompt"):
                 ctx = self.run_hook(mode, {"prompt": "修這個 bug"}, tmp)["hookSpecificOutput"]["additionalContext"]
                 self.assertIn(routing_tag(), ctx, mode)
@@ -2502,6 +2517,7 @@ class TestBuildAndSandbox(unittest.TestCase):
     def test_run_configured_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
+            trust.grant(cwd)
             proc = cli.run_configured_command([sys.executable, "-c", "print('hello_world')"], cwd)
             self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "hello_world"))
             # 清單不經 shell：參數裡的 & 原樣傳給程式
@@ -2521,9 +2537,11 @@ class TestBuildAndSandbox(unittest.TestCase):
     def test_build_and_check_are_separate(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = cli.Workspace(Path(tmp))
+            trust.grant(ws.root)
             self.assertIn("未設定 build", str(self.run_cmd(cli.cmd_build, ws)[0]))
             config.save(ws.root, {"build": [sys.executable, "-c", "print('BUILD_OK')"],
                                   "check": [sys.executable, "-c", "print('CHECK_OK')"]})
+            trust.grant(ws.root)
             code, out = self.run_cmd(cli.cmd_build, ws)
             self.assertEqual(code, 0)
             self.assertIn("BUILD_OK", out)
@@ -2532,11 +2550,13 @@ class TestBuildAndSandbox(unittest.TestCase):
             self.assertIn("CHECK_OK", out)
             self.assertNotIn("BUILD_OK", out)
             config.save(ws.root, {"build": [sys.executable, "-c", "import sys; sys.exit(2)"]})
+            trust.grant(ws.root)
             self.assertEqual(self.run_cmd(cli.cmd_build, ws)[0], 1)
 
     def test_check_syntax_without_writing_pycache(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = cli.Workspace(Path(tmp))
+            trust.grant(ws.root)
             subprocess.run(["git", "init", "-q"], cwd=ws.root, check=True)
             (ws.root / "good.py").write_text("x = 1\n", encoding="utf-8")
             (ws.root / "bad.py").write_text("def f(:\n", encoding="utf-8")
@@ -2552,6 +2572,7 @@ class TestBuildAndSandbox(unittest.TestCase):
             flags = ("AGORA_INTEGRATION_CHECK", "AGORA_PROBE")
             script = f"import os; print('controller flags absent:', all(k not in os.environ for k in {flags!r}))"
             config.save(ws.root, {"check": [sys.executable, "-c", script]})
+            trust.grant(ws.root)
             with patch.dict(os.environ, dict.fromkeys(flags, "1")):
                 code, out = self.run_cmd(cli.cmd_check, ws)
             self.assertEqual(code, 0, out)
@@ -2561,6 +2582,7 @@ class TestBuildAndSandbox(unittest.TestCase):
         """沒設定 check：工作區有 .venv 就用它的 Python；有 pytest 設定且裝了 pytest 就跑 pytest，第一行印出指令與 Python"""
         with tempfile.TemporaryDirectory() as tmp:
             ws = cli.Workspace(Path(tmp))
+            trust.grant(ws.root)
             subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(ws.root / ".venv")], check=True,
                            capture_output=True, timeout=300)
             py = cli.project_python(ws.root)
@@ -2590,12 +2612,14 @@ class TestBuildAndSandbox(unittest.TestCase):
             self.assertIn("沒有安裝 pytest", first)
 
             config.save(ws.root, {"check": [sys.executable, "-c", "print(1)"]})   # 有設定時照設定
+            trust.grant(ws.root)
             first = self.run_cmd(cli.cmd_check, ws)[1].splitlines()[0]
             self.assertIn("來源：.agora/config.json", first)
 
     def test_install_suggests_venv_check(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = cli.Workspace(Path(tmp))
+            trust.grant(ws.root)
             venv = ws.root / ".venv" / ("Scripts/python.exe" if sys.platform.startswith("win") else "bin/python")
             venv.parent.mkdir(parents=True)
             venv.write_bytes(b"")
@@ -2605,13 +2629,16 @@ class TestBuildAndSandbox(unittest.TestCase):
             self.assertIn(json.dumps(str(venv), ensure_ascii=False)[1:-1], advice[1])
             # 舊版 install 寫入的預設 check（Agora 自己的 Python）要提醒改掉
             config.save(ws.root, {"check": [sys.executable, "-m", "unittest", "discover", "-s", "tests"]})
+            trust.grant(ws.root)
             self.assertIn("Agora 自己的 Python", cli.check_advice(ws)[0])
             config.save(ws.root, {"check": [str(venv), "-m", "pytest"]})
+            trust.grant(ws.root)
             self.assertEqual(cli.check_advice(ws), [])
 
     def test_check_without_tests_dir_skips_unittest(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = cli.Workspace(Path(tmp))
+            trust.grant(ws.root)
             code, out = self.run_cmd(cli.cmd_check, ws)
             self.assertEqual(code, 0)
             self.assertIn("略過測試", out)
@@ -2641,6 +2668,7 @@ class TestBuildAndSandbox(unittest.TestCase):
                     {"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}}], ""
 
         with patch("agoralib.parties._run", side_effect=fake_run), \
+                patch.object(quota, "find_codex", return_value="mock-codex"), \
                 patch("agoralib.quota.update_codex_snapshot_from_session"):
             parties.call_codex("prompt", None, opts, work, ws, 30, ws)
         cmd = called["cmd"]
@@ -2649,6 +2677,7 @@ class TestBuildAndSandbox(unittest.TestCase):
     def test_call_codex_sandbox_and_add_dirs(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
+            trust.grant(ws)
             (ws / "custom_dir").mkdir()
             opts = {"add_dirs": ["custom_dir", "missing_dir"]}
             self.assertEqual(self.codex_cmd(ws, opts, True), ("workspace-write", [str(ws / "custom_dir")]))
@@ -2682,10 +2711,11 @@ class TestBuildAndSandbox(unittest.TestCase):
             self.assertFalse(cli.guard_config(root, original, thread, "codex"))
 
     def test_worker_cannot_run_build_it_just_rewrote(self):
-        """接手方在同一輪內改了 build 再執行 agora build：仍執行這輪開始時的指令，結束後設定檔還原"""
+        """接手方在同一輪內改了 build 再執行 agora build：仍執行這輪開始時的指令，結束後設定檔還原（且指紋不符時拒絕）"""
         with tempfile.TemporaryDirectory() as tmp:
             ws = cli.Workspace(Path(tmp))
             config.save(ws.root, {"build": [sys.executable, "-c", "print('ORIGINAL_BUILD')"]})
+            trust.grant(ws.root)
             thread = ws.threads / "t1"
             thread.mkdir(parents=True)
             state = state_with(["claude", "codex"])
@@ -2699,16 +2729,20 @@ class TestBuildAndSandbox(unittest.TestCase):
                 data["build"] = [sys.executable, "-c", "print('EVIL_BUILD')"]
                 config.save(workspace, data)
                 out = io.StringIO()
-                with patch.dict(os.environ, opts["env"]), patch("sys.stdout", out), self.assertRaises(SystemExit):
-                    cli.cmd_build(cli.Workspace(workspace), argparse.Namespace())
-                seen["out"], seen["prompt"] = out.getvalue(), prompt
+                err_msg = ""
+                with patch.dict(os.environ, opts["env"]), patch("sys.stdout", out):
+                    try:
+                        cli.cmd_build(cli.Workspace(workspace), argparse.Namespace())
+                    except SystemExit as exc:
+                        err_msg = str(exc)
+                seen["out"], seen["err"], seen["prompt"] = out.getvalue(), err_msg, prompt
                 return "完成\n【工作完成】", "s1", "1s"
 
             with patch.dict(cli.CALLERS, {"codex": codex}), patch.object(cli, "party_usage", return_value=None), \
                     patch.object(cli, "git_status", return_value=""), patch("sys.stdout", io.StringIO()):
                 cli.cmd_work(ws, type("Args", (), {"thread": "t1"})())
-            self.assertIn("ORIGINAL_BUILD", seen["out"])
             self.assertNotIn("EVIL_BUILD", seen["out"])
+            self.assertIn("工作區未信任", seen["err"])
             self.assertIn("agora build", seen["prompt"].replace(cli.agora_cmd(), "agora"))
             self.assertEqual(config.load(ws.root)["build"], [sys.executable, "-c", "print('ORIGINAL_BUILD')"])
             self.assertIn("已還原", (thread / "transcript.md").read_text(encoding="utf-8"))
@@ -2741,7 +2775,8 @@ class TestBuildAndSandbox(unittest.TestCase):
             seen["cmd"] = cmd
             return [{"type": "result", "result": "ok", "session_id": "s"}], ""
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run), \
+                patch.object(quota, "find_claude", return_value="mock-claude"):
             parties.call_claude("做事", None, {}, True, Path(tmp), 60, Path(tmp))
         denied = seen["cmd"][seen["cmd"].index("--disallowedTools"):]
         for rule in ("Edit(./.claude/**)", "Edit(./.agents/**)", "Edit(./.git/**)"):
@@ -2781,6 +2816,7 @@ class TestBuildAndSandbox(unittest.TestCase):
                     patch.object(cli, "git_status", return_value=""), patch.object(quota, "refresh"), \
                     patch.object(cli, "sleep_until", lambda t, ts: sleeps.append(ts) or True), \
                     patch.object(cli, "MAX_WORK_ROUNDS", 2), patch("sys.stdout", io.StringIO()):
+                trust.grant(ws.root)
                 cli.cmd_work(ws, type("Args", (), {"thread": "t1"})())
             return cli.load_state(thread)["relay"], sleeps
 
@@ -2935,9 +2971,11 @@ class TestBuildAndSandbox(unittest.TestCase):
             (thread / "transcript.md").write_text("", encoding="utf-8")
             (thread / "progress.md").write_text("# 工作進度\n", encoding="utf-8")
             with patch.object(parties, "_run", fake_run), patch.object(cli, "party_usage", return_value=None), \
+                    patch.object(parties, "find_agy", return_value="mock-agy"), \
                     patch.object(cli, "missing_agy_commands", return_value=()), \
                     patch.object(cli, "git_status", return_value=""), patch("sys.stdout", io.StringIO()), \
                     patch("sys.stderr", io.StringIO()):
+                trust.grant(ws.root)
                 cli.cmd_work(ws, type("Args", (), {"thread": "t1"})())
             relay = cli.load_state(thread)["relay"]
             self.assertEqual(len(prompts), 3)
@@ -3287,6 +3325,7 @@ class TestContextLimitAndAbsences(unittest.TestCase):
                     patch.object(cli, "call_party", side_effect=fake_call_party), \
                     patch.object(cli.shares, "record_call", return_value={}), \
                     patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                trust.grant(ws.root)
                 cli.cmd_work(ws, args)
 
             self.assertEqual(len(calls), 1)

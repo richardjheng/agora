@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agoralib import baseline, checkqueue, checksummary, cli, completions, config, worktree  # noqa: E402
+from agoralib import baseline, checkqueue, checksummary, cli, completions, config, trust, worktree  # noqa: E402
 
 try:
     from . import test_worktree as fixtures
@@ -475,6 +475,10 @@ class TestIsolationFinalizeTranscriptAndResume(unittest.TestCase):
             commands={"build": None, "check": ["python", "-m", "unittest", "discover", "-s", "tests"]},
         )
         worktree.save(meta)
+        cfg = config.load(self.root)
+        cfg["check"] = meta["commands"]["check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         self.modify(meta)
         self.message(meta)
         return meta
@@ -544,6 +548,10 @@ class TestIsolationFinalizeTranscriptAndResume(unittest.TestCase):
             "check": ["python", "-c", "import runpy,sys;sys.argv=['ops/run_tests.py'];runpy.run_path('ops/run_tests.py',run_name='__main__')"],
         }
         worktree.save(meta)
+        cfg = config.load(self.root)
+        cfg["check"] = meta["commands"]["check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         cli.save_state(self.thread, {
             "topic": "work-check-fail",
             "parties": {"claude": {"session_id": None, "seen": 0, "model": None},
@@ -597,6 +605,7 @@ class TestIsolationFinalizeTranscriptAndResume(unittest.TestCase):
             "parties": {"claude": {"enabled": True, "share": 0}, "codex": {"enabled": True, "share": 10}},
             "check": [sys.executable, "-c", "pass"],
         })
+        trust.grant(self.root)
         ws = cli.Workspace(self.root)
 
         def make_paused_dispatch(did, frozen_cf):
@@ -641,6 +650,7 @@ class TestIsolationFinalizeTranscriptAndResume(unittest.TestCase):
         cfg = config.load(self.root)
         cfg["check_framework"] = cf_no_target
         config.save(self.root, cfg)
+        trust.grant(self.root)
         do_resume("rcf1")
         saved1 = json.loads(Path(meta1["manifest"]).read_text(encoding="utf-8"))
         self.assertEqual(saved1["commands"]["check_framework"], cf_no_target)
@@ -651,15 +661,18 @@ class TestIsolationFinalizeTranscriptAndResume(unittest.TestCase):
         cf_with_target = {"output": "unittest", "rerun": ["ops/run_tests.py", "{ids}"], "target_format": "module"}
         cfg["check_framework"] = cf_with_target
         config.save(self.root, cfg)
+        trust.grant(self.root)
         do_resume("rcf2")
         saved2 = json.loads(Path(meta2["manifest"]).read_text(encoding="utf-8"))
         self.assertEqual(saved2["commands"]["check_framework"], cf_with_target)
 
-        # Case 3: Frozen already has COMPLETE check_framework -> keeps original value!
+        # An incompatible complete framework stays frozen and the resume cannot start.
         meta3 = make_paused_dispatch("rcf3", cf_with_target)
         cfg["check_framework"] = {"output": "pytest", "rerun": ["ops/run_tests.py", "{ids}"], "target_format": "path"}
         config.save(self.root, cfg)
-        do_resume("rcf3")
+        trust.grant(self.root)
+        with self.assertRaisesRegex(SystemExit, "凍結的 check_framework"):
+            do_resume("rcf3")
         saved3 = json.loads(Path(meta3["manifest"]).read_text(encoding="utf-8"))
         self.assertEqual(saved3["commands"]["check_framework"], cf_with_target)
 

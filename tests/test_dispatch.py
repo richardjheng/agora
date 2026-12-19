@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
-from agoralib import checkqueue, cli, completions, config, parties, quota, quota_hook, routing, shares, worktree
+from agoralib import checkqueue, cli, completions, config, parties, quota, quota_hook, routing, shares, trust, worktree
 
 
 def make_thread(root, name):
@@ -77,7 +77,13 @@ class TestDispatch(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self._trust_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._trust_tmp.cleanup)
+        trust_env = patch.dict(os.environ, {"HOME": self._trust_tmp.name, "USERPROFILE": self._trust_tmp.name})
+        trust_env.start()
+        self.addCleanup(trust_env.stop)
         config.update_parties(self.root, shares={"claude": "0", "antigravity": "5", "codex": "10"})
+        trust.grant(self.root)
 
     def make(self, name="t1"):
         return make_thread(self.root, name)
@@ -406,8 +412,8 @@ class TestDispatch(unittest.TestCase):
         ws, thread = self.make("codex-isolated")
         assign(ws, args_for("codex-isolated", to="codex", reason="驗證隔離 add-dir"))
         relay = cli.load_state(thread)["relay"]
-        wt = self.root / "wt-isolated"
-        wt.mkdir()
+        wt = self.root / ".agora" / "worktrees" / relay["dispatch_id"]
+        wt.mkdir(parents=True)
         task = {
             "dispatch_id": relay["dispatch_id"],
             "control_root": str(self.root),

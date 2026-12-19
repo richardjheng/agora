@@ -44,3 +44,4 @@ description: 額度快用完時把工作交接給還有額度的 AI（Antigravit
 - 接手方的界線寫在 `D:/github/agora/agoralib/cli.py` 的 WORK_PREAMBLE：在獨立 worktree 內只改工作單範圍、不自行 commit/push/merge、不碰 .env、不做影響外部系統的動作；完成後由 Agora 代做 commit。
 - 狀態 `failed`：讀 `.agora/threads/<thread>/worker.log` 找原因，主動回報使用者。
 - 不要用 relay 處理實盤交易或任何不可逆的操作。
+- 若交接或收尾因工作區未信任被拒，不要代為執行 `agora trust`，請提示使用者本人執行 `agora trust` 確認後再繼續。

@@ -15,7 +15,14 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agoralib import checkqueue, cli, config, jobs, parties, targeted, worktree  # noqa: E402
+from agoralib import checkqueue, cli, config, jobs, parties, targeted, trust, worktree  # noqa: E402
+
+def setUpModule():
+    home = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(home.cleanup)
+    env = patch.dict(os.environ, {"HOME": home.name, "USERPROFILE": home.name})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 def _git(root: Path, *args: str) -> str:
@@ -65,6 +72,10 @@ def _make_isolated_dispatch(root: Path, dispatch_id: str = "disp-test-1"):
     meta = worktree.prepare(root, dispatch_id, ["**"], thread, worker="antigravity", title="targeted")
     meta["commands"] = {"build": None, "check": [sys.executable, "-m", "unittest", "discover", "-s", "tests"]}
     worktree.save(meta)
+    cfg = config.load(root)
+    cfg["check"] = meta["commands"]["check"]
+    config.save(root, cfg)
+    trust.grant(root)
     return thread, meta
 
 
@@ -351,6 +362,12 @@ class TestIsolatedWorkflowAndSlots(unittest.TestCase):
             wt = Path(meta["worktree"])
             targeted.targets_file_path(meta).write_text("tests/missing.py\n", encoding="utf-8")
             for check in (["python", "-c", "pass"], meta["commands"]["check"]):
+                cfg = config.load(root)
+                cfg["check"] = check
+                config.save(root, cfg)
+                meta["commands"]["check"] = check
+                worktree.save(meta)
+                trust.grant(root)
                 with self.subTest(check=check), \
                         patch.dict(os.environ, worktree.environment(meta)), \
                         patch.dict(os.environ, {parties.LOCKED_ENV: json.dumps({"check": check})}), \
@@ -515,12 +532,14 @@ class TestPermissionsAndPrompts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
             ws = cli.Workspace(Path(tmp))
             with patch.dict(os.environ, {parties.NESTED_ENV: ""}), \
-                    patch.object(Path, "home", return_value=Path(home)), patch("sys.stdout", io.StringIO()):
+                    patch.object(Path, "home", return_value=Path(home)), \
+                    patch.object(cli, "INSTALL_WRITES", Path(home) / "install_writes.jsonl"), \
+                    patch("sys.stdout", io.StringIO()):
                 cli.cmd_install(ws, None)
                 settings_path = Path(home) / ".gemini" / "antigravity-cli" / "settings.json"
                 data = json.loads(settings_path.read_text(encoding="utf-8"))
                 allow = data["permissions"]["allow"]
-                plan = cli.install_plan()
+                plan = cli.install_plan(ws.root)
                 expected_rule = f"command({plan['cmd']} test)"
                 self.assertIn(expected_rule, allow)
                 self.assertEqual(cli.install_status(ws)["state"], "installed")
@@ -540,6 +559,7 @@ class TestPermissionsAndPrompts(unittest.TestCase):
             return [{"type": "result", "result": "ok", "session_id": "s"}], ""
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(parties, "_run", fake_run), \
+                patch.object(parties.quota, "find_claude", return_value="mock-claude"), \
                 patch.object(parties.sandbox, "require_network"):
             parties.call_claude("做事", None, {}, True, Path(tmp), 60, Path(tmp))
         self.assertIn(f"Bash({parties.agora_cmd()} test*)", seen["cmd"])
@@ -558,6 +578,7 @@ class TestPermissionsAndPrompts(unittest.TestCase):
                         {"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}], ""
 
             with patch.object(parties, "_run", fake_run_codex), \
+                    patch.object(parties.quota, "find_codex", return_value="mock-codex"), \
                     patch.object(parties.sandbox, "require_network"), \
                     patch.object(parties.quota, "update_codex_snapshot_from_session"):
                 parties.call_codex(
@@ -677,6 +698,12 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
     def _run_work_once(self, root, thread, meta, *, worker="codex", reply="完成\n【工作完成】",
                        missing_agy_cmds=(), resume_count=0, resume_added_paths=(), prompts=None):
         ws = cli.Workspace(root)
+        cfg = config.load(root)
+        for key in ("build", "check", "test", "check_framework"):
+            if key in (meta.get("commands") or {}):
+                cfg[key] = meta["commands"][key]
+        config.save(root, cfg)
+        trust.grant(root)
         did = meta["dispatch_id"]
         python = worktree.python_path(Path(meta["worktree"]))
         python.parent.mkdir(parents=True, exist_ok=True)

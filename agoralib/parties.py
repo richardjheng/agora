@@ -1094,9 +1094,16 @@ def _format_agy_tokens(stats_data: dict, raw_usage: dict) -> str:
     return "本輪 token 未知"
 
 
+def _require_privilege_trust(workspace: Path) -> None:
+    from agoralib import trust
+    trust.ensure_trusted(trust.control_root_for(workspace), interactive=False)
+
+
 def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: bool, workspace: Path,
                      timeout: int, scratch: Path, live: Optional[Live] = None) -> Tuple[str, str, str]:
     sandbox.require_network()
+    if (opts.get("add_dirs") or []) or (work and opts.get("subagents") is True):
+        _require_privilege_trust(workspace)
     stats = _CallStats(opts, "antigravity", resumed=bool(session_id))
     if session_id:
         stats.data["session_id"] = session_id
@@ -1216,6 +1223,8 @@ def claude_event(live: Live, e: dict):
 def call_claude(prompt: str, session_id: Optional[str], opts: dict, work: bool, workspace: Path,
                 timeout: int, scratch: Path, live: Optional[Live] = None) -> Tuple[str, str, str]:
     sandbox.require_network()
+    if work and opts.get("subagents") is True:
+        _require_privilege_trust(workspace)
     stats = _CallStats(opts, "claude", resumed=bool(session_id))
     if session_id:
         stats.data["session_id"] = session_id
@@ -1299,6 +1308,10 @@ def call_codex(prompt: str, session_id: Optional[str], opts: dict, work: bool, w
         stats.data["session_id"] = session_id
     # 討論與總結一律唯讀；工作模式預設只能寫工作區（Codex 沙箱），可由專案設定改為其他模式
     sandbox_mode = (opts.get("sandbox") or "workspace-write") if work else "read-only"
+    if ((work and sandbox_mode not in ("workspace-write", "read-only"))
+            or (work and sandbox_mode == "workspace-write" and (opts.get("add_dirs") or []))
+            or (work and opts.get("subagents") is True)):
+        _require_privilege_trust(workspace)
     try:
         codex_exe = quota.find_codex(workspace=workspace)
     except FileNotFoundError as exc:

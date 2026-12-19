@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from agoralib import __version__, baseline, checkqueue, commitdoc, completions, config, executables, jobs, parties, quota, shares, worktree
+from agoralib import __version__, baseline, checkqueue, commitdoc, completions, config, executables, jobs, parties, quota, shares, trust, worktree
 _check_summary = commitdoc.check_summary
 
 FAILED_TESTS_PREVIEW_LIMIT = 20
@@ -793,6 +793,10 @@ def run_main_check(
     priority: Optional[str] = None,
 ) -> dict:
     """Run `agora check` once in the main workspace as post-merge integration verification."""
+    try:
+        approval = trust.ensure_trusted(root)
+    except trust.TrustError as exc:
+        raise MergePreflightError(str(exc)) from exc
     target_dir = Path(record_dir) if record_dir is not None else (root / ".agora" / "integration-checks")
     target_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -814,6 +818,10 @@ def run_main_check(
         })
     env[checkqueue.INTEGRATION_CONTEXT_ENV] = json.dumps(context)
     command = [python, str(parties.AGORA_ROOT / "agora.py"), "--workspace", str(root), "check"]
+    try:
+        trust.ensure_trusted(root, expected_fingerprint=approval["fingerprint"])
+    except trust.TrustError as exc:
+        raise MergePreflightError(str(exc)) from exc
     outer_start = time.monotonic()
     proc = subprocess.run(
         command,
@@ -1032,6 +1040,14 @@ def merge_dispatch(
         raise MergePreflightError("agora merge 必須在主工作區執行，不能在分派 worktree 內執行")
     root = ws.control_root.resolve()
 
+    try:
+        trust.ensure_trusted(
+            root,
+            interactive=trust.is_interactive_session(is_ai_or_dispatch=cli.is_agora_or_dispatch_env(ws)),
+        )
+    except trust.TrustError as exc:
+        raise MergePreflightError(str(exc)) from exc
+
     batch_pending = False
     priority_note = None
     effective_priority = "normal"
@@ -1057,6 +1073,10 @@ def merge_dispatch(
                 raise MergeError(
                     f"此分派尚未完成驗證與提交（commit_status={meta.get('commit_status') or '未提交'}），不可合併"
                 )
+            try:
+                trust.ensure_trusted(root, interactive=False)
+            except trust.TrustError as exc:
+                raise MergePreflightError(str(exc)) from exc
             try:
                 worktree.validate_branch_ownership(meta)
             except worktree.WorktreeError as exc:

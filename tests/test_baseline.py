@@ -11,7 +11,7 @@ import venv
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import baseline, checkqueue, cli, completions, worktree
+from agoralib import baseline, checkqueue, cli, completions, config, trust, worktree
 
 # Optional existing dependency directory for offline integration testing.
 PYTEST_SITE = os.environ.get("AGORA_TEST_PYTEST_SITE", "")
@@ -146,6 +146,10 @@ class BaselineTests(unittest.TestCase):
         meta.update(environment_status="ready", commands={"check": ["python", "-m", framework,
                     *(["discover", "-s", "tests"] if framework == "unittest" else ["-q"])]})
         worktree.save(meta)
+        cfg = config.load(self.root)
+        cfg["check"] = meta["commands"]["check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         self.modify(meta)
         self.message(meta)
         return meta
@@ -302,6 +306,10 @@ class BaselineTests(unittest.TestCase):
         self.assertNotEqual(original, meta["baseline_comparison"]["cache_key"])
         original = meta["baseline_comparison"]["cache_key"]
         meta["commands"]["check"].append("-v")
+        cfg = config.load(self.root)
+        cfg["check"] = meta["commands"]["check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         self.fail(meta)
         self.assertNotEqual(original, meta["baseline_comparison"]["cache_key"])
         original = meta["baseline_comparison"]["cache_key"]
@@ -333,6 +341,10 @@ class BaselineTests(unittest.TestCase):
         meta = self.prepare()
         self.fail(meta)
         meta["commands"]["check"].append("-v")
+        cfg = config.load(self.root)
+        cfg["check"] = meta["commands"]["check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         error = self.fail(meta, accept_preexisting=True, reason="review of earlier command")
         self.assertIn("凍結指令或失敗 ID 集合改變", error)
         self.assertNotIn("preexisting_approval", meta)

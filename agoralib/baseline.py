@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agoralib import checkqueue, checksummary, completions, config, quota, worktree
+from agoralib import checkqueue, checksummary, completions, config, quota, trust, worktree
 from agoralib.worktree import RECORD_ENV
 
 LABELS = {"new": "新失敗", "preexisting": "既有失敗", "flaky": "不穩定", "unknown": "無法比對"}
@@ -453,7 +453,13 @@ def compare(meta, result, can_continue=lambda: True):
                                                thread=meta.get("thread"), dispatch_id=meta["dispatch_id"],
                                                priority=priority)
         # The original check has exited and released its slot. No nested slot.
-        with verification.acquire(label=meta["dispatch_id"] + " baseline", stop_check=lambda: not can_continue()):
+        approval = trust.ensure_trusted(root, frozen_commands=commands)
+
+        def trust_check():
+            return trust.ensure_trusted(root, frozen_commands=commands, expected_fingerprint=approval["fingerprint"])
+
+        with verification.acquire(label=meta["dispatch_id"] + " baseline", stop_check=lambda: not can_continue(),
+                                  trust_check=trust_check):
             try:
                 with completions.report_lock(cache_home, wait=300, stop_check=verification.interrupted):
                     cache_path = cache_home / "result.json"
@@ -464,6 +470,9 @@ def compare(meta, result, can_continue=lambda: True):
                         base = root / ".agora" / "worktrees" / ("base-" + meta["base_sha"][:12] + "-" + uuid.uuid4().hex[:12])
                         worktree.git(root, "worktree", "add", "--detach", str(base), meta["base_sha"])
                         comparison["base_worktree"] = str(base)
+                        current_trust = trust_check()
+                        if selected.get("custom"):
+                            trust.verify_framework_script(current_trust, base)
                         comparison["base"] = rerun(meta, base, selected, ids, directory, "base", can_continue,
                                                    verification=verification)
                         # Tests that rewrite tracked base sources cannot establish a baseline.
@@ -471,6 +480,9 @@ def compare(meta, result, can_continue=lambda: True):
                             raise ValueError("基準重跑改動了起點來源")
                         if all(item["state"] in ("passed", "failed") for item in comparison["base"].values()):
                             completions.atomic_write(cache_path, {"key": key, "base": comparison["base"]})
+                current_trust = trust_check()
+                if selected.get("custom"):
+                    trust.verify_framework_script(current_trust, target)
                 comparison["dispatch"] = rerun(meta, target, selected, ids, directory, "dispatch", can_continue,
                                                verification=verification)
                 verification.finish(passed=all(item["state"] in ("passed", "failed")
@@ -488,7 +500,7 @@ def compare(meta, result, can_continue=lambda: True):
                 "flaky" if task_state == "passed" else
                 "unknown" if task_state != "failed" or base_state not in ("passed", "failed") else
                 "new" if base_state == "passed" else "preexisting")
-    except (OSError, ValueError, KeyError, TypeError, worktree.WorktreeError, checkqueue.CheckStopped, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, worktree.WorktreeError, trust.TrustError, checkqueue.CheckStopped, subprocess.SubprocessError) as exc:
         comparison["error"] = (verification.note() if verification else "") or str(exc)
         comparison["classifications"] = {test: "unknown" for test in ids or ["<unparsed>"]}
         if isinstance(exc, _ParseCrashError) and exc.report_draft:

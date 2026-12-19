@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, mock_open, patch
 
-from agoralib import checkqueue, cli, config, worktree
+from agoralib import checkqueue, cli, config, trust, worktree
 
 try:
     from . import waiting
@@ -188,14 +188,16 @@ class TestCheckQueueUnit(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
     def test_timeout_escalates_for_process_ignoring_sigterm(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as store_dir:
             root = Path(tmp)
-            verification = checkqueue.Verification(root, root, "check", 1)
-            command = [sys.executable, "-c", "import signal, time; "
-                       "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
-            with patch.object(cli.jobs, "CHECK_TERMINATION_GRACE", 0.1), verification.acquire(label="sigkill"):
-                proc = cli.run_configured_command(command, root, verification=verification)
-                verification.finish()
+            with patch.dict(os.environ, {"HOME": store_dir, "USERPROFILE": store_dir}):
+                trust.grant(root)
+                verification = checkqueue.Verification(root, root, "check", 1)
+                command = [sys.executable, "-c", "import signal, time; "
+                           "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+                with patch.object(cli.jobs, "CHECK_TERMINATION_GRACE", 0.1), verification.acquire(label="sigkill"):
+                    proc = cli.run_configured_command(command, root, verification=verification)
+                    verification.finish()
             self.assertEqual(proc.returncode, -signal.SIGKILL)
             self.assertEqual(verification.result()["status"], "timeout")
 
@@ -238,15 +240,16 @@ class TestCheckQueueUnit(unittest.TestCase):
             self.assertIn("不要中斷", text, rel)
 
     def test_cmd_check_permission_error_reports_clear_message_and_nonzero_exit(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as store_dir:
             root = Path(tmp).resolve()
             config.save(root, {"check": [sys.executable, "-c", "pass"]})
             slots = checkqueue.slots_dir(root)
             buf = io.StringIO()
-            with patch.dict(os.environ, {}, clear=False), \
+            with patch.dict(os.environ, {"HOME": store_dir, "USERPROFILE": store_dir}), \
                     patch("sys.stdout", buf), patch("sys.stderr", buf), \
                     patch.object(checkqueue, "_queue_lock",
                                  side_effect=PermissionError(13, "Permission denied", str(slots / "queue.lock"))):
+                trust.grant(root)
                 os.environ.pop(worktree.MANIFEST_ENV, None)
                 os.environ.pop(worktree.CONTROL_ENV, None)
                 os.environ.pop(worktree.WORK_ENV, None)
@@ -412,6 +415,9 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
+        self._trust_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._trust_tmp.cleanup)
+        os.environ.update(HOME=self._trust_tmp.name, USERPROFILE=self._trust_tmp.name)
         worktree.git(self.root, "init", "-b", "main")
         worktree.git(self.root, "config", "user.email", "test@localhost")
         worktree.git(self.root, "config", "user.name", "Test")
@@ -424,6 +430,7 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         (self.thread / "control.json").write_text(json.dumps({"stop_requested": False}), encoding="utf-8")
         cli.save_state(self.thread, {"topic": "queue-test", "parties": {}, "messages": []})
         (self.thread / "transcript.md").write_text("", encoding="utf-8")
+        trust.grant(self.root)
         self.ctx = multiprocessing.get_context("spawn")
         self.procs = []
 
@@ -439,6 +446,10 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         meta["environment_status"] = "ready"
         meta["commands"] = {"check": [sys.executable, "-c", "import app; assert app.VALUE == 1"]}
         worktree.save(meta)
+        cfg = config.load(self.root)
+        cfg["check"] = meta["commands"]["check"]
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         return meta
 
     def test_run_task_check_does_not_deadlock_and_uses_control_root_slots(self):
@@ -482,7 +493,8 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
                             "check": [sys._base_executable, "-c", script, sys._base_executable, child_pid.name]}
         worktree.save(meta)
         # The live config is deliberately different from the dispatch manifest.
-        config.save(self.root, {"check_timeout_seconds": 0})
+        config.save(self.root, {"check_timeout_seconds": 0, "check": meta["commands"]["check"]})
+        trust.grant(self.root)
         result = cli.run_task_check(meta)
         self.assertEqual(result["status"], "timeout", result)
         self.assertEqual(result["timeout_seconds"], 4)
@@ -510,6 +522,8 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         meta["commands"] = {"check_timeout_seconds": 0,
                             "check": [sys._base_executable, "-c", script, ready.name]}
         worktree.save(meta)
+        config.save(self.root, {"check": meta["commands"]["check"]})
+        trust.grant(self.root)
         worker, output = self._start_check(meta, "running-check")
         try:
             waiting.wait_until(ready.is_file, process=worker)
@@ -528,6 +542,8 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         self.assertIn("手動驗證｜驗證被主持方中止", stdout.getvalue())
         meta["commands"]["check"] = [sys._base_executable, "-c", "pass"]
         worktree.save(meta)
+        config.save(self.root, {"check": meta["commands"]["check"]})
+        trust.grant(self.root)
         self.assertEqual(cli.run_task_check(meta)["status"], "passed")
 
     def test_recall_queued_check_exits_before_slot_is_available(self):
@@ -553,6 +569,8 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         meta["commands"]["check_timeout_seconds"] = limit
         meta["commands"]["check"] = [sys._base_executable, "-c", "pass"]
         worktree.save(meta)
+        config.save(self.root, {"check": meta["commands"]["check"]})
+        trust.grant(self.root)
         with checkqueue.acquire_slot(self.root, output=lambda _: None):
             worker, output = self._start_check(meta, "queued-time")
             waiting.wait_until(lambda: any(checkqueue.slots_dir(self.root).glob("wait-*.json")), process=worker)
@@ -615,6 +633,7 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
             encoding="utf-8",
         )
         config.save(self.root, {"check": [str(worktree.python_path(target)), "-m", "pytest"]})
+        trust.grant(self.root)
         with patch.dict(os.environ, {"PYTEST_ADDOPTS": '-k "some tests"'}), patch.object(Path, "cwd", return_value=target):
             with self.assertRaises(SystemExit) as done:
                 cli.cmd_check(cli.Workspace(cli.resolve_workspace(None)), argparse.Namespace(task=None))

@@ -13,7 +13,7 @@ import venv
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import baseline, checkqueue, checksummary, cli, completions, config, consent, merge, report, worktree
+from agoralib import baseline, checkqueue, checksummary, cli, completions, config, consent, merge, report, trust, worktree
 
 try:
     from . import test_worktree as fixtures
@@ -87,6 +87,11 @@ class TestCheckAbortAndTimeoutStates(unittest.TestCase):
             "check_timeout_seconds": timeout_seconds,
         }
         worktree.save(meta)
+        cfg = config.load(self.root)
+        cfg["check"] = meta["commands"]["check"]
+        cfg["check_timeout_seconds"] = timeout_seconds
+        config.save(self.root, cfg)
+        trust.grant(self.root)
         self.modify(meta)
         self.message(meta)
         (self.thread / "control.json").write_text(json.dumps({"stop_requested": False}), encoding="utf-8")
@@ -241,6 +246,7 @@ class TestCheckAbortAndTimeoutStates(unittest.TestCase):
             "parties": {"claude": {"enabled": True, "share": 0}, "codex": {"enabled": True, "share": 10}},
             "check": [sys.executable, "-c", "pass"],
         })
+        trust.grant(self.root)
         ws = cli.Workspace(self.root)
         for status in ("check_aborted", "check_timeout"):
             did = f"res_{status}"
@@ -301,6 +307,7 @@ class TestCheckAbortAndTimeoutStates(unittest.TestCase):
             "parties": {"claude": {"enabled": True, "share": 0}, "codex": {"enabled": True, "share": 10}},
             "check": [sys._base_executable, "-c", "pass"],
         })
+        trust.grant(self.root)
         meta = self._prepare_dispatch(dispatch_id="merge_abort_id")
         worktree.finalize(meta, lambda m: {"exit_code": 0, "output_tail": "OK"})
         self._seed_relay(meta, status="done")
@@ -342,6 +349,9 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
+        self._trust_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._trust_tmp.cleanup)
+        os.environ.update(HOME=self._trust_tmp.name, USERPROFILE=self._trust_tmp.name)
         self.flags = self.root / "flags"
         self.flags.mkdir()
         self.ctx = multiprocessing.get_context("spawn")
@@ -573,6 +583,8 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
         meta["commands"] = {"check": ["python", "-m", "unittest", "discover", "-s", "tests"]}
         meta["check_priority"] = {"level": "urgent", "reason": "盤中熱修", "by": "claude", "time": "2026-12-04 21:00:00"}
         worktree.save(meta)
+        config.save(self.root, {"check": meta["commands"]["check"]})
+        trust.grant(self.root)
         (Path(meta["worktree"]) / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
         self.message(meta)
 
@@ -601,6 +613,7 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
                          allowed_paths=meta["allowed_paths"],
                          **{k: meta.get(k) for k in worktree.FIELDS})
         config.save(self.root, {"check": [sys._base_executable, "-c", "pass"]})
+        trust.grant(self.root)
         ws = cli.Workspace(self.root)
 
         captured_merge_priorities = []
@@ -629,6 +642,7 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
             "parties": {"claude": {"enabled": True, "share": 0}, "codex": {"enabled": True, "share": 10}},
             "check": [sys._base_executable, "-c", "pass"],
         })
+        trust.grant(self.root)
         t1 = self.root / ".agora" / "threads" / "t1"
         t1.mkdir(parents=True)
         cli.save_state(t1, {"topic": "cli-prio", "parties": {}, "messages": []})

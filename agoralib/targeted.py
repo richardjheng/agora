@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from agoralib import baseline, checkqueue, config, jobs, quota, worktree
+from agoralib import baseline, checkqueue, config, jobs, quota, trust, worktree
 from agoralib.atomicfile import atomic_write_text
 
 TARGETS_FILENAME = "test-targets.txt"
@@ -698,6 +698,11 @@ def run_targeted_tests(
     if task is None:
         sys.exit("agora test 只能在隔離分派中使用，請改用 agora check。")
 
+    try:
+        approval = trust.ensure_trusted(ws.control_root, frozen_commands=task.get("commands"))
+    except trust.TrustError as exc:
+        sys.exit(str(exc))
+
     worktree_root = Path(task["worktree"]).resolve()
     dispatch_dir = Path(task["manifest"]).parent
     targets_file = targets_file_path(task)
@@ -725,7 +730,8 @@ def run_targeted_tests(
         with dispatch_test_lock(dispatch_dir):
             with cli.checked_task_environment(ws, refresh=True):
                 cmd_cfg = cli.command_config(ws)
-                check_spec = cmd_cfg.get("check")
+                auto_check = cmd_cfg.get("_auto_check") is True and approval["payload"].get("check") is None
+                check_spec = None if auto_check else cmd_cfg.get("check")
                 check_framework = cmd_cfg.get("check_framework")
                 try:
                     runner = resolve_runner(worktree_root, check_spec, check_framework=check_framework)
@@ -762,6 +768,13 @@ def run_targeted_tests(
 
                 control_root, task_thread, slot_label = cli.check_slot_context(ws)
                 stop_check = (lambda: cli.stop_requested(task_thread)) if task_thread else None
+
+                def trust_check():
+                    info = trust.ensure_trusted(control_root, frozen_commands=cmd_cfg,
+                                                expected_fingerprint=approval["fingerprint"])
+                    if check_framework is not None:
+                        trust.verify_framework_script(info, worktree_root)
+
                 try:
                     with checkqueue.acquire_slot(
                         control_root,
@@ -769,6 +782,7 @@ def run_targeted_tests(
                         label=f"{slot_label} test",
                         stop_check=stop_check,
                         dirname=checkqueue.TEST_SLOTS_DIRNAME,
+                        trust_check=trust_check,
                     ):
                         result = execute_commands(
                             commands,
@@ -777,7 +791,7 @@ def run_targeted_tests(
                             extra_env=runner.get("env"),
                             timeout=timeout,
                         )
-                except checkqueue.CheckStopped as exc:
+                except (checkqueue.CheckStopped, trust.TrustError) as exc:
                     sys.exit(str(exc))
                 except PermissionError as exc:
                     slots = checkqueue.slots_dir(control_root, dirname=checkqueue.TEST_SLOTS_DIRNAME)

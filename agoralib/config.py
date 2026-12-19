@@ -493,7 +493,7 @@ def validate_check_framework(spec, root: Optional[Path] = None) -> Optional[dict
                 raise ValueError("check_framework.env 的鍵與值都必須是字串")
             if not _ENV_KEY_RE.fullmatch(k):
                 raise ValueError(f"check_framework.env 鍵名不合法：{k}（必須符合 ^[A-Z][A-Z0-9_]*$）")
-            if k in ("PATH", "VIRTUAL_ENV") or k.startswith(("PYTHON", "AGORA_")):
+            if k in ("PATH", "VIRTUAL_ENV", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH") or k.startswith(("PYTHON", "AGORA_")):
                 raise ValueError(f"check_framework.env 不得覆蓋受保護的環境變數：{k}")
             env[k] = v
 

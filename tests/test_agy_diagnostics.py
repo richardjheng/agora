@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agoralib import cli, parties, quota, sandbox
+from agoralib import cli, parties, quota, sandbox, trust
 
 
 TELEMETRY = ('Failed to shutdown telemetry client: Post "https://play.googleapis.com/log": '
@@ -23,12 +24,18 @@ class TestAgyDiagnostics(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.workspace = self.root / "workspace"
-        for patcher in (patch.object(quota, "BLOCKED_FILE", self.root / "blocked.json"),
+        trust_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(trust_tmp.cleanup)
+        for patcher in (patch.dict(os.environ, {"HOME": trust_tmp.name, "USERPROFILE": trust_tmp.name}),
+                        patch.object(quota, "BLOCKED_FILE", self.root / "blocked.json"),
+                        patch.object(parties, "find_agy", return_value="mock-agy"),
                         patch.object(sandbox, "network_restricted", return_value=False),
                         patch.object(sandbox, "is_codex_sandbox", return_value=False),
                         patch.object(parties, "agy_version", return_value="agy test-1")):
             patcher.start()
             self.addCleanup(patcher.stop)
+        trust.grant(self.workspace)
+        trust.grant(self.root)
 
     def call(self, result, stderr="", steps=(), opts=None, work=False, prompt="private prompt"):
         events = parties._RunEvents([{"event": "result", "result": result}])
