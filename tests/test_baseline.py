@@ -56,6 +56,55 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(result["complete"])
         self.assertEqual(result["ids"], ["pkg.T.test_a"])
 
+    def test_unittest_subtests_and_custom_descriptions(self):
+        # Single subtest failure maps back to parent test ID
+        single = (
+            "ERROR: test_globs_never_exempt_secret_templates "
+            "(test_worktree.WorktreeTests.test_globs_never_exempt_secret_templates) "
+            "(pattern='.env.[e]xample')\n"
+            "Ran 1 test in 0.01s\n"
+            "FAILED (errors=1)\n"
+        )
+        res = baseline.parse(single, "unittest", 1)
+        self.assertTrue(res["complete"])
+        self.assertEqual(res["ids"], ["test_worktree.WorktreeTests.test_globs_never_exempt_secret_templates"])
+        self.assertEqual(res["count"], 1)
+
+        # Multiple subtest failures in the same parent test deduplicate IDs while matching total count
+        multi = (
+            "FAIL: test_a (pkg.T.test_a) (case='one')\n"
+            "ERROR: test_a (pkg.T.test_a) (case='two (nested)')\n"
+            "Ran 1 test in 0.01s\n"
+            "FAILED (failures=1, errors=1)\n"
+        )
+        res = baseline.parse(multi, "unittest", 1)
+        self.assertTrue(res["complete"])
+        self.assertEqual(res["ids"], ["pkg.T.test_a"])
+        self.assertEqual(res["count"], 1)
+
+        # Mixed subtest failures and regular test failure
+        mixed = (
+            "FAIL: test_a (pkg.T.test_a) (i=0)\n"
+            "FAIL: test_a (pkg.T.test_a) (i=1)\n"
+            "ERROR: test_b (pkg.T.test_b)\n"
+            "Ran 3 tests in 0.02s\n"
+            "FAILED (failures=2, errors=1)\n"
+        )
+        res = baseline.parse(mixed, "unittest", 1)
+        self.assertTrue(res["complete"])
+        self.assertEqual(res["ids"], ["pkg.T.test_a", "pkg.T.test_b"])
+        self.assertEqual(res["count"], 3)
+
+        # Custom descriptions and non-parenthesized suffixes remain incomplete
+        for bad in (
+            "FAIL: test_a (custom description)\nRan 1 test in 0.01s\nFAILED (failures=1)\n",
+            "FAIL: test_a (pkg.T.test_a) custom description\nRan 1 test in 0.01s\nFAILED (failures=1)\n",
+            "FAIL: test_a (custom (desc))\nRan 1 test in 0.01s\nFAILED (failures=1)\n",
+            "FAIL: test_a (pkg.T.test_a) (sub=1) extra\nRan 1 test in 0.01s\nFAILED (failures=1)\n",
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(baseline.parse(bad, "unittest", 1)["complete"])
+
     def test_plan_refuses_shell_and_unreproducible_options(self):
         for command in ("python -m pytest && echo ok", [["python", "-m", "pytest"]], ["python", "-m"],
                         ["/other/env/bin/pytest", "-q"],
