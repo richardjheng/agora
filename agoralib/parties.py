@@ -11,6 +11,8 @@ live：進行中的回覆（Live），三個 CLI 都以串流 JSON 輸出，邊�
 - Antigravity：--output-format stream-json 的 step_update（text_delta、工具步驟），最後的 result 與 json 模式相同
 """
 
+import contextlib
+import contextvars
 import json
 import os
 import re
@@ -21,7 +23,7 @@ import threading
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from agoralib import executables, quota, sandbox
 from agoralib.atomicfile import atomic_write_text
@@ -56,6 +58,15 @@ NO_SUBAGENT_NOTE = "（使用者設定：這次不要使用你內建的子代理
 DIST_NAME = "agora-cli"
 NESTED_ENV = "AGORA_INVOKED"
 LOCKED_ENV = "AGORA_LOCKED_COMMANDS"   # 接手方執行 agora build / check 時用的指令（分派當輪開始時的設定）
+SCRUBBED_ENV = frozenset({
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "AGORA_GITHUB_APP_CONFIG",
+    "AGORA_REPORT_HISTORY",
+    "AGORA_REMOTE_PARTIES_CONFIG",
+})
 # 明確的帳務錯誤優先於額度訊號，例如 insufficient_quota。
 QUOTA_ERROR = re.compile(r"quota|exhaust|rate.?limit|usage limit|\b429\b|resource_exhausted|too many requests|resets? (?:at|in)",
                          re.I)
@@ -547,10 +558,16 @@ class _AgyTimeout(subprocess.TimeoutExpired):
         return self.message
 
 
-def _run(cmd: list, workspace: Path, stdin_text: Optional[str], timeout: int,
-         on_event: Optional[Callable[[dict], None]] = None, extra_env: Optional[dict] = None) -> Tuple[list, str]:
-    """執行 CLI，逐行解析 JSON 事件（on_event 即時處理）；逾時會終止整棵程序樹"""
-    env = dict(os.environ)
+_ENV_CALL_CONTEXT: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("_ENV_CALL_CONTEXT", default=None)
+
+
+def build_subprocess_env(
+    base_env: Optional[Dict[str, str]] = None,
+    extra_env: Optional[dict] = None,
+    passthrough: Optional[Iterable[str]] = None,
+) -> Tuple[Dict[str, str], List[str]]:
+    """建立 CLI 子程序環境並依 SCRUBBED_ENV 移除機密變數（不分大小寫）；回傳 (env, 已移除鍵名清單)。"""
+    env = dict(os.environ if base_env is None else base_env)
     if (extra_env or {}).get("AGORA_WORKTREE"):
         env.pop("PYTHONPATH", None)
         env.pop("PYTHONHOME", None)
@@ -558,6 +575,85 @@ def _run(cmd: list, workspace: Path, stdin_text: Optional[str], timeout: int,
     env.pop(LOCKED_ENV, None)    # 只有接手工作時由呼叫端明確帶入
     env.update(extra_env or {})
     env[NESTED_ENV] = "1"
+
+    allowed_folded = {
+        item.strip().casefold()
+        for item in (passthrough or ())
+        if isinstance(item, str) and item.strip()
+    }
+    scrubbed_folded = {item.casefold() for item in SCRUBBED_ENV} - allowed_folded
+    removed: List[str] = []
+    for key in list(env.keys()):
+        if key.casefold() in scrubbed_folded:
+            env.pop(key, None)
+            removed.append(key)
+    removed.sort(key=str.casefold)
+    return env, removed
+
+
+def _resolve_env_passthrough(workspace: Path, party: str, opts: Optional[dict]) -> List[str]:
+    from agoralib import config
+
+    if isinstance(opts, dict) and "env_passthrough" in opts and opts["env_passthrough"] is not None:
+        return config.env_passthrough_setting(opts["env_passthrough"])
+    control_root = config.resolve_control_root(workspace)
+    settings = config.party_settings(control_root)
+    return list((settings.get(party) or {}).get("env_passthrough") or ())
+
+
+def _record_env_diagnostics(
+    party: str,
+    removed_keys: List[str],
+    workspace: Path,
+    scratch: Optional[Path],
+    opts: Optional[dict] = None,
+) -> None:
+    """僅記錄被移除的環境變數鍵名（絕不寫出值）至診斷與進度紀錄。"""
+    if not removed_keys:
+        return
+    if isinstance(opts, dict) and isinstance(opts.get("_stats"), dict):
+        opts["_stats"]["scrubbed_env"] = list(removed_keys)
+    if scratch is None:
+        return
+    try:
+        if scratch.resolve() == workspace.resolve():
+            return
+        scratch.mkdir(parents=True, exist_ok=True)
+        keys_text = ", ".join(f"`{key}`" for key in removed_keys)
+        with (scratch / "progress.md").open("a", encoding="utf-8") as record:
+            record.write(
+                f"\n## {time.strftime('%Y-%m-%d %H:%M:%S')} · Agora：環境變數過濾診斷\n\n"
+                f"已從 {NAMES.get(party, party)} 子程序環境移除敏感變數（僅列鍵名，不含值）：{keys_text}\n"
+            )
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _env_call_context(party: str, workspace: Path, scratch: Optional[Path], opts: Optional[dict]):
+    passthrough = _resolve_env_passthrough(workspace, party, opts)
+    token = _ENV_CALL_CONTEXT.set({
+        "passthrough": passthrough,
+        "on_scrubbed": lambda keys: _record_env_diagnostics(party, keys, workspace, scratch, opts),
+    })
+    try:
+        yield
+    finally:
+        _ENV_CALL_CONTEXT.reset(token)
+
+
+def _run(cmd: list, workspace: Path, stdin_text: Optional[str], timeout: int,
+         on_event: Optional[Callable[[dict], None]] = None, extra_env: Optional[dict] = None,
+         env_passthrough: Optional[Iterable[str]] = None,
+         on_scrubbed_env: Optional[Callable[[List[str]], None]] = None) -> Tuple[list, str]:
+    """執行 CLI，逐行解析 JSON 事件（on_event 即時處理）；逾時會終止整棵程序樹"""
+    ctx = _ENV_CALL_CONTEXT.get()
+    effective_passthrough = env_passthrough if env_passthrough is not None else (ctx.get("passthrough") if ctx else ())
+    env, removed_keys = build_subprocess_env(os.environ, extra_env=extra_env, passthrough=effective_passthrough)
+    if removed_keys:
+        callback = on_scrubbed_env if on_scrubbed_env is not None else (ctx.get("on_scrubbed") if ctx else None)
+        if callback is not None:
+            callback(removed_keys)
     if not cmd or not cmd[0]:
         raise CallError("找不到要執行的 CLI 指令")
     started = time.monotonic()
@@ -1049,8 +1145,9 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
 
         started = time.monotonic()
         try:
-            events, stderr = _run(cmd, workspace, None, timeout, on_event,
-                                  {**(opts.get("env") or {}), SUBAGENTS_ENV: "1" if opts.get("subagents", True) else "0"})
+            with _env_call_context("antigravity", workspace, scratch, opts):
+                events, stderr = _run(cmd, workspace, None, timeout, on_event,
+                                      {**(opts.get("env") or {}), SUBAGENTS_ENV: "1" if opts.get("subagents", True) else "0"})
         except subprocess.TimeoutExpired as exc:
             stats.set_wall_seconds(time.monotonic() - started)
             stderr = exc.stderr or ""
@@ -1156,7 +1253,8 @@ def call_claude(prompt: str, session_id: Optional[str], opts: dict, work: bool, 
 
     started = time.monotonic()
     try:
-        events, stderr = _run(cmd, workspace, prompt, timeout, on_event, opts.get("env"))
+        with _env_call_context("claude", workspace, scratch, opts):
+            events, stderr = _run(cmd, workspace, prompt, timeout, on_event, opts.get("env"))
     except BaseException:
         stats.set_wall_seconds(time.monotonic() - started)
         raise
@@ -1229,7 +1327,8 @@ def call_codex(prompt: str, session_id: Optional[str], opts: dict, work: bool, w
 
     started = time.monotonic()
     try:
-        events, stderr = _run(cmd, workspace, prompt, timeout, on_event, opts.get("env"))
+        with _env_call_context("codex", workspace, scratch, opts):
+            events, stderr = _run(cmd, workspace, prompt, timeout, on_event, opts.get("env"))
     except BaseException:
         stats.set_wall_seconds(time.monotonic() - started)
         raise
