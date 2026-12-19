@@ -49,6 +49,11 @@ ALLOWED_PERMISSIONS: Mapping[str, FrozenSet[str]] = {
     "metadata": frozenset({"read"}),
     "issues": frozenset({"read", "write"}),
 }
+HANDOFF_ALLOWED_PERMISSIONS: Mapping[str, FrozenSet[str]] = {
+    "contents": frozenset({"write"}),
+    "metadata": frozenset({"read"}),
+}
+HANDOFF_CONFIG_FILENAME = "handoff-app.json"
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -819,6 +824,64 @@ def bot_identity(
         lock=_CACHE_LOCK,
         opener=opener,
         timeout=timeout,
+    )
+
+
+class _HandoffNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # A moved repo must be checked again, and its token must never follow a redirect.
+        return None
+
+
+def _handoff_api_opener():
+    return urllib.request.build_opener(_HandoffNoRedirect()).open
+
+
+def handoff_installation_token(owner: str, repo: str, repo_id: int, *, workspace: Path,
+                               opener: Optional[Callable[..., Any]] = None) -> str:
+    """Mint a fresh, single-repository Contents token using the user-level handoff App."""
+    if type(repo_id) is not int or repo_id <= 0:
+        raise GhAppError("handoff repository ID 必須是正整數")
+    path = Path.home() / ".agora" / HANDOFF_CONFIG_FILENAME
+    if executables.is_within(path, workspace):
+        raise GhAppError("handoff App 設定檔必須位於工作區外")
+    cfg = load_config(path, workspace=workspace)
+    opener = opener if opener is not None else _handoff_api_opener()
+    installation_id = _fetch_installation_id(
+        cfg, owner, repo, cache={}, lock=threading.Lock(), workspace=workspace, opener=opener,
+    )
+    jwt_token = create_jwt(cfg.app_id, cfg.private_key_path, workspace=workspace)
+    permissions = {name: next(iter(levels)) for name, levels in HANDOFF_ALLOWED_PERMISSIONS.items()}
+    data = _request_json(
+        "POST", f"/app/installations/{installation_id}/access_tokens",
+        bearer_token=jwt_token, body={"repository_ids": [repo_id], "permissions": permissions},
+        opener=opener, context="access_token", owner=owner, repo=repo,
+    )
+    token = data.get("token")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", token):
+        raise GhAppError("GitHub API 回應缺少有效的 handoff installation token")
+    if _parse_iso_utc(data.get("expires_at"), "expires_at") <= time.time():
+        raise GhAppError("GitHub API 回傳的 handoff installation token 已過期")
+    returned_perms = data.get("permissions")
+    if returned_perms != permissions:
+        raise GhAppError("GitHub API 回傳的 handoff installation token 權限與縮權請求不符")
+    repositories = data.get("repositories")
+    if repositories is not None and (
+        not isinstance(repositories, list) or len(repositories) != 1
+        or not isinstance(repositories[0], dict) or repositories[0].get("id") != repo_id
+    ):
+        raise GhAppError("GitHub API 回傳的 handoff installation token repository 範圍不符")
+    return token
+
+
+def handoff_repository(owner: str, repo: str, token: str, *,
+                       opener: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
+    """Read live repository metadata using only the supplied handoff installation token."""
+    owner_q = urllib.parse.quote(_validate_repo_segment(owner, "owner"), safe="")
+    repo_q = urllib.parse.quote(_validate_repo_segment(repo, "repo"), safe="")
+    return _request_json(
+        "GET", f"/repos/{owner_q}/{repo_q}", bearer_token=token,
+        opener=opener if opener is not None else _handoff_api_opener(),
     )
 
 

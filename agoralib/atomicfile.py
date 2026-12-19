@@ -13,12 +13,15 @@ _SHARING_ERRORS = (5, 32, 33)
 _RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.5, 0.5, 0.5, 0.5)
 
 
-def atomic_write_text(path: Path, text: str, *, fsync: bool = False, mode: int = 0o666) -> None:
+def atomic_write_text(path: Path, text: str, *, fsync: bool = False, mode: int = 0o666,
+                      prepare=None) -> None:
     """Write a sibling temp file and replace path once its contents are flushed."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if prepare is not None:
+                prepare(tmp)
             handle.write(text)
             handle.flush()
             if fsync:

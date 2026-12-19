@@ -40,5 +40,6 @@ description: 額度快用完時把工作交接給還有額度的 AI、回來後�
 
 ## 注意
 
+- `agora handoff authorize` 僅能由使用者本人在互動終端執行，AI 不得代為執行。
 - 接手方的界線：在獨立 worktree 內只改交接範圍、不自行 commit/push/merge、不碰 .env、不跑 main.py 或下單；完成後由 Agora 代做 commit。
 - 狀態 `failed`：讀 `.agora/threads/<thread>/worker.log` 找原因，主動回報 Richard。

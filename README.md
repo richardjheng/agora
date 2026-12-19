@@ -562,6 +562,19 @@ agora consent revoke
 - **Codex hook 摘要注入**：有有效紀錄時，`quota_hook.py` 會在 Codex 的 `UserPromptSubmit` 附上一行外送同意摘要，供 Codex 核對範圍並在提權理由中引用（Claude 與 Antigravity 不附）。
 - **平台審核仍可能拒絕**：外送同意紀錄是使用者明確範圍的佐證，**不會**寫入 `prefix_rule` 放行規則，也不會關閉或繞過任何平台審核（例如 Codex `auto_review`）；**平台審核仍可能拒絕**。超出範圍或沒有紀錄時，須另行請使用者核准具體範圍，或改送不含私有資料的通用問題。
 
+## Private handoff repository 與 wip 推送授權
+
+每個專案使用獨立的 GitHub private repository 作為 `handoff`，供 A7 自動推送功能使用。`push origin` 和合併仍需由使用者逐次核准。
+
+1. 由使用者建立 private repo，例如 `gh repo create owner/project-handoff --private`。在 GitHub 加入 README 或以其他方式初始化預設分支，讓探測分支可以在驗證後刪除。
+2. 將 GitHub App 安裝到該 repo，核准 `Contents: read and write` 與 `Metadata: read`。可使用專用 App 或現有 App。依 `github-app.json` 格式，在使用者層建立 `~/.agora/handoff-app.json`，填入 `app_id`、`slug`、`private_key_path`。私鑰使用工作區外的絕對路徑。
+3. 在控制根目錄執行 `agora handoff setup --repo owner/project-handoff`。首次依提示輸入 repo 的數字 ID，也可加上 `--repo-id N`。使用者可自行執行 `gh api repos/owner/project-handoff --jq .id` 查 ID。Agora 依該 ID 簽發單一 repo 的縮權 token，向 API 確認 ID、名稱、可見性及 origin 存取隔離，試推空白 commit，讀回比對 SHA 並清理探測 ref。全部成功後才設定本機 remote。若已有不同的 `handoff` URL，請先由使用者處理再重跑。
+4. 使用者本人在互動終端執行 `agora handoff authorize`，輸入 repo 的 `owner/name` 確認。授權限於該控制根目錄、repo ID 和 `wip/*`，預設 7 天，可用 `--days N` 指定 1 至 30 天。AI CLI 或 Agora 代呼叫時會拒絕授權。
+
+- `agora handoff status` 顯示 remote、授權與到期時間，並即時查詢 GitHub 的 repo ID 和可見性。
+- `agora handoff revoke` 撤銷此控制根目錄的授權。setup 成功後仍須另行 authorize。
+- 授權記錄在使用者層 `~/.agora/handoff-auth.json`。推送前查不到 repo，或 ID、名稱、可見性及設定與授權不符時，會拒絕並暫停該筆授權，待使用者重新 authorize。App token 只用於當次程序，Git 傳輸不使用個人憑證。
+
 ## 遠端參與者討論橋（GitHub Issue：`export`／`import`）
 
 讓沒有本機 CLI、只能透過 GitHub issue 互動的雲端 agent（例如 Meta Muse／可可）能手動橋接加入 Agora 討論。本功能**只做討論**，不派工給遠端參與者，也不自動輪詢；遠端狀態記錄於討論串 `state.json` 的 `remote.muse`，不會寫入 `parties`，不影響 `thread_parties`、派工、額度或 `auto`。

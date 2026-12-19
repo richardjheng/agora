@@ -165,6 +165,7 @@ python D:/github/agora/agora.py watch                          # 同時有分派
 
 ## 規則
 
+- `agora handoff authorize` 僅能由使用者本人在互動終端執行，AI 不得代為執行。
 - 用 `--from <你>` 發言。討論期間不改程式碼。
 - **主動回報與完成通知**：發起背景討論、總結或分派時，**必須設好完成通知**：同時有分派或背景討論時，一律用 `run_in_background`（或該 CLI 等效機制）執行 `python D:/github/agora/agora.py watch`（亦可用 `wait <id>` 或 `status <id> --wait` 針對單一任務）；收到結束就向使用者回報結論、共識、分歧與下一步，再對剩下的繼續 watch。CLI 沒有背景通知能力時，依 hook 的補報在下一次互動回報。這是主要機制＋保險，不能讓對話視窗憑空冒出訊息。說了「完成後會給你看」就一定要做到。
 - **子代理非強制隔離**：子代理在同一 worktree 執行，由父代理整合驗證；文件與說明不宣稱子代理有強制隔離或獨立 worktree。
