@@ -129,7 +129,7 @@ def parse(output, framework, exit_code):
     text = re.sub(r"\x1b\[[0-9;]*m", "", output)
     result = {"complete": False, "ids": [], "count": 0}
     if framework == "unittest":
-        rows = re.findall(r"^(FAIL|ERROR): (\w+) \(([^\r\n]+)\)\s*$", text, re.M)
+        rows = re.findall(r"^(FAIL|ERROR): (\w+) \(([^()\r\n]+)\)(?: \([^\r\n]+\))?\s*$", text, re.M)
         result["ids"] = sorted(set(test for _, _, test in rows))
         runs = re.findall(r"^Ran (\d+) tests? in .+$", text, re.M)
         ends = re.findall(r"^(OK(?: \([^\n]*\))?|FAILED \([^\n]+\))\s*$", text, re.M)
@@ -139,10 +139,10 @@ def parse(output, framework, exit_code):
             return result
         result["count"] = int(runs[0])
         if any(not valid_test_id(test, "unittest") for test in result["ids"]):
-            return result  # fixtures, subtests, custom descriptions
+            return result  # fixtures, custom descriptions
         counts = dict((k, int(v)) for k, v in re.findall(r"[,(]\s*(failures|errors)=(\d+)", ends[0]))
         expected = sum(counts.values())
-        result["complete"] = (len(rows) == len(result["ids"]) == expected <= result["count"]
+        result["complete"] = (len(rows) == expected and len(result["ids"]) <= result["count"]
                               and ((exit_code == 0 and ends[0].startswith("OK"))
                                    or (exit_code == 1 and expected > 0)))
     elif framework == "pytest":

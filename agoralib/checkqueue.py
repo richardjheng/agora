@@ -129,7 +129,9 @@ def activity_summary(entry, *, include_kind=True):
     kind = {"check": "完整驗證", "merge": "整合驗證", "baseline": "基準重跑"}[entry["kind"]] if include_kind else ""
     urgent = "【急件】" if entry.get("priority") == "urgent" else ""
     if "elapsed_seconds" not in entry:
-        return f"{urgent}{kind}等待槽位"
+        pos = entry.get("queue_position")
+        pos_str = f"（第 {pos} 位）" if isinstance(pos, int) and pos > 0 else ""
+        return f"{urgent}{kind}等待槽位{pos_str}"
     summary = f"{urgent}{kind}已執行 {_duration(entry['elapsed_seconds'])}"
     if entry.get("median_seconds") is not None:
         summary += f"（平常約 {_duration(entry['median_seconds'])}）"
@@ -313,6 +315,7 @@ def matching_verifications(control_root, thread, *, request_abort=False):
     matches = []
     with _queue_lock(directory):
         slots, waiters = _reap_locked(directory)
+        wait_positions = {path: idx + 1 for idx, (path, _) in enumerate(waiters)}
         for path, entry in slots + waiters:
             if entry.get("thread") != thread_key or not entry.get("batch_id") or entry.get("finished"):
                 continue
@@ -325,6 +328,8 @@ def matching_verifications(control_root, thread, *, request_abort=False):
                     durations = history.get("success_seconds") or []
                     if durations:
                         entry["median_seconds"] = statistics.median(durations)
+            elif path in wait_positions:
+                entry["queue_position"] = wait_positions[path]
             matches.append(entry)
     return matches
 

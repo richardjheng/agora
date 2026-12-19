@@ -5087,7 +5087,16 @@ def activity(ws: Workspace) -> List[dict]:
                 or progress.get("priority")
                 or "normal"
             )
-            items.append({
+            if interrupted:
+                merge_status = "interrupted"
+                queue_position = None
+            elif queued_entry is not None and "elapsed_seconds" not in queued_entry:
+                merge_status = "queued"
+                queue_position = queued_entry.get("queue_position")
+            else:
+                merge_status = "checking"
+                queue_position = None
+            item = {
                 "thread": thread.name,
                 "topic": state["topic"],
                 "type": "merge_check",
@@ -5098,9 +5107,13 @@ def activity(ws: Workspace) -> List[dict]:
                 "pid_started": progress.get("pid_started"),
                 "started_at": progress.get("started_at"),
                 "priority": merge_priority,
-                "status": "interrupted" if interrupted else "checking",
+                "status": merge_status,
                 "check_interrupted": interrupted,
-            })
+                "queue_position": queue_position,
+            }
+            if queued_entry is not None:
+                item["verification"] = queued_entry
+            items.append(item)
     return items
 
 
@@ -5155,8 +5168,14 @@ def cmd_activity(ws: Workspace, args):
         elif it["type"] == "merge_check":
             if it.get("check_interrupted"):
                 print(f"⚠️ {it['thread']}｜{it['topic']}｜整合驗證程序已中斷（未完成），請重跑：agora merge {it['thread']} --dispatch-id {it['dispatch_id']}")
+            elif it.get("status") == "queued":
+                details = checkqueue.integration_progress_details(it, it.get("verification"))
+                urgent = "【急件】" if it.get("priority") == "urgent" else ""
+                pos = it.get("queue_position")
+                pos_str = f"（第 {pos} 位）" if isinstance(pos, int) and pos > 0 else ""
+                print(f"⏳ {urgent}{it['thread']}｜{it['topic']}｜整合驗證排隊中{pos_str}（分派 {it['dispatch_id']}、{details}）")
             else:
-                details = checkqueue.integration_progress_details(it)
+                details = checkqueue.integration_progress_details(it, it.get("verification"))
                 urgent = "【急件】" if it.get("priority") == "urgent" else ""
                 print(f"🔍 {urgent}{it['thread']}｜{it['topic']}｜整合驗證進行中（分派 {it['dispatch_id']}、{details}）")
         else:
