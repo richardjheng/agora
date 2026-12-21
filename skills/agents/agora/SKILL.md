@@ -15,8 +15,9 @@ description: 透過 Agora 與其他 AI（Claude Code、Antigravity、Codex）進
 Codex 執行會呼叫其他 AI 的 `send`／`reply`／`auto`／`assign`（含 `--resume`）／`summarize`／`relay` 時，須要求在沙箱外執行（`sandbox_permissions="require_escalated"` 或等效核准）。若 `approval_policy=never` 無法提權，回報使用者改由 Claude Code、一般終端或 VSCode 面板發起，不要在沙箱內重試；若提權被 Codex 審查器（`auto_review`）以先前已取消為由拒絕，亦不要重試或繞過，請使用者在對話中明確確認重新加入該 AI，或改由 Claude Code、VSCode 面板或一般終端發起。本機 `quota` 快取讀取、`check`、`test`、`build`、`status`、`list`，以及沒有回覆目標的 `send --to none` 不需此要求。
 
 **Codex 外送工作區資料前**：
-- 先用 `python D:/github/agora/agora.py consent show` 確認目前是否有有效的外送同意紀錄與允許／排除範圍（hook 也會在有有效紀錄時注入一行摘要）；在範圍內時，於提權理由中明確引用該同意紀錄的接收方、用途與範圍（平台審核仍可能拒絕）。
-- 超出範圍、涉及預設排除的敏感路徑或沒有有效紀錄時，請使用者明確核准具體範圍，或改送不含私有資料的通用問題。
+- 先讀本輪 Codex hook 注入的 `【外送同意】` 摘要，確認接收方、用途、允許與排除範圍及效期。`agora consent show` 由使用者本人在工作區終端執行。申請提權時引用已核對的同意範圍，平台仍會獨立審核。
+- 摘要未提供有效涵蓋範圍時，把待分派的工作單、接收方、用途、資料範圍、排除項目與效期合併成一次確認。保留原工作單，繼續已授權且可獨立完成的本機工作。自動續跑時只有同意狀態改變或有新結果才回報。
+- 從原工作單接續時，使用有效的 hook 摘要查核紀錄，或引用使用者在本對話直接核准的本次範圍。任一佐證都須符合目前的接收方、用途、資料範圍與效期，並保留平台審核及敏感路徑排除。可獨立討論的通用問題，可依平台規則使用公開資料另行處理。
 - **不能**重試繞過，也不能改走其他通道。
 
 這份 skill 由 Antigravity 與 Codex 共用，指令裡的 `<你>` 換成你自己：**Antigravity 用 `antigravity`，Codex 用 `codex`**。

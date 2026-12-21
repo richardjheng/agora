@@ -57,6 +57,8 @@ python -m pip install -e .
 
 VSCode 面板提供「更新 Agora」按鈕，可一次完成擴充套件與工作區檔案的升級：
 
+> **既有工作區升級後須由使用者本人核准一次。** 首次執行驗證或使用其他受信任設定保護的功能前，請在互動終端執行 `agora trust`，審閱設定後確認。
+
 - **更新流程**：
   1. **查 Release**：向 GitHub Releases 查詢是否有比目前擴充套件更新的版本（含 `.vsix`）。
   2. **下載安裝**：下載新版 `.vsix` 並由 VSCode 安裝。
@@ -562,7 +564,7 @@ Agora 偵測到疑似自身缺陷的事件時（例如 `CallError(kind="unknown"
 - **執行前查核與排隊重驗**：
   - `agora build`、`agora check`、`finalize`、`merge`、自動偵測測試、分派 worktree 依賴安裝，以及套用 `sandbox`、`add_dirs` 或 `subagents` 放寬權限前，Agora 會查核信任。未信任或指紋不符時會拒絕執行並提示 `agora trust`。
   - 排隊中（`checkqueue`）或背景執行（`_work` 各輪、`baseline`、`agora test`、`finalize`、`merge`）會在實際啟動前重新驗證信任與凍結設定；排隊或等待期間撤銷信任，立即停止且不執行測試。
-  - 非互動呼叫一律拒絕，絕不降級為警告。唯讀查詢（`list`、`show`、`status`、`activity`、`quota`、`route`、`parties` 檢視、`report list/show`、`consent show`、`trust show/list`、`install --status`）照常可用。
+  - 非互動呼叫一律拒絕，絕不降級為警告。唯讀查詢（`list`、`show`、`status`、`activity`、`quota`、`route`、`parties` 檢視、`report list/show`、`trust show/list`、`install --status`）照常可用。`consent show` 亦可在未信任的工作區查詢，限使用者本人執行。
 - **Hook 啟動器隔離**：
 - Codex（`.codex/hooks.json`）與 Antigravity（`.agents/hooks.json`）從使用者層 `~/.agora/hook_runner.py` 或 `~/.agora/core/agoralib/quota_hook.py` 啟動。`.agora/hook.py` 僅供辨識安裝來源。未信任時略過工作區路由與分工提示，完成通知仍可照常讀取執行紀錄。
   - 若工作區保留 `.agora/hook.py`，僅在內容完全符合 Agora 產生的範本、且 `AGORA_ROOT` 屬於 `~/.agora/core` 或曾由 `agora install` 登記於 `~/.agora/known_cores.json` 的可信來源時才採用該核心路徑，且絕不直接執行該工作區檔案。
@@ -587,6 +589,7 @@ agora consent revoke
 - **只有使用者本人可以操作**：`agora consent` 在 `AGORA_INVOKED=1` 或分派環境下會拒絕執行。
 - **預設排除規則**：不論 `--allow` 怎麼寫，系統一律強制排除機密與敏感路徑（`.env*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`*.crt`／`*.cer`／`*.cert`／`*.der`、`*.ppk`、`*.jks`／`*.keystore`、`id_rsa*`、`id_ed25519*`、`id_ecdsa*`、`id_dsa*`、`.git`、`.agora`、`.ssh`、`.aws`、`credentials.json` 等）；`agora consent show` 會列出目前有效紀錄、預設排除規則與剩餘效期。
 - **Codex hook 摘要注入**：有有效紀錄時，`quota_hook.py` 會在 Codex 的 `UserPromptSubmit` 附上一行外送同意摘要，供 Codex 核對範圍並在提權理由中引用（Claude 與 Antigravity 不附）。
+- **等待外送同意時的續跑**：需要同意的工作保留原工作單，其他已授權的本機工作可繼續。若 Codex 未收到摘要，使用者可在工作區終端用 `agora consent show` 查核紀錄，或在對話中直接核准本次的接收方、用途與資料範圍。建立有效紀錄後，在同一對話送出新訊息讓 hook 帶入摘要。Codex 核對本輪摘要或本次核准的範圍後，沿用原工作單並依平台規則送審。
 - **平台審核仍可能拒絕**：外送同意紀錄是使用者明確範圍的佐證，**不會**寫入 `prefix_rule` 放行規則，也不會關閉或繞過任何平台審核（例如 Codex `auto_review`）；**平台審核仍可能拒絕**。超出範圍或沒有紀錄時，須另行請使用者核准具體範圍，或改送不含私有資料的通用問題。
 
 ## Private handoff repository 與 wip 推送授權
@@ -607,6 +610,7 @@ agora consent revoke
 
 ### 自動推送條件、ref 命名與手動補推
 
+- **機密檔案檢查範圍**：分派收尾在提交前依路徑和檔名規則擋下機密檔案。推送 `wip/*` 前不會掃描檔案內容、提交訊息或 Git 歷史。跨機交接若要求上述掃描，須在授權推送前確認專案已有相應的檢查。
 - **觸發條件**：只有在分派收尾成功提交後（`commit_status == "committed"` 且 Agora 已落盤 `commit_sha`，包含 `finalize`、`--accept-preexisting` 與 `accept` 核准的提交），且該控制根目錄已完成 `handoff setup` 並具備有效（未過期、未暫停）的 `handoff authorize` 授權時，才會在釋放鎖與驗證佇列槽位後自動推送，不會阻塞驗證佇列。
 - **不推送與安靜略過**：未提交、`check_failed`、`no_changes` 一律不推；未設定 `handoff` 或沒有授權時安靜略過，僅在 `agora status` 顯示一行「未啟用 handoff」（`watch`／hook 完成摘要不打擾）。
 - **ref 命名與防覆寫**：目標 ref 為 `refs/heads/wip/<分派 branch 名稱>`（分派 branch 名稱已包含 7 碼分派 ID）。推送前會呼叫 `verify_push_authorization` 重讀授權並以 API 重查 repo ID、`private` 與 `full_name`，任何一項不符即停止並將授權標記為暫停。接著先以 `ls-remote` 讀取遠端 ref：不存在才以空 lease 建立；已存在且 SHA 相同視為成功（`already`，冪等）；已存在但 SHA 不同即停止並記為 `conflict`，絕不 force。
@@ -691,7 +695,7 @@ agora import <id>
 - `github_identity`：受保護設定（納入 `GUARDED_KEYS`／`LOCKED_KEYS`，派工時凍結進 manifest，收尾依凍結值），可選 `"user"`（預設，維持既有 git／`gh` 使用者身分）或 `"app"`（改用 `~/.agora/github-app.json` 設定的 GitHub App bot 身分）。**App 身分只用於 Agora 新建的派工 commit 與 `agora report submit`**（`accept --claim` 保留原作者，`agora merge` 維持使用者身分，且不自動 push）。在 `"app"` 模式下，派工 commit 僅對 `commit-tree` 子程序注入 bot name／email（不注入任何 token），`report submit` 與查重改用 `metadata: read`＋`issues: write` 縮權 installation token；若 App 設定缺少、未安裝或取身分／token 失敗，一律停止並保留成果或草稿，絕不退回使用者身分。
   - 手動 `agora finalize` 或派工自動收尾會在完整驗證前查詢 bot 身分，同一次收尾提交時沿用查詢結果。DNS 失敗、連線逾時、被拒或重設，以及 GitHub HTTP 5xx，會依序等待 2、4、8 秒後重試。每次請求的逾時設定上限為 7 秒，讓短暫中斷有恢復時間。重試用盡時可稍後重跑 `agora finalize`。設定、私鑰與 HTTP 401／403 錯誤會立即提示檢查設定。
 - `report_repo`：受保護設定（納入 `GUARDED_KEYS`），`agora report submit` 查重與送出的目標 GitHub repository（`owner/name` 格式，預設 `"richardjheng/agora"`）。去識別的公開識別名會依設定的 `report_repo` 自動推導（並保留 `agora`、`agora-cli`）。
-- `parties.<ai>.env_passthrough`：字串清單，允許指定的環境變數通過 AI CLI 子程序過濾。Agora 呼叫 Claude Code、Antigravity、Codex 子程序時預設會移除 GitHub 憑證與 Agora 自身控制／App 相關環境變數（`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN`、`AGORA_GITHUB_APP_CONFIG`、`AGORA_REPORT_HISTORY`、`AGORA_REMOTE_PARTIES_CONFIG`，比對不分大小寫），並保留 AI CLI 驗證變數（如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`）、proxy 與系統變數；有變數被移除時僅在診斷紀錄列出鍵名（絕不寫出值）。設定 `env_passthrough` 可放行特定鍵名。
+- `parties.<ai>.env_passthrough`：字串清單，允許指定的環境變數通過 AI CLI 子程序過濾。Agora 呼叫 Claude Code、Antigravity、Codex 子程序時預設會移除 GitHub 憑證與 Agora 自身控制／App 相關環境變數（`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN`、`AGORA_GITHUB_APP_CONFIG`、`AGORA_REPORT_HISTORY`、`AGORA_REMOTE_PARTIES_CONFIG`，比對不分大小寫），並保留 AI CLI 驗證變數（如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`）、proxy 與系統變數；有變數被移除時僅在診斷紀錄列出鍵名（絕不寫出值）。設定 `env_passthrough` 可放行特定鍵名。子程序仍會繼承過濾清單之外的環境變數，包括以自訂名稱設定的機密。此過濾是縱深防禦，AI CLI 仍以使用者權限執行。
 
 `build`、`check` 寫成字串時交給 shell 執行；寫成字串清單時直接執行、不經 shell；寫成清單的清單時依序執行，遇到失敗就停。
 參與的 AI、模型與 Codex 的沙箱模式可用 `agora parties` 或 VSCode 面板調整。
