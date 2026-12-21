@@ -746,5 +746,125 @@ class TestPartiesRedactGitHubTokens(unittest.TestCase):
         self.assertEqual(redacted["safe"], "normal text with ghs_short")
 
 
+class TestApprovalAppReadOnlyAndDestinations(GhAppTestBase):
+    def setUp(self):
+        super().setUp()
+        self.approval_cfg = self.home / ".agora" / "approval-app.json"
+        self.approval_cfg.write_text(
+            json.dumps({
+                "app_id": 654321,
+                "slug": "agora-approval-ro",
+                "private_key_path": str(self.key_path),
+            }),
+            encoding="utf-8",
+        )
+        os.environ.pop(ghapp.APPROVAL_CONFIG_ENV, None)
+
+    def test_validate_api_url_enforces_strict_github_api_destination(self):
+        self.assertEqual(
+            ghapp.validate_api_url("/repos/example/private-repo"),
+            "https://api.github.com/repos/example/private-repo",
+        )
+        self.assertEqual(
+            ghapp.validate_api_url("https://api.github.com/repos/example/private-repo/issues/1"),
+            "https://api.github.com/repos/example/private-repo/issues/1",
+        )
+        for bad in (
+            "",
+            "http://api.github.com/repos/example/private-repo",
+            "https://evil.example/repos/example/private-repo",
+            "https://api.github.com:8443/repos/example/private-repo",
+            "https://user@api.github.com/repos/example/private-repo",
+            "https://user:pass@api.github.com/repos/example/private-repo",
+            "file:///etc/passwd",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ghapp.GhAppError):
+                ghapp.validate_api_url(bad)
+
+    def test_approval_token_uses_independent_config_repo_id_and_readonly_permissions(self):
+        fake_run, _ = self._fake_openssl_run()
+        now_dt = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+        expires_iso = (now_dt + timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        requests = []
+
+        def opener(req, timeout=None):
+            requests.append((req.get_method(), req.full_url, req.data))
+            if req.full_url.endswith("/repos/example/private-repo/installation"):
+                return _FakeResponse({"id": 4444})
+            if req.full_url.endswith("/app/installations/4444/access_tokens"):
+                return _FakeResponse({
+                    "token": "ghs_ApprovalReadOnlyToken_1234567890",
+                    "expires_at": expires_iso,
+                    "repository_selection": "selected",
+                    "permissions": {"issues": "read", "metadata": "read"},
+                    "repositories": [{"id": 246810, "private": True}],
+                })
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        with patch.object(ghapp, "find_openssl", return_value=self.fake_openssl), \
+                patch.object(subprocess, "run", side_effect=fake_run):
+            tok = ghapp.approval_installation_token(
+                "example",
+                "private-repo",
+                246810,
+                workspace=self.workspace,
+                now=now_dt,
+                opener=opener,
+            )
+
+        self.assertEqual(tok, "ghs_ApprovalReadOnlyToken_1234567890")
+        self.assertEqual(requests[0][1], "https://api.github.com/repos/example/private-repo/installation")
+        body = json.loads(requests[1][2].decode("utf-8"))
+        self.assertEqual(body, {"repository_ids": [246810], "permissions": {"issues": "read", "metadata": "read"}})
+
+        # Reject config inside workspace
+        inside_cfg = self.workspace / "approval-app.json"
+        inside_cfg.write_text(self.approval_cfg.read_text(encoding="utf-8"), encoding="utf-8")
+        with self.assertRaises(ghapp.GhAppError):
+            ghapp.approval_installation_token(
+                "example", "private-repo", 246810, workspace=self.workspace, config_file=inside_cfg, opener=opener
+            )
+
+    def test_approval_token_rejects_scope_mismatch_wrong_repo_expired_and_redirects(self):
+        fake_run, _ = self._fake_openssl_run()
+        now_dt = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+        future_iso = (now_dt + timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        past_iso = (now_dt - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+
+        bad_payloads = [
+            {"token": "ghs_x1", "expires_at": future_iso, "permissions": {"issues": "write", "metadata": "read"}, "repositories": [{"id": 246810, "private": True}]},
+            {"token": "ghs_x2", "expires_at": future_iso, "permissions": {"contents": "read", "issues": "read", "metadata": "read"}, "repositories": [{"id": 246810, "private": True}]},
+            {"token": "ghs_x3", "expires_at": future_iso, "permissions": {"metadata": "read"}, "repositories": [{"id": 246810, "private": True}]},
+            {"token": "ghs_x4", "expires_at": future_iso, "permissions": {"issues": "read", "metadata": "read"}, "repositories": [{"id": 999999, "private": True}]},
+            {"token": "ghs_x5", "expires_at": future_iso, "permissions": {"issues": "read", "metadata": "read"}, "repositories": [{"id": 246810, "private": False}]},
+            {"token": "ghs_x6", "expires_at": future_iso, "permissions": {"issues": "read", "metadata": "read"}, "repository_selection": "all"},
+            {"token": "ghs_x7", "expires_at": past_iso, "permissions": {"issues": "read", "metadata": "read"}, "repositories": [{"id": 246810, "private": True}]},
+        ]
+        for payload in bad_payloads:
+            def bad_opener(req, timeout=None, _payload=payload):
+                if req.full_url.endswith("/installation"):
+                    return _FakeResponse({"id": 4444})
+                return _FakeResponse(_payload)
+
+            with self.subTest(payload=payload), \
+                    patch.object(ghapp, "find_openssl", return_value=self.fake_openssl), \
+                    patch.object(subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(ghapp.GhAppError):
+                    ghapp.approval_installation_token(
+                        "example", "private-repo", 246810,
+                        workspace=self.workspace, now=now_dt, opener=bad_opener,
+                    )
+
+        # Redirects (both HTTPError 301/302 and status=302 response) must be rejected
+        for redirect_resp in (_http_error(ghapp.API_BASE, 301, "{}"), _FakeResponse({}, status=302)):
+            def redirect_opener(req, timeout=None, _resp=redirect_resp):
+                if isinstance(_resp, BaseException):
+                    raise _resp
+                return _resp
+
+            with self.subTest(redirect=redirect_resp), self.assertRaises(ghapp.GhAppError):
+                ghapp.approval_repository("example", "private-repo", "ghs_FakeToken_123", opener=redirect_opener)
+
+
 if __name__ == "__main__":
     unittest.main()

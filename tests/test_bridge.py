@@ -919,5 +919,60 @@ class TestGuardsAndNoUserTokenFallback(BridgeTestBase):
         self.assertNotIn(env_gh, err_http)
 
 
+class TestBridgePaginationAndRedirectHelpers(BridgeTestBase):
+    def test_fetch_issue_comments_handles_rel_prev_next_and_rejects_bad_links_or_redirects(self):
+        page2_url = "https://api.github.com/repos/example/private-repo/issues/10/comments?per_page=100&page=2"
+
+        def ok_opener(req, timeout=None):
+            if "page=2" not in req.full_url:
+                return _FakeResponse(
+                    [{"id": 1, "body": "p1"}],
+                    headers={"Link": f'<{page2_url}>; rel="prev next"'},
+                )
+            return _FakeResponse([{"id": 2, "body": "p2"}])
+
+        comments = bridge.fetch_issue_comments(
+            "example",
+            "private-repo",
+            10,
+            bearer_token="ghs_FakeReadOnlyToken_12345",
+            opener=ok_opener,
+            reject_redirects=True,
+        )
+        self.assertEqual([c["id"] for c in comments], [1, 2])
+
+        for bad_link in (
+            '<http://api.github.com/repos/example/private-repo/issues/10/comments?page=2>; rel="next"',
+            '<https://evil.example/comments?page=2>; rel="next"',
+            '<https://api.github.com:8443/repos/example/private-repo/issues/10/comments?page=2>; rel="next"',
+            '<https://user@api.github.com/repos/example/private-repo/issues/10/comments?page=2>; rel="next"',
+        ):
+            def bad_link_opener(req, timeout=None, _link=bad_link):
+                return _FakeResponse([{"id": 1}], headers={"Link": _link})
+
+            with self.subTest(bad_link=bad_link), self.assertRaises(bridge.BridgeError):
+                bridge.fetch_issue_comments(
+                    "example",
+                    "private-repo",
+                    10,
+                    bearer_token="ghs_FakeReadOnlyToken_12345",
+                    opener=bad_link_opener,
+                    reject_redirects=True,
+                )
+
+        def redirect_opener(req, timeout=None):
+            return _FakeResponse({}, status=302)
+
+        with self.assertRaises(bridge.BridgeError):
+            bridge.fetch_issue_comments(
+                "example",
+                "private-repo",
+                10,
+                bearer_token="ghs_FakeReadOnlyToken_12345",
+                opener=redirect_opener,
+                reject_redirects=True,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

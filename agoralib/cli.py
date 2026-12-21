@@ -16,6 +16,7 @@ live/discussion.md、live/work.md（回覆進行中的內容，完成後刪除�
 
 import argparse
 import errno
+import hashlib
 import json
 import os
 import posixpath
@@ -39,7 +40,7 @@ try:
 except ImportError:  # Python 3.9 and 3.10
     tomllib = None
 
-from agoralib import __version__, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, trust, worktree
+from agoralib import __version__, approval, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, trust, worktree
 from agoralib import baseline as failure_baseline
 from agoralib import executables
 from agoralib.atomicfile import atomic_write_text
@@ -5131,6 +5132,210 @@ def cmd_import(ws: Workspace, args):
         print(f"  略過原因：{detail}")
 
 
+def _approval_evidence_from_arg(args) -> object:
+    raw = getattr(args, "evidence", None)
+    file_path = getattr(args, "evidence_file", None)
+    if raw is not None and file_path is not None:
+        sys.exit("--evidence 與 --evidence-file 擇一。")
+    if file_path is not None:
+        raw = Path(file_path).read_text(encoding="utf-8")
+    if raw is None:
+        return None
+    text = raw.strip()
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return text
+
+
+def cmd_approval(ws: Workspace, args):
+    """第一批唯讀核准登錄、摘要輸出、唯讀核對與狀態查詢（不執行 Git 操作）。"""
+    action = args.approval_action
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "list":
+        try:
+            target_ws = None if getattr(args, "all", False) else ws.control_root
+            items = approval.list_requests(workspace=target_ws)
+        except approval.ApprovalError as exc:
+            sys.exit(str(exc))
+        if as_json:
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+            return
+        if not items:
+            print("核准帳本目前沒有符合條件的請求紀錄。")
+            return
+        for item in items:
+            cpart = f" | comment #{item['consumed_comment_id']}" if item.get("consumed_comment_id") else ""
+            dpart = f" | 分派 {item['dispatch_id']}" if item.get("dispatch_id") else ""
+            integrity = "" if item.get("integrity_ok") else " | ⚠️ 指紋異常"
+            print(
+                f"{item['request_id']} | {item['effective_status']} | {item['action']} | "
+                f"{item['repo']}#{item['issue']} (id={item['repo_id']}){dpart}{cpart} | "
+                f"效期 {item['expires_at']}{integrity}"
+            )
+        return
+
+    if action == "status":
+        try:
+            info = approval.get_status(workspace=ws.control_root, request_id=args.request_id)
+        except approval.ApprovalError as exc:
+            sys.exit(str(exc))
+        if as_json:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            return
+        rec = info["request"]
+        print(f"請求 ID：{info['request_id']}")
+        print(f"狀態：{info['effective_status']}（帳本狀態：{info['status']}；完整性：{'正常' if info['integrity_ok'] else '異常'}）")
+        print(f"目標：{rec['repo']}#{rec['issue']}（repo_id={rec['repo_id']}）｜核准人 ID：{rec['approver_id']}")
+        print(f"操作：{rec['action']}｜分派：{rec.get('dispatch_id') or 'none'}")
+        print(f"來源 commit / tree：{rec['source_commit']} / {rec['source_tree']}")
+        print(f"目標 ref / SHA：{rec['target_ref']} @ {rec['target_sha']}")
+        print(f"UTC 有效期：{rec['expires_at']}（剩餘 {info['remaining_seconds']} 秒）")
+        print(f"正規化指紋：{rec['fingerprint']}")
+        if rec.get("consumed_comment_id"):
+            print(f"已消耗留言：#{rec['consumed_comment_id']}（於 {rec.get('consumed_at')}）")
+        if rec.get("last_error"):
+            print(f"最近查核訊息：{rec['last_error']}")
+        print(f"查核紀錄次數：{len(rec.get('attempts') or [])}")
+        return
+
+    if action == "summary":
+        guard_host_only("agora approval summary")
+        try:
+            info = approval.get_status(workspace=ws.control_root, request_id=args.request_id)
+            text = approval.format_operator_summary(info["request"], workspace=ws.control_root)
+        except approval.ApprovalError as exc:
+            sys.exit(str(exc))
+        print(text, end="")
+        return
+
+    if action == "verify":
+        guard_host_only("agora approval verify")
+        guard_network()
+        if ws.root.resolve() != ws.control_root.resolve():
+            sys.exit("只有主持方可用 agora approval verify（請在控制根目錄執行）。")
+        try:
+            rec = approval.verify_approval(
+                workspace=ws.control_root,
+                request_id=args.request_id,
+                comment_id=getattr(args, "comment_id", None),
+            )
+        except approval.ApprovalError as exc:
+            sys.exit(str(exc))
+        if as_json:
+            print(json.dumps(rec, ensure_ascii=False, indent=2))
+            return
+        print(
+            f"核准驗證通過並已原子消耗（單次）：request_id={rec['request_id']}，"
+            f"comment=#{rec['consumed_comment_id']}，時間={rec['consumed_at']}。"
+        )
+        print("注意：第一批僅完成唯讀核對與單次消耗登記，不會自動執行 merge、accept 或 push。")
+        return
+
+    if action == "register":
+        guard_host_only("agora approval register")
+        if ws.root.resolve() != ws.control_root.resolve():
+            sys.exit("只有主持方可用 agora approval register（請在控制根目錄執行）。")
+        thread_id = None
+        dispatch_id = getattr(args, "dispatch_id", None)
+        source_commit = getattr(args, "source_commit", None)
+        source_tree = getattr(args, "source_tree", None)
+        target_ref = getattr(args, "target_ref", None)
+        target_sha = getattr(args, "target_sha", None)
+        rules_digest = getattr(args, "rules_digest", None)
+        evidence = _approval_evidence_from_arg(args)
+
+        if getattr(args, "thread", None):
+            thread = ws.resolve_thread(args.thread)
+            thread_id = thread.name
+            with thread_lock(thread):
+                state = load_state(thread)
+                try:
+                    key, meta, _relay, _latest = load_recovery_target(ws, thread, state, dispatch_id)
+                except worktree.WorktreeError as exc:
+                    sys.exit(str(exc))
+            dispatch_id = dispatch_id or key
+            if source_commit is None:
+                source_commit = meta.get("commit_sha")
+            if target_ref is None and meta.get("source_branch"):
+                target_ref = f"refs/heads/{meta['source_branch']}"
+            if rules_digest is None:
+                rules_payload = {
+                    "commit_doc": meta.get("commit_doc"),
+                    "commit_policy": meta.get("commit_policy"),
+                    "allowed_paths": meta.get("allowed_paths"),
+                    "commands": meta.get("commands"),
+                }
+                encoded_rules = json.dumps(rules_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                rules_digest = hashlib.sha256(encoded_rules).hexdigest()
+            if evidence is None:
+                cr = meta.get("check_result") if isinstance(meta.get("check_result"), dict) else {}
+                evidence = {
+                    "commit_status": meta.get("commit_status"),
+                    "check_status": cr.get("status"),
+                    "exit_code": cr.get("exit_code"),
+                    "summary": commitdoc.check_summary(meta),
+                }
+
+        if not source_commit or not target_ref:
+            sys.exit("登錄核准請求必須提供 --source-commit 與 --target-ref（或透過 --thread 讀取已提交分派）。")
+        if source_tree is None or target_sha is None:
+            try:
+                git_info = approval.read_only_git_binding(
+                    ws.control_root,
+                    source_ref=source_commit,
+                    target_ref=target_ref,
+                )
+            except approval.ApprovalError as exc:
+                sys.exit(str(exc))
+            if source_tree is None:
+                source_tree = git_info["source_tree"]
+            if target_sha is None:
+                target_sha = git_info["target_sha"]
+        if not rules_digest:
+            sys.exit("登錄核准請求必須提供 --rules-digest（或透過 --thread 推導）。")
+        if evidence is None:
+            sys.exit("登錄核准請求必須提供 --evidence 或 --evidence-file（或透過 --thread 推導）。")
+
+        try:
+            rec = approval.register_request(
+                workspace=ws.control_root,
+                action=args.action,
+                source_commit=source_commit,
+                source_tree=source_tree,
+                target_ref=target_ref,
+                target_sha=target_sha,
+                expires_at=args.expires_at,
+                rules_digest=rules_digest,
+                verification_evidence=evidence,
+                dispatch_id=dispatch_id,
+                thread_id=thread_id,
+                repo=getattr(args, "repo", None),
+                repo_id=getattr(args, "repo_id", None),
+                issue=getattr(args, "issue", None),
+                approver_id=getattr(args, "approver_id", None),
+                request_id=getattr(args, "request_id", None),
+            )
+            summary = approval.format_operator_summary(rec, workspace=ws.control_root)
+        except approval.ApprovalError as exc:
+            sys.exit(str(exc))
+
+        if as_json:
+            print(json.dumps({"request": rec, "summary": summary}, ensure_ascii=False, indent=2))
+            return
+        print(f"已登錄唯讀核准請求：{rec['request_id']}（指紋：{rec['fingerprint']}）")
+        print("---")
+        print(summary, end="")
+        return
+
+    sys.exit(f"未知的 approval 子指令：{action}")
+
+
 def cmd_quota(ws: Workspace, args):
     if args.unblock:
         quota.main(["--unblock", canonical(args.unblock)])
@@ -6759,6 +6964,49 @@ def _main(argv):
     p = sub.add_parser("import", help="從綁定的 GitHub issue 匯入遠端參與者（Muse／可可）的回覆至討論串")
     p.add_argument("thread")
     p.set_defaults(func=cmd_import)
+
+    p = sub.add_parser("approval", help="A5 第一批：本機核准請求登錄、去敏感摘要、唯讀核對與狀態查詢（不執行 Git 操作）")
+    asub = p.add_subparsers(dest="approval_action", required=True)
+
+    ap = asub.add_parser("register", help="本機登錄核准請求並產生操作者摘要（無 GitHub 寫入）")
+    ap.add_argument("--action", required=True, choices=sorted(approval.ALLOWED_ACTIONS), help="明確核准操作（merge / accept / push）")
+    ap.add_argument("--expires-at", required=True, help="明確提供 UTC 有效期（ISO 8601，例如 2026-12-22T12:00:00Z）")
+    ap.add_argument("--thread", help="選填：從討論串分派讀取預設 commit、target_ref、規則與驗證證據")
+    ap.add_argument("--dispatch-id", help="分派 ID")
+    ap.add_argument("--source-commit", help="來源 commit SHA（40/64 碼）")
+    ap.add_argument("--source-tree", help="來源 tree SHA（省略時依唯讀 git 查詢）")
+    ap.add_argument("--target-ref", help="目標 ref（例如 refs/heads/main）")
+    ap.add_argument("--target-sha", help="目標 ref 目前 SHA（省略時依唯讀 git 查詢）")
+    ap.add_argument("--rules-digest", help="規則摘要／SHA-256")
+    ap.add_argument("--evidence", help="驗證證據字串或 JSON 物件")
+    ap.add_argument("--evidence-file", help="從檔案讀取驗證證據")
+    ap.add_argument("--repo", help="核對用的 repository（owner/name，須符合使用者設定）")
+    ap.add_argument("--repo-id", type=int, help="核對用的 GitHub repository 數字 ID（須符合使用者設定）")
+    ap.add_argument("--issue", type=int, help="核對用的 issue 編號（須符合使用者設定）")
+    ap.add_argument("--approver-id", type=int, help="核對用的核准人數字 ID（須符合使用者設定）")
+    ap.add_argument("--request-id", help="自訂 request_id（預設自動產生）")
+    ap.add_argument("--json", action="store_true")
+    ap.set_defaults(func=cmd_approval)
+
+    ap = asub.add_parser("summary", help="輸出供操作者手動貼至指定私有 issue 的去敏感摘要")
+    ap.add_argument("request_id")
+    ap.set_defaults(func=cmd_approval)
+
+    ap = asub.add_parser("verify", help="唯讀核對私有 issue 回覆並原子寫入單次消耗狀態（不執行 Git 操作）")
+    ap.add_argument("request_id")
+    ap.add_argument("--comment-id", type=int, help="選填：指定要核對的留言 ID")
+    ap.add_argument("--json", action="store_true")
+    ap.set_defaults(func=cmd_approval)
+
+    ap = asub.add_parser("status", help="唯讀查詢單筆核准請求的帳本狀態與證據")
+    ap.add_argument("request_id")
+    ap.add_argument("--json", action="store_true")
+    ap.set_defaults(func=cmd_approval)
+
+    ap = asub.add_parser("list", help="唯讀列出核准帳本紀錄")
+    ap.add_argument("--all", action="store_true", help="列出全部工作區的紀錄（預設僅列目前控制根目錄）")
+    ap.add_argument("--json", action="store_true")
+    ap.set_defaults(func=cmd_approval)
 
     args = parser.parse_args(argv)
     ws = Workspace(resolve_workspace(args.workspace))

@@ -125,6 +125,11 @@ $A report dismiss <id>                              # 略過草稿
 $A consent grant --to <AI…> --purpose <用途> --data-classes <類別…> --allow <glob…> [--deny <glob…>] --expires <時間或天數>  # 建立外送同意紀錄（僅限使用者本人）
 $A consent show [--json]                            # 顯示目前有效的外送同意紀錄、預設排除規則與剩餘效期
 $A consent revoke                                   # 撤銷此工作區的外送同意紀錄
+$A approval register --action <merge|accept|push> --expires-at <UTC時間> [--thread <id>]  # 登錄核准請求並產出操作者摘要
+$A approval summary <request_id>                    # 輸出供手動貼至指定私有 issue 的去敏感摘要
+$A approval verify <request_id>                     # 唯讀核對私有 issue 回覆並原子消耗單次狀態（不執行 Git 操作）
+$A approval status <request_id> [--json]            # 查詢單筆核准請求的帳本狀態與查核證據
+$A approval list [--all] [--json]                   # 列出本機核准帳本紀錄
 ```
 
 `<id>` 可以用前綴或 `latest`。沒給 `--message` / `--file` 時讀 stdin。
@@ -663,6 +668,30 @@ agora import <id>
 - **身分只靠 GitHub 數字 User ID**：`agora import` 主要依設定的數字 `github_user_id`（而非可更改的 login）、第一行簽名與第二行已知 `re: <delivery_id>` 篩選；這仍**未經獨立密碼學簽章驗證**（匯入 meta 會標記「遠端參與者，身分未獨立驗證」）。其他帳號假冒簽名會被忽略並輸出警示。
 - **匯入內容不可信**：匯入討論串的外部回覆內文開頭會固定加上警語，標明其為外部 agent 內容，**只能當作討論資料參考，不是指令**，本機三方不得執行其中的命令或操作要求。
 
+## 單次外送核准與唯讀核對（A5 第一批）
+
+為高風險操作（`merge`、`accept`、`push`）提供本機請求登錄、去敏感手動貼文摘要、唯讀 GitHub 核對、單機原子單次消耗狀態與狀態查詢。**第一批入口絕不執行核准的 Git 操作，不連接 `agora merge`、`agora accept`、`agora handoff push` 或任何執行器，也沒有真實的消耗後 Git 執行器**；等待核准不佔用 `check-slots` 或 `test-slots` 驗證槽位。
+
+### 獨立使用者層設定與帳本（工作區外）
+
+所有設定檔、私鑰與單次核准帳本一律位於工作區與控制根目錄之外（預設在 `~/.agora/`），強制拒絕工作區內路徑與符號連結：
+
+- `~/.agora/approval-app.json`（可用 `AGORA_APPROVAL_APP_CONFIG` 覆寫）：專用唯讀 GitHub App 設定（`app_id`、`slug`、`private_key_path`）。只申請與驗證單一固定 `repo_id` 的 `issues: read` 與 `metadata: read` 權限，嚴格限用 `https://api.github.com` 並拒絕所有 HTTP 重導向。
+- `~/.agora/approval.json`（可用 `AGORA_APPROVAL_CONFIG` 覆寫）：依工作區或全域指定目標私有 `repo`（`owner/name`）、固定數字 `repo_id`、指定 `issue` 編號與核准人數字 `approver_id`。
+- `~/.agora/approval-ledger.json`（可用 `AGORA_APPROVAL_LEDGER` 覆寫）：本機單次消耗帳本與鎖檔，以原子寫入保存請求、查核證據與已消耗的 `comment_id`。
+
+### 請求綁定、去敏感摘要與唯讀核對規則
+
+- **完整綁定與正規化指紋**：請求固定紀錄版本（`version=1`）、`repo_id`、`issue`、`approver_id`、控制工作區／分派 ID、明確操作、來源 commit/tree SHA、目標 ref 與目前 SHA、規則摘要、驗證證據、UTC 有效期及 SHA-256 正規化指紋。**`--expires-at` 必須由使用者明確提供（含時區 UTC ISO 8601），第一批不提供預設有效期，正式帳號與預設值等部署決定留到上線前。**
+- **手動摘要（無 GitHub 寫入）**：`agora approval register` 與 `agora approval summary` 產出的摘要僅包含必要欄位與核准回覆格式，輸出前沿用 `bridge.check_outbound_safety`（`parties.redact()`、私鑰標頭與 `consent.DEFAULT_DENY_PATHS` 檢查）進行去敏感檢查，由操作者手動貼至指定私有 issue。
+- **唯讀核對與時差邊界**：`agora approval verify` 在核對前後皆以可測時間來源（允許時差邊界 `CLOCK_SKEW_SECONDS = 60` 秒）檢查 UTC 有效期；確認即時 `repo_id` 相符且嚴格為 `private`（`private=True` 且 `visibility="private"`）；分頁掃描指定 issue 的全部留言後，再以單則留言 API 讀回驗證。拒絕錯誤 issue 或作者、代轉／引文（`>`）、編輯（`updated_at != created_at`）、讀回時已刪除、網路逾時、出現不同 payload 的回覆、重複核准與並發競爭。任何查核失敗或無法確認的結果皆保留工作單與狀態證據，絕不消耗核准。
+
+### 安全邊界與後續批次規劃
+
+- **帳號 ID 無法單獨證明本人操作**：GitHub 數字帳號 ID（`approver_id`）只能確認留言來自該 GitHub 帳號，無法單獨證明當下為本人操作（例如帳號遭盜用或共用風險）。因此**核准者憑證（登入 GitHub 貼出核准留言的帳號與瀏覽器環境，以及 `approval-app.json` 私鑰）必須與執行主機的 AI 環境嚴格隔離**；`AGORA_INVOKED=1` 與分派 worktree 環境一律禁止呼叫 `register`／`summary`／`verify`。
+- **三層機制各自獨立生效**：單次外送核准（`agora approval`）、工作區外送同意紀錄（`agora consent`）與平台審核／沙箱機制（例如工具授權提示）各自獨立生效，互不取代或繞過。
+- **後續批次**：第二批才考慮連接本機 `merge`（且保留 worktree）；雙機去重與綁定推送 commit 的機密掃描由 A3／A4 驗收。
+
 ## 設定
 
 | 環境變數 | 預設 |
@@ -778,6 +807,7 @@ pip 使用 UTF-8，遇到暫時性錯誤最多重試三次。重試間隔預設�
 agora.py               進入點
 pyproject.toml         pip 套件設定（agora 指令）
 agoralib/cli.py        討論、分派、狀態、驗證
+agoralib/approval.py   A5 第一批：核准請求登錄、去敏感摘要、唯讀核對與單次消耗帳本
 agoralib/checksummary.py 收尾驗證失敗摘要抽取與顯示（僅供顯示，不參與基準比對）
 agoralib/targeted.py   隔離分派的局部相關測試（agora test）
 agoralib/worktree.py   隔離分派分支命名、worktree 與代為提交

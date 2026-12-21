@@ -54,6 +54,12 @@ HANDOFF_ALLOWED_PERMISSIONS: Mapping[str, FrozenSet[str]] = {
     "metadata": frozenset({"read"}),
 }
 HANDOFF_CONFIG_FILENAME = "handoff-app.json"
+APPROVAL_ALLOWED_PERMISSIONS: Mapping[str, FrozenSet[str]] = {
+    "issues": frozenset({"read"}),
+    "metadata": frozenset({"read"}),
+}
+APPROVAL_CONFIG_ENV = "AGORA_APPROVAL_APP_CONFIG"
+APPROVAL_CONFIG_FILENAME = "approval-app.json"
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -110,6 +116,37 @@ def config_path(path: Optional[Union[str, Path]] = None) -> Path:
     if env_path:
         return Path(env_path).expanduser()
     return Path.home() / ".agora" / DEFAULT_CONFIG_FILENAME
+
+
+def approval_config_path(path: Optional[Union[str, Path]] = None) -> Path:
+    """回傳唯讀核准 GitHub App 設定檔路徑（明確參數 > 環境變數 > ~/.agora/approval-app.json）。"""
+    if path is not None:
+        return Path(path).expanduser()
+    env_path = os.environ.get(APPROVAL_CONFIG_ENV)
+    if env_path:
+        return Path(env_path).expanduser()
+    return Path.home() / ".agora" / APPROVAL_CONFIG_FILENAME
+
+
+def validate_api_url(url_or_path: str) -> str:
+    """驗證請求目標嚴格屬於 https://api.github.com 且無額外使用者資訊或自訂連接埠。"""
+    if not isinstance(url_or_path, str) or not url_or_path.strip():
+        raise GhAppError("GitHub API 目的地不可為空")
+    candidate = url_or_path.strip()
+    if candidate.startswith("/"):
+        candidate = f"{API_BASE}{candidate}"
+    parsed = urllib.parse.urlsplit(candidate)
+    base = urllib.parse.urlsplit(API_BASE)
+    if (
+        parsed.scheme != base.scheme
+        or parsed.netloc.lower() != base.netloc.lower()
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or not parsed.path.startswith("/")
+    ):
+        raise GhAppError("GitHub API 目的地不在允許的 api.github.com 網域，已拒絕請求。")
+    return candidate
 
 
 def validate_private_key_path(
@@ -501,8 +538,9 @@ def _request_json(
     owner: Optional[str] = None,
     repo: Optional[str] = None,
     slug: Optional[str] = None,
+    reject_redirects: bool = False,
 ) -> Dict[str, Any]:
-    url = f"{API_BASE}{path}"
+    url = validate_api_url(path)
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": API_VERSION,
@@ -524,10 +562,25 @@ def _request_json(
     try:
         resp = call(req, timeout=timeout)
         with resp:
+            status = getattr(resp, "status", None)
+            if status is None and callable(getattr(resp, "getcode", None)):
+                status = resp.getcode()
+            if reject_redirects and isinstance(status, int) and 300 <= status < 400:
+                raise GhAppError(
+                    f"GitHub API 回傳重導向（HTTP {status}），已拒絕跟隨。",
+                    status_code=status,
+                    secrets=secrets,
+                )
             raw_bytes = resp.read()
     except urllib.error.HTTPError as exc:
         with exc:
             detail = _extract_http_error_detail(exc, *secrets)
+        if reject_redirects and 300 <= exc.code < 400:
+            raise GhAppError(
+                f"GitHub API 回傳重導向（HTTP {exc.code}），已拒絕跟隨。",
+                status_code=exc.code,
+                secrets=secrets,
+            ) from exc
         msg = _http_error_message(
             exc.code,
             context=context,
@@ -593,6 +646,7 @@ def _fetch_installation_id(
     opener: Optional[Callable[..., Any]] = None,
     timeout: int = DEFAULT_TIMEOUT,
     openssl_path: Optional[str] = None,
+    reject_redirects: bool = False,
 ) -> int:
     owner_clean = _validate_repo_segment(owner, "owner")
     repo_clean = _validate_repo_segment(repo, "repo")
@@ -622,6 +676,7 @@ def _fetch_installation_id(
         context="installation",
         owner=owner_clean,
         repo=repo_clean,
+        reject_redirects=reject_redirects,
     )
     inst_id = data.get("id")
     if type(inst_id) is not int or inst_id <= 0:
@@ -827,51 +882,114 @@ def bot_identity(
     )
 
 
-class _HandoffNoRedirect(urllib.request.HTTPRedirectHandler):
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # A moved repo must be checked again, and its token must never follow a redirect.
         return None
 
 
-def _handoff_api_opener():
-    return urllib.request.build_opener(_HandoffNoRedirect()).open
+_HandoffNoRedirect = _NoRedirectHandler
+
+
+def _no_redirect_opener():
+    return urllib.request.build_opener(_NoRedirectHandler()).open
+
+
+_handoff_api_opener = _no_redirect_opener
+
+
+def _scoped_repo_id_installation_token(
+    owner: str,
+    repo: str,
+    repo_id: int,
+    *,
+    config_path_value: Path,
+    allowed_permissions: Mapping[str, FrozenSet[str]],
+    label: str,
+    workspace: Path,
+    now: Optional[Union[int, float, datetime]] = None,
+    opener: Optional[Callable[..., Any]] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+    openssl_path: Optional[str] = None,
+    require_private_in_token: bool = False,
+) -> str:
+    if type(repo_id) is not int or repo_id <= 0:
+        raise GhAppError(f"{label} repository ID 必須是正整數")
+    if executables.is_within(config_path_value, workspace):
+        raise GhAppError(f"{label} App 設定檔必須位於工作區外")
+    cfg = load_config(config_path_value, workspace=workspace)
+    effective_opener = opener if opener is not None else _no_redirect_opener()
+    current_ts = _now_ts(now)
+    installation_id = _fetch_installation_id(
+        cfg,
+        owner,
+        repo,
+        cache={},
+        lock=threading.Lock(),
+        workspace=workspace,
+        now=current_ts,
+        opener=effective_opener,
+        timeout=timeout,
+        openssl_path=openssl_path,
+        reject_redirects=True,
+    )
+    jwt_kwargs: Dict[str, Any] = {"workspace": workspace}
+    if now is not None:
+        jwt_kwargs["now"] = current_ts
+    if openssl_path is not None:
+        jwt_kwargs["openssl_path"] = openssl_path
+    jwt_token = create_jwt(cfg.app_id, cfg.private_key_path, **jwt_kwargs)
+    permissions = {name: next(iter(levels)) for name, levels in allowed_permissions.items()}
+    data = _request_json(
+        "POST",
+        f"/app/installations/{installation_id}/access_tokens",
+        bearer_token=jwt_token,
+        body={"repository_ids": [repo_id], "permissions": permissions},
+        timeout=timeout,
+        opener=effective_opener,
+        context="access_token",
+        owner=owner,
+        repo=repo,
+        reject_redirects=True,
+    )
+    token = data.get("token")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", token):
+        raise GhAppError(f"GitHub API 回應缺少有效的 {label} installation token")
+    if _parse_iso_utc(data.get("expires_at"), "expires_at") <= current_ts:
+        raise GhAppError(f"GitHub API 回傳的 {label} installation token 已過期", secrets=(token,))
+    returned_perms = data.get("permissions")
+    if returned_perms != permissions:
+        raise GhAppError(f"GitHub API 回傳的 {label} installation token 權限與縮權請求不符", secrets=(token,))
+    selection = data.get("repository_selection")
+    if selection is not None and selection != "selected":
+        raise GhAppError(f"GitHub API 回傳的 {label} installation token repository_selection 必須為 selected", secrets=(token,))
+    repositories = data.get("repositories")
+    if repositories is not None:
+        if (
+            not isinstance(repositories, list)
+            or len(repositories) != 1
+            or not isinstance(repositories[0], dict)
+            or repositories[0].get("id") != repo_id
+        ):
+            raise GhAppError(f"GitHub API 回傳的 {label} installation token repository 範圍不符", secrets=(token,))
+        if require_private_in_token and "private" in repositories[0] and repositories[0].get("private") is not True:
+            raise GhAppError(f"GitHub API 回傳的 {label} installation token 目標 repository 非 private", secrets=(token,))
+    return token
 
 
 def handoff_installation_token(owner: str, repo: str, repo_id: int, *, workspace: Path,
                                opener: Optional[Callable[..., Any]] = None) -> str:
     """Mint a fresh, single-repository Contents token using the user-level handoff App."""
-    if type(repo_id) is not int or repo_id <= 0:
-        raise GhAppError("handoff repository ID 必須是正整數")
-    path = Path.home() / ".agora" / HANDOFF_CONFIG_FILENAME
-    if executables.is_within(path, workspace):
-        raise GhAppError("handoff App 設定檔必須位於工作區外")
-    cfg = load_config(path, workspace=workspace)
-    opener = opener if opener is not None else _handoff_api_opener()
-    installation_id = _fetch_installation_id(
-        cfg, owner, repo, cache={}, lock=threading.Lock(), workspace=workspace, opener=opener,
+    return _scoped_repo_id_installation_token(
+        owner,
+        repo,
+        repo_id,
+        config_path_value=Path.home() / ".agora" / HANDOFF_CONFIG_FILENAME,
+        allowed_permissions=HANDOFF_ALLOWED_PERMISSIONS,
+        label="handoff",
+        workspace=workspace,
+        opener=opener,
     )
-    jwt_token = create_jwt(cfg.app_id, cfg.private_key_path, workspace=workspace)
-    permissions = {name: next(iter(levels)) for name, levels in HANDOFF_ALLOWED_PERMISSIONS.items()}
-    data = _request_json(
-        "POST", f"/app/installations/{installation_id}/access_tokens",
-        bearer_token=jwt_token, body={"repository_ids": [repo_id], "permissions": permissions},
-        opener=opener, context="access_token", owner=owner, repo=repo,
-    )
-    token = data.get("token")
-    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", token):
-        raise GhAppError("GitHub API 回應缺少有效的 handoff installation token")
-    if _parse_iso_utc(data.get("expires_at"), "expires_at") <= time.time():
-        raise GhAppError("GitHub API 回傳的 handoff installation token 已過期")
-    returned_perms = data.get("permissions")
-    if returned_perms != permissions:
-        raise GhAppError("GitHub API 回傳的 handoff installation token 權限與縮權請求不符")
-    repositories = data.get("repositories")
-    if repositories is not None and (
-        not isinstance(repositories, list) or len(repositories) != 1
-        or not isinstance(repositories[0], dict) or repositories[0].get("id") != repo_id
-    ):
-        raise GhAppError("GitHub API 回傳的 handoff installation token repository 範圍不符")
-    return token
 
 
 def handoff_repository(owner: str, repo: str, token: str, *,
@@ -881,7 +999,115 @@ def handoff_repository(owner: str, repo: str, token: str, *,
     repo_q = urllib.parse.quote(_validate_repo_segment(repo, "repo"), safe="")
     return _request_json(
         "GET", f"/repos/{owner_q}/{repo_q}", bearer_token=token,
-        opener=opener if opener is not None else _handoff_api_opener(),
+        opener=opener if opener is not None else _no_redirect_opener(),
+        reject_redirects=True,
+    )
+
+
+def approval_installation_token(
+    owner: str,
+    repo: str,
+    repo_id: int,
+    *,
+    workspace: Path,
+    config_file: Optional[Union[str, Path]] = None,
+    now: Optional[Union[int, float, datetime]] = None,
+    opener: Optional[Callable[..., Any]] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+    openssl_path: Optional[str] = None,
+) -> str:
+    """使用獨立使用者層設定簽發單一 repo（固定 repo_id）且唯讀（issues: read, metadata: read）的 token。"""
+    return _scoped_repo_id_installation_token(
+        owner,
+        repo,
+        repo_id,
+        config_path_value=approval_config_path(config_file),
+        allowed_permissions=APPROVAL_ALLOWED_PERMISSIONS,
+        label="approval",
+        workspace=workspace,
+        now=now,
+        opener=opener,
+        timeout=timeout,
+        openssl_path=openssl_path,
+        require_private_in_token=True,
+    )
+
+
+def approval_repository(
+    owner: str,
+    repo: str,
+    token: str,
+    *,
+    opener: Optional[Callable[..., Any]] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> Dict[str, Any]:
+    """以唯讀 approval token 查詢 repository 即時中繼資料（拒絕重導向）。"""
+    owner_q = urllib.parse.quote(_validate_repo_segment(owner, "owner"), safe="")
+    repo_q = urllib.parse.quote(_validate_repo_segment(repo, "repo"), safe="")
+    return _request_json(
+        "GET",
+        f"/repos/{owner_q}/{repo_q}",
+        bearer_token=token,
+        timeout=timeout,
+        opener=opener if opener is not None else _no_redirect_opener(),
+        context="approval_repo",
+        owner=owner,
+        repo=repo,
+        reject_redirects=True,
+    )
+
+
+def approval_issue(
+    owner: str,
+    repo: str,
+    issue: int,
+    token: str,
+    *,
+    opener: Optional[Callable[..., Any]] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> Dict[str, Any]:
+    """以唯讀 approval token 查詢指定 issue 中繼資料（拒絕重導向）。"""
+    if type(issue) is not int or issue <= 0:
+        raise GhAppError("issue 編號必須是正整數")
+    owner_q = urllib.parse.quote(_validate_repo_segment(owner, "owner"), safe="")
+    repo_q = urllib.parse.quote(_validate_repo_segment(repo, "repo"), safe="")
+    return _request_json(
+        "GET",
+        f"/repos/{owner_q}/{repo_q}/issues/{issue}",
+        bearer_token=token,
+        timeout=timeout,
+        opener=opener if opener is not None else _no_redirect_opener(),
+        context="approval_issue",
+        owner=owner,
+        repo=repo,
+        reject_redirects=True,
+    )
+
+
+def approval_issue_comment(
+    owner: str,
+    repo: str,
+    comment_id: int,
+    token: str,
+    *,
+    opener: Optional[Callable[..., Any]] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> Dict[str, Any]:
+    """以唯讀 approval token 讀回單則 issue 留言（拒絕重導向）。"""
+    if type(comment_id) is not int or comment_id <= 0:
+        raise GhAppError("comment_id 必須是正整數")
+    owner_q = urllib.parse.quote(_validate_repo_segment(owner, "owner"), safe="")
+    repo_q = urllib.parse.quote(_validate_repo_segment(repo, "repo"), safe="")
+    return _request_json(
+        "GET",
+        f"/repos/{owner_q}/{repo_q}/issues/comments/{comment_id}",
+        bearer_token=token,
+        timeout=timeout,
+        opener=opener if opener is not None else _no_redirect_opener(),
+        context="approval_comment",
+        owner=owner,
+        repo=repo,
+        reject_redirects=True,
     )
 
 

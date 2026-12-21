@@ -56,6 +56,7 @@ _JWT_INLINE_RE = re.compile(
 _OUTBOUND_HEADER_RE = re.compile(r"^<!--\s*agora:dir=outbound\b(?P<attrs>.*?)-->$")
 _DELIVERY_ATTR_RE = re.compile(r"\bdelivery=(?P<id>[A-Za-z0-9._-]+)\b")
 _REPLY_REF_RE = re.compile(r"^re:\s*(?P<id>[A-Za-z0-9._-]+)\s*$", re.IGNORECASE)
+_LINK_REL_RE = re.compile(r'<([^>]+)>\s*;\s*[^,]*\brel="([^"]*)"')
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>\s*;\s*[^,]*\brel="next"')
 _SHA_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_])[0-9a-f]{7,40}(?![A-Za-z0-9_])")
 _LINE_SUFFIX_RE = re.compile(r":\d+(?:[-:]\d+)?$")
@@ -575,15 +576,18 @@ def _header_value(resp: Any, name: str) -> Optional[str]:
 def _next_page_url(link_header: Optional[str]) -> Optional[str]:
     if not link_header:
         return None
-    match = _LINK_NEXT_RE.search(link_header)
-    if not match:
+    next_url: Optional[str] = None
+    for match in _LINK_REL_RE.finditer(link_header):
+        rels = match.group(2).split()
+        if "next" in rels:
+            next_url = match.group(1).strip()
+            break
+    if not next_url:
         return None
-    next_url = match.group(1).strip()
-    parsed = urllib.parse.urlsplit(next_url)
-    base = urllib.parse.urlsplit(API_BASE)
-    if parsed.scheme != base.scheme or parsed.netloc.lower() != base.netloc.lower():
-        raise BridgeError("GitHub API 分頁 Link 標頭指向非預期的網域，已中止讀取。")
-    return next_url
+    try:
+        return ghapp.validate_api_url(next_url)
+    except ghapp.GhAppError as exc:
+        raise BridgeError("GitHub API 分頁 Link 標頭指向非預期的網域，已中止讀取。") from exc
 
 
 def _github_request(
@@ -594,11 +598,15 @@ def _github_request(
     body: Optional[Mapping[str, Any]] = None,
     timeout: int = DEFAULT_TIMEOUT,
     opener: Optional[Callable[..., Any]] = None,
+    reject_redirects: bool = False,
 ) -> Tuple[Any, Optional[str]]:
     """以 ghapp 簽發的 installation token 呼叫 GitHub REST API，回傳 (JSON 結果, Link 標頭)。"""
     if not bearer_token:
         raise BridgeError("缺少 GitHub App installation token")
-    url = url_or_path if url_or_path.startswith("https://") else f"{API_BASE}{url_or_path}"
+    try:
+        url = ghapp.validate_api_url(url_or_path)
+    except ghapp.GhAppError as exc:
+        raise BridgeError(str(exc), secrets=(bearer_token,)) from exc
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": API_VERSION,
@@ -616,10 +624,25 @@ def _github_request(
     try:
         resp = call(req, timeout=timeout)
         with resp:
+            status = getattr(resp, "status", None)
+            if status is None and callable(getattr(resp, "getcode", None)):
+                status = resp.getcode()
+            if reject_redirects and isinstance(status, int) and 300 <= status < 400:
+                raise BridgeError(
+                    f"GitHub API {method} 回傳重導向（HTTP {status}），已拒絕跟隨。",
+                    status_code=status,
+                    secrets=(bearer_token,),
+                )
             raw_bytes = resp.read()
             link_header = _header_value(resp, "Link")
     except urllib.error.HTTPError as exc:
         detail = _extract_http_error_detail(exc, bearer_token)
+        if reject_redirects and 300 <= exc.code < 400:
+            raise BridgeError(
+                f"GitHub API {method} 回傳重導向（HTTP {exc.code}），已拒絕跟隨。",
+                status_code=exc.code,
+                secrets=(bearer_token,),
+            ) from exc
         suffix = f"（GitHub 回應：{detail}）" if detail else ""
         raise BridgeError(
             f"GitHub API {method} 請求失敗（HTTP {exc.code}）{suffix}",
@@ -693,22 +716,23 @@ def is_repo_public(
     raise BridgeError("無法從 GitHub API 回應判斷 repository 是否公開，已拒絕送出。")
 
 
-def list_issue_comments(
+def fetch_issue_comments(
     owner: str,
     repo: str,
     issue: int,
     *,
-    workspace: Optional[Path] = None,
+    bearer_token: str,
     opener: Optional[Callable[..., Any]] = None,
     timeout: int = DEFAULT_TIMEOUT,
+    reject_redirects: bool = False,
 ) -> List[Dict[str, Any]]:
-    """以 issues: read 權杖讀取指定 issue 的所有留言（自動處理 Link 分頁）。"""
-    token = ghapp.installation_token(
-        owner, repo, {"issues": "read"}, **_ghapp_call_kwargs(workspace, opener, timeout)
-    )
-    owner_q = urllib.parse.quote(owner, safe="")
-    repo_q = urllib.parse.quote(repo, safe="")
-    next_url: Optional[str] = f"{API_BASE}/repos/{owner_q}/{repo_q}/issues/{issue}/comments?per_page={COMMENTS_PER_PAGE}"
+    """使用既有的唯讀 token 讀取指定 issue 的所有留言（自動處理 Link 分頁）。"""
+    owner_clean = ghapp._validate_repo_segment(owner, "owner")
+    repo_clean = ghapp._validate_repo_segment(repo, "repo")
+    issue_num = validate_issue_number(issue)
+    owner_q = urllib.parse.quote(owner_clean, safe="")
+    repo_q = urllib.parse.quote(repo_clean, safe="")
+    next_url: Optional[str] = f"{API_BASE}/repos/{owner_q}/{repo_q}/issues/{issue_num}/comments?per_page={COMMENTS_PER_PAGE}"
 
     comments: List[Dict[str, Any]] = []
     visited: set = set()
@@ -725,9 +749,10 @@ def list_issue_comments(
         page_data, link_header = _github_request(
             "GET",
             next_url,
-            bearer_token=token,
+            bearer_token=bearer_token,
             timeout=timeout,
             opener=opener,
+            reject_redirects=reject_redirects,
         )
         if not isinstance(page_data, list):
             raise BridgeError("GitHub API 回傳的 issue 留言清單格式無效（必須為陣列）。")
@@ -737,6 +762,30 @@ def list_issue_comments(
         next_url = _next_page_url(link_header)
 
     return comments
+
+
+def list_issue_comments(
+    owner: str,
+    repo: str,
+    issue: int,
+    *,
+    workspace: Optional[Path] = None,
+    opener: Optional[Callable[..., Any]] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> List[Dict[str, Any]]:
+    """以 issues: read 權杖讀取指定 issue 的所有留言（自動處理 Link 分頁）。"""
+    token = ghapp.installation_token(
+        owner, repo, {"issues": "read"}, **_ghapp_call_kwargs(workspace, opener, timeout)
+    )
+    return fetch_issue_comments(
+        owner,
+        repo,
+        issue,
+        bearer_token=token,
+        opener=opener,
+        timeout=timeout,
+        reject_redirects=False,
+    )
 
 
 def post_issue_comment(
