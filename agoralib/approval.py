@@ -824,18 +824,22 @@ def _resolve_and_verify_dispatch(
             return None, ("rejected", f"來源 commit（{source_commit}）與分派 commit_sha（{meta_commit}）不符")
         if meta.get("checked_tree") is not None and source_tree is not None and meta.get("checked_tree") != source_tree:
             return None, ("rejected", "來源 tree 與分派 manifest 的 checked_tree 不符")
-        branch_name = meta.get("branch")
-        if isinstance(branch_name, str) and branch_name:
-            rc, br_sha, br_err = _git_ro_exec(ctrl_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}^{{commit}}")
-            if rc < 0:
-                return None, ("uncertain", f"無法檢查分派分支 {branch_name}（{br_err[:160]}）")
-            if rc == 0 and br_sha != meta_commit:
-                return None, ("rejected", f"分派分支 {branch_name} 目前指向 {br_sha}，與分派 commit_sha（{meta_commit}）不符")
     else:
         if action == "merge":
             return None, ("rejected", f"分派 {resolved_dispatch_id} 尚未提交（commit_status={meta.get('commit_status')!r}），無法核對 merge 核准")
         if meta.get("checked_tree") is not None and source_tree is not None and meta.get("checked_tree") != source_tree:
             return None, ("rejected", "來源 tree 與分派 manifest 的 checked_tree 不符")
+
+    branch_name = meta.get("branch")
+    if isinstance(branch_name, str) and branch_name:
+        rc, br_sha, br_err = _git_ro_exec(ctrl_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}^{{commit}}")
+        if rc < 0:
+            return None, ("uncertain", f"無法檢查分派分支 {branch_name}（{br_err[:160]}）")
+        if rc != 0:
+            detail = f"（{br_err[:160]}）" if br_err else ""
+            return None, ("rejected", f"分派分支 {branch_name} 不存在或無法解析為 commit（exit {rc}）{detail}")
+        if meta_commit is not None and br_sha != meta_commit:
+            return None, ("rejected", f"分派分支 {branch_name} 目前指向 {br_sha}，與分派 commit_sha（{meta_commit}）不符")
 
     if action == "merge" and meta.get("source_branch"):
         expected_ref = f"refs/heads/{meta['source_branch']}"
@@ -1623,7 +1627,7 @@ def verify_approval(
 
     live_repo_id = repo_info.get("id")
     live_private = repo_info.get("private")
-    live_visibility = repo_info.get("visibility", "private")
+    live_visibility = repo_info.get("visibility")
     live_full_name = repo_info.get("full_name")
     if type(live_repo_id) is not int or live_repo_id != settings.repo_id:
         msg = f"GitHub repository ID 變更或與固定設定不符（預期 {settings.repo_id}，實際 {live_repo_id!r}）"
@@ -1916,6 +1920,16 @@ def verify_approval(
             )
             raise ApprovalError(msg, code="rejected", status="rejected")
 
+        # 消耗前最後一次以唯讀方式重驗 Git 與分派綁定狀態；重驗完成後再取寫入前時間做最終時效與寫入檢查
+        final_bind_err = _verify_local_bindings(ctrl_root, fresh)
+        if final_bind_err is not None:
+            bind_code, bind_msg = final_bind_err
+            _persist_locked_outcome(
+                lpath, ledger, fresh, outcome=bind_code, status=bind_code,
+                error_message=bind_msg, checked_at=_read_clock(now),
+            )
+            raise ApprovalError(bind_msg, code=bind_code, status=bind_code)
+
         t_consume = _read_clock(now)
         last_checked_dt: Optional[datetime] = None
         if fresh.get("last_checked_at"):
@@ -1937,7 +1951,7 @@ def verify_approval(
 
         fresh_expires_dt = _parse_utc_timestamp(fresh["expires_at"], "expires_at")
         if t_consume >= fresh_expires_dt:
-            msg = f"核准請求 {clean_req_id} 於核對／等待帳本鎖期間過期（expires_at={fresh['expires_at']}）"
+            msg = f"核准請求 {clean_req_id} 於核對／等待帳本鎖或重驗期間過期（expires_at={fresh['expires_at']}）"
             _persist_locked_outcome(
                 lpath, ledger, fresh, outcome="expired", status="expired",
                 error_message=msg, checked_at=t_consume,
@@ -1966,16 +1980,6 @@ def verify_approval(
                 error_message=err_msg, checked_at=t_consume,
             )
             raise ApprovalError(err_msg, code=code, status=code)
-
-        # 消耗前最後一次以唯讀方式重驗 Git 與分派綁定狀態
-        final_bind_err = _verify_local_bindings(ctrl_root, fresh)
-        if final_bind_err is not None:
-            bind_code, bind_msg = final_bind_err
-            _persist_locked_outcome(
-                lpath, ledger, fresh, outcome=bind_code, status=bind_code,
-                error_message=bind_msg, checked_at=t_consume,
-            )
-            raise ApprovalError(bind_msg, code=bind_code, status=bind_code)
 
         prev_req = ledger["consumed_comment_ids"].get(str(matched_id))
         if prev_req is not None:
