@@ -576,18 +576,22 @@ def _header_value(resp: Any, name: str) -> Optional[str]:
 def _next_page_url(link_header: Optional[str]) -> Optional[str]:
     if not link_header:
         return None
-    next_url: Optional[str] = None
+    next_urls: List[str] = []
     for match in _LINK_REL_RE.finditer(link_header):
         rels = match.group(2).split()
         if "next" in rels:
-            next_url = match.group(1).strip()
-            break
-    if not next_url:
+            candidate = match.group(1).strip()
+            try:
+                validated = ghapp.validate_api_url(candidate)
+            except ghapp.GhAppError as exc:
+                raise BridgeError("GitHub API 分頁 Link 標頭指向非預期的網域，已中止讀取。") from exc
+            if validated not in next_urls:
+                next_urls.append(validated)
+    if not next_urls:
         return None
-    try:
-        return ghapp.validate_api_url(next_url)
-    except ghapp.GhAppError as exc:
-        raise BridgeError("GitHub API 分頁 Link 標頭指向非預期的網域，已中止讀取。") from exc
+    if len(next_urls) > 1:
+        raise BridgeError("GitHub API 分頁 Link 標頭出現多個不同的 next 連結，已中止讀取。")
+    return next_urls[0]
 
 
 def _github_request(
@@ -732,6 +736,7 @@ def fetch_issue_comments(
     issue_num = validate_issue_number(issue)
     owner_q = urllib.parse.quote(owner_clean, safe="")
     repo_q = urllib.parse.quote(repo_clean, safe="")
+    expected_path = f"/repos/{owner_q}/{repo_q}/issues/{issue_num}/comments".casefold()
     next_url: Optional[str] = f"{API_BASE}/repos/{owner_q}/{repo_q}/issues/{issue_num}/comments?per_page={COMMENTS_PER_PAGE}"
 
     comments: List[Dict[str, Any]] = []
@@ -739,6 +744,9 @@ def fetch_issue_comments(
     pages = 0
 
     while next_url:
+        parsed_next = urllib.parse.urlsplit(next_url)
+        if parsed_next.path.casefold() != expected_path or parsed_next.fragment:
+            raise BridgeError("GitHub API 分頁 Link 標頭指向非預期的 issue 留言路徑，已中止讀取。")
         if next_url in visited:
             raise BridgeError("GitHub issue 留言分頁出現重複連結，已中止讀取。")
         pages += 1

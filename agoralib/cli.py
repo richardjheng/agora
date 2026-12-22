@@ -5156,6 +5156,10 @@ def cmd_approval(ws: Workspace, args):
     """第一批唯讀核准登錄、摘要輸出、唯讀核對與狀態查詢（不執行 Git 操作）。"""
     action = args.approval_action
     as_json = bool(getattr(args, "json", False))
+    action_label = "agora approval list --all" if (action == "list" and getattr(args, "all", False)) else f"agora approval {action}"
+    guard_host_only(action_label)
+    if ws.root.resolve() != ws.control_root.resolve():
+        sys.exit(f"只有主持方可用 {action_label}（請在控制根目錄執行）。")
 
     if action == "list":
         try:
@@ -5205,7 +5209,6 @@ def cmd_approval(ws: Workspace, args):
         return
 
     if action == "summary":
-        guard_host_only("agora approval summary")
         try:
             info = approval.get_status(workspace=ws.control_root, request_id=args.request_id)
             text = approval.format_operator_summary(info["request"], workspace=ws.control_root)
@@ -5215,10 +5218,7 @@ def cmd_approval(ws: Workspace, args):
         return
 
     if action == "verify":
-        guard_host_only("agora approval verify")
         guard_network()
-        if ws.root.resolve() != ws.control_root.resolve():
-            sys.exit("只有主持方可用 agora approval verify（請在控制根目錄執行）。")
         try:
             rec = approval.verify_approval(
                 workspace=ws.control_root,
@@ -5238,82 +5238,22 @@ def cmd_approval(ws: Workspace, args):
         return
 
     if action == "register":
-        guard_host_only("agora approval register")
-        if ws.root.resolve() != ws.control_root.resolve():
-            sys.exit("只有主持方可用 agora approval register（請在控制根目錄執行）。")
         thread_id = None
-        dispatch_id = getattr(args, "dispatch_id", None)
-        source_commit = getattr(args, "source_commit", None)
-        source_tree = getattr(args, "source_tree", None)
-        target_ref = getattr(args, "target_ref", None)
-        target_sha = getattr(args, "target_sha", None)
-        rules_digest = getattr(args, "rules_digest", None)
-        evidence = _approval_evidence_from_arg(args)
-
         if getattr(args, "thread", None):
-            thread = ws.resolve_thread(args.thread)
-            thread_id = thread.name
-            with thread_lock(thread):
-                state = load_state(thread)
-                try:
-                    key, meta, _relay, _latest = load_recovery_target(ws, thread, state, dispatch_id)
-                except worktree.WorktreeError as exc:
-                    sys.exit(str(exc))
-            dispatch_id = dispatch_id or key
-            if source_commit is None:
-                source_commit = meta.get("commit_sha")
-            if target_ref is None and meta.get("source_branch"):
-                target_ref = f"refs/heads/{meta['source_branch']}"
-            if rules_digest is None:
-                rules_payload = {
-                    "commit_doc": meta.get("commit_doc"),
-                    "commit_policy": meta.get("commit_policy"),
-                    "allowed_paths": meta.get("allowed_paths"),
-                    "commands": meta.get("commands"),
-                }
-                encoded_rules = json.dumps(rules_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                rules_digest = hashlib.sha256(encoded_rules).hexdigest()
-            if evidence is None:
-                cr = meta.get("check_result") if isinstance(meta.get("check_result"), dict) else {}
-                evidence = {
-                    "commit_status": meta.get("commit_status"),
-                    "check_status": cr.get("status"),
-                    "exit_code": cr.get("exit_code"),
-                    "summary": commitdoc.check_summary(meta),
-                }
-
-        if not source_commit or not target_ref:
-            sys.exit("登錄核准請求必須提供 --source-commit 與 --target-ref（或透過 --thread 讀取已提交分派）。")
-        if source_tree is None or target_sha is None:
-            try:
-                git_info = approval.read_only_git_binding(
-                    ws.control_root,
-                    source_ref=source_commit,
-                    target_ref=target_ref,
-                )
-            except approval.ApprovalError as exc:
-                sys.exit(str(exc))
-            if source_tree is None:
-                source_tree = git_info["source_tree"]
-            if target_sha is None:
-                target_sha = git_info["target_sha"]
-        if not rules_digest:
-            sys.exit("登錄核准請求必須提供 --rules-digest（或透過 --thread 推導）。")
-        if evidence is None:
-            sys.exit("登錄核准請求必須提供 --evidence 或 --evidence-file（或透過 --thread 推導）。")
-
+            thread_id = ws.resolve_thread(args.thread).name
+        evidence = _approval_evidence_from_arg(args)
         try:
             rec = approval.register_request(
                 workspace=ws.control_root,
                 action=args.action,
-                source_commit=source_commit,
-                source_tree=source_tree,
-                target_ref=target_ref,
-                target_sha=target_sha,
+                source_commit=getattr(args, "source_commit", None),
+                source_tree=getattr(args, "source_tree", None),
+                target_ref=getattr(args, "target_ref", None),
+                target_sha=getattr(args, "target_sha", None),
                 expires_at=args.expires_at,
-                rules_digest=rules_digest,
+                rules_digest=getattr(args, "rules_digest", None),
                 verification_evidence=evidence,
-                dispatch_id=dispatch_id,
+                dispatch_id=getattr(args, "dispatch_id", None),
                 thread_id=thread_id,
                 repo=getattr(args, "repo", None),
                 repo_id=getattr(args, "repo_id", None),

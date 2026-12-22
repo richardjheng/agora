@@ -946,6 +946,9 @@ class TestBridgePaginationAndRedirectHelpers(BridgeTestBase):
             '<https://evil.example/comments?page=2>; rel="next"',
             '<https://api.github.com:8443/repos/example/private-repo/issues/10/comments?page=2>; rel="next"',
             '<https://user@api.github.com/repos/example/private-repo/issues/10/comments?page=2>; rel="next"',
+            '<https://api.github.com/repos/example/private-repo/issues/11/comments?page=2>; rel="next"',
+            '<https://api.github.com/repos/example/other-repo/issues/10/comments?page=2>; rel="next"',
+            '<https://api.github.com/repos/example/private-repo/issues/10/comments?page=2>; rel="next", <https://api.github.com/repos/example/private-repo/issues/10/comments?page=3>; rel="next"',
         ):
             def bad_link_opener(req, timeout=None, _link=bad_link):
                 return _FakeResponse([{"id": 1}], headers={"Link": _link})

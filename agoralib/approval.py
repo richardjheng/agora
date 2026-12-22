@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
-from agoralib import bridge, config, executables, ghapp, parties, quota
+from agoralib import bridge, commitdoc, config, executables, ghapp, parties, quota, trust, worktree
 from agoralib.atomicfile import atomic_write_text
 
 SCHEMA_VERSION = 1
@@ -53,6 +53,29 @@ ALL_STATUSES: FrozenSet[str] = RETRYABLE_STATUSES | TERMINAL_STATUSES
 _SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _DISPATCH_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9._\-\u3400-\u9fff]{1,200}$")
+_BINDING_SNAPSHOT_FIELDS = (
+    "version",
+    "request_id",
+    "repo",
+    "repo_id",
+    "issue",
+    "approver_id",
+    "workspace",
+    "thread_id",
+    "dispatch_id",
+    "action",
+    "source_commit",
+    "source_tree",
+    "target_ref",
+    "target_sha",
+    "rules_digest",
+    "rules",
+    "verification_evidence",
+    "created_at",
+    "expires_at",
+    "fingerprint",
+)
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _FORWARDING_MARKER_RE = re.compile(
     r"(?:^\s*>|\bforwarded\b|\bon behalf of\b|\breposted\b|代轉|轉貼|轉寄|代為回覆)",
@@ -449,11 +472,33 @@ def _read_ledger(path: Path) -> Dict[str, Any]:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ApprovalError(f"核准帳本 JSON 格式錯誤（{path}）：{exc}", code="ledger_error") from exc
-    if not isinstance(data, dict) or not isinstance(data.get("requests"), dict):
+    if not isinstance(data, dict):
         raise ApprovalError(f"核准帳本結構無效（{path}）", code="ledger_error")
-    data.setdefault("schema_version", SCHEMA_VERSION)
-    if not isinstance(data.get("consumed_comment_ids"), dict):
-        data["consumed_comment_ids"] = {}
+    if data.get("schema_version") != SCHEMA_VERSION:
+        raise ApprovalError(f"核准帳本 schema_version 無效或遺失（{path}）", code="ledger_error")
+    requests = data.get("requests")
+    if not isinstance(requests, dict):
+        raise ApprovalError(f"核准帳本 requests 結構無效（{path}）", code="ledger_error")
+    if "consumed_comment_ids" not in data or not isinstance(data["consumed_comment_ids"], dict):
+        raise ApprovalError(f"核准帳本留言索引遺失或損壞（{path}）", code="ledger_error")
+    consumed_idx = data["consumed_comment_ids"]
+    for cid_key, req_val in consumed_idx.items():
+        if (
+            not isinstance(cid_key, str)
+            or not cid_key.isdigit()
+            or int(cid_key) <= 0
+            or not isinstance(req_val, str)
+            or not req_val.strip()
+        ):
+            raise ApprovalError(f"核准帳本留言索引項目無效（{path}）", code="ledger_error")
+    for req_id, rec in requests.items():
+        if isinstance(rec, dict) and rec.get("status") == "consumed":
+            cid = rec.get("consumed_comment_id")
+            if type(cid) is not int or cid <= 0 or consumed_idx.get(str(cid)) != req_id:
+                raise ApprovalError(
+                    f"核准帳本已消耗紀錄 {req_id} 與留言索引不一致（{path}）",
+                    code="ledger_error",
+                )
     return data
 
 
@@ -474,18 +519,392 @@ def _verify_record_integrity(record: Mapping[str, Any]) -> bool:
     return record.get("fingerprint") == expected
 
 
-def register_request(
+def _ensure_ledger_query_allowed(
     *,
-    workspace: Union[str, Path],
-    action: str,
+    workspace: Optional[Union[str, Path]],
+    cross_workspace: bool,
+) -> None:
+    """限制核准帳本查詢權限，避免分派或 Agora 呼叫環境讀取跨工作區或主機核准紀錄。"""
+    if (
+        trust.is_agora_invocation()
+        or os.environ.get(worktree.DISPATCH_ENV)
+        or os.environ.get(worktree.MANIFEST_ENV)
+        or os.environ.get(worktree.WORK_ENV)
+    ):
+        raise ApprovalError("分派或 Agora 呼叫環境禁止查詢核准帳本", code="forbidden")
+    if cross_workspace:
+        if os.environ.get(worktree.CONTROL_ENV):
+            raise ApprovalError("分派或 Agora 控制環境禁止跨工作區列出核准帳本", code="forbidden")
+        try:
+            cwd_root = config.resolve_root(None).resolve()
+            cwd_ctrl = config.resolve_control_root(cwd_root).resolve()
+            if os.path.normcase(str(cwd_root)) != os.path.normcase(str(cwd_ctrl)):
+                raise ApprovalError("分派 worktree 環境禁止跨工作區列出核准帳本", code="forbidden")
+        except (OSError, RuntimeError, ValueError):
+            pass
+    if workspace is not None:
+        raw = os.fspath(workspace)
+        if not isinstance(raw, str) or not raw.strip() or _CONTROL_RE.search(raw):
+            raise ApprovalError("workspace 路徑無效", code="invalid_request")
+        ws_abs = Path(raw).expanduser().resolve()
+        ctrl_root = _control_root(workspace)
+        if os.path.normcase(str(ws_abs)) != os.path.normcase(str(ctrl_root)):
+            raise ApprovalError("分派 worktree 環境禁止查詢控制根目錄核准帳本", code="forbidden")
+
+
+def derive_dispatch_rules_payload(meta: Mapping[str, Any]) -> Dict[str, Any]:
+    """單一標準化分派規則酬載推導（供登錄與核對共同使用）。"""
+    return {
+        "commit_doc": copy.deepcopy(meta.get("commit_doc")),
+        "commit_policy": copy.deepcopy(meta.get("commit_policy")),
+        "allowed_paths": copy.deepcopy(meta.get("allowed_paths")),
+        "commands": copy.deepcopy(meta.get("commands")),
+    }
+
+
+def derive_dispatch_rules_digest(meta: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """單一分派規則摘要與正規化規則物件推導。"""
+    payload = derive_dispatch_rules_payload(meta)
+    digest, normalized_rules = _normalize_rules_and_digest(None, payload)
+    assert normalized_rules is not None
+    return digest, normalized_rules
+
+
+def derive_dispatch_verification_evidence(meta: Mapping[str, Any]) -> Dict[str, Any]:
+    """單一標準化分派驗證證據推導（供登錄與核對共同使用）。"""
+    cr = meta.get("check_result") if isinstance(meta.get("check_result"), dict) else {}
+    return {
+        "commit_status": meta.get("commit_status"),
+        "check_status": cr.get("status"),
+        "exit_code": cr.get("exit_code"),
+        "summary": commitdoc.check_summary(meta),
+    }
+
+
+def _git_ro_exec(root: Path, *args: str) -> Tuple[int, str, str]:
+    try:
+        git_exe = executables.git(root)
+    except Exception as exc:
+        return -1, "", str(exc)
+    try:
+        proc = subprocess.run(
+            [git_exe, *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+            **quota.NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return -1, "", str(exc)
+    stdout = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, (bytes, bytearray)) else (proc.stdout or "")
+    stderr = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, (bytes, bytearray)) else (proc.stderr or "")
+    return proc.returncode, stdout.strip(), stderr.strip()
+
+
+def _verify_git_binding(
+    ctrl_root: Path,
+    *,
     source_commit: str,
     source_tree: str,
     target_ref: str,
     target_sha: str,
+    allow_missing_repo: bool = False,
+) -> Optional[Tuple[str, str]]:
+    """以唯讀 Git 指令驗證 source_commit/source_tree 與 target_ref/target_sha。回傳 (code, msg) 或 None。"""
+    rc, top_out, top_err = _git_ro_exec(ctrl_root, "rev-parse", "--show-toplevel")
+    if rc != 0 or not top_out:
+        if allow_missing_repo:
+            return None
+        detail = top_err[:160] if top_err else "非 Git repository"
+        return "uncertain", f"無法取得工作區 Git 狀態（{detail}）"
+    try:
+        top_resolved = Path(top_out).resolve()
+        ctrl_resolved = ctrl_root.resolve()
+    except OSError as exc:
+        return "uncertain", f"無法解析 Git 根目錄（{exc}）"
+    if os.path.normcase(str(top_resolved)) != os.path.normcase(str(ctrl_resolved)):
+        if allow_missing_repo:
+            return None
+        return "uncertain", f"工作區非 Git 倉庫根目錄（實際為 {top_resolved}）"
+
+    rc, commit_out, commit_err = _git_ro_exec(ctrl_root, "rev-parse", "--verify", "--quiet", f"{source_commit}^{{commit}}")
+    if rc < 0:
+        return "uncertain", f"無法唯讀查詢 source_commit（{commit_err[:160]}）"
+    if rc != 0 or commit_out != source_commit:
+        return "rejected", f"來源 commit 無效或不存在（{source_commit}）"
+
+    rc, tree_out, tree_err = _git_ro_exec(ctrl_root, "rev-parse", "--verify", "--quiet", f"{source_commit}^{{tree}}")
+    if rc < 0:
+        return "uncertain", f"無法唯讀查詢 source_tree（{tree_err[:160]}）"
+    if rc != 0:
+        return "rejected", f"無法取得來源 commit 的 tree（{source_commit}）"
+    if tree_out != source_tree:
+        return "rejected", f"來源 tree（登錄 {source_tree}）與實際 {source_commit} tree（{tree_out}）不符"
+
+    rc, tgt_out, tgt_err = _git_ro_exec(ctrl_root, "rev-parse", "--verify", "--quiet", f"{target_ref}^{{commit}}")
+    if rc < 0:
+        return "uncertain", f"無法唯讀查詢 target_ref（{tgt_err[:160]}）"
+    if rc != 0:
+        return "rejected", f"目標 ref 不存在或未指向 commit（{target_ref}）"
+    if tgt_out != target_sha:
+        return "rejected", f"目標 ref（{target_ref}）目前 SHA 已變動為 {tgt_out}（登錄為 {target_sha}）"
+
+    return None
+
+
+def _validate_thread_id(value: str) -> str:
+    cleaned = _validate_nonempty_line(value, "thread_id")
+    if "/" in cleaned or "\\" in cleaned or ".." in cleaned or cleaned in (".", "..") or not _THREAD_ID_RE.fullmatch(cleaned):
+        raise ApprovalError(f"thread_id 格式無效：{value!r}", code="invalid_request")
+    return cleaned
+
+
+def _read_json_dict(path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[str, str]]]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, ("uncertain", f"找不到分派檔案：{path}")
+    except OSError as exc:
+        return None, ("uncertain", f"無法讀取分派檔案 {path}：{exc}")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return None, ("uncertain", f"分派檔案 JSON 格式錯誤（{path}）：{exc}")
+    if not isinstance(data, dict):
+        return None, ("uncertain", f"分派檔案內容必須為 JSON 物件（{path}）")
+    return data, None
+
+
+def _resolve_and_verify_dispatch(
+    ctrl_root: Path,
+    *,
+    thread_id: Optional[str],
+    dispatch_id: Optional[str],
+    action: str,
+    source_commit: Optional[str] = None,
+    source_tree: Optional[str] = None,
+    target_ref: Optional[str] = None,
+    rules_digest: Optional[str] = None,
+    rules: Optional[Mapping[str, Any]] = None,
+    verification_evidence: Optional[Union[Mapping[str, Any], str]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[str, str]]]:
+    """解析並重驗分派身份、規則摘要與驗證證據。回傳 (bundle, None) 或 (None, (code, message))。"""
+    if thread_id is None and dispatch_id is None:
+        return None, None
+
+    threads_root = (ctrl_root / ".agora" / "threads").resolve()
+    resolved_thread_id: Optional[str] = None
+    resolved_dispatch_id: Optional[str] = None
+    thread_dir: Optional[Path] = None
+
+    if thread_id is not None:
+        try:
+            resolved_thread_id = _validate_thread_id(thread_id)
+        except ApprovalError as exc:
+            return None, ("rejected", str(exc))
+        thread_dir = (threads_root / resolved_thread_id).resolve()
+        if threads_root not in thread_dir.parents or not thread_dir.is_dir():
+            return None, ("uncertain", f"找不到討論串目錄：{resolved_thread_id}")
+
+    if dispatch_id is not None:
+        try:
+            resolved_dispatch_id = _validate_nonempty_line(dispatch_id, "dispatch_id")
+        except ApprovalError as exc:
+            return None, ("rejected", str(exc))
+        if not _DISPATCH_ID_RE.fullmatch(resolved_dispatch_id):
+            return None, ("rejected", "dispatch_id 格式無效")
+
+    state_data: Optional[Dict[str, Any]] = None
+    if thread_dir is not None:
+        state_path = thread_dir / "state.json"
+        if state_path.exists():
+            state_data, err = _read_json_dict(state_path)
+            if err is not None:
+                return None, err
+        if resolved_dispatch_id is None:
+            latest_relay = (state_data or {}).get("relay") or {}
+            cand_id = latest_relay.get("dispatch_id") if isinstance(latest_relay, dict) else None
+            if not isinstance(cand_id, str) or not _DISPATCH_ID_RE.fullmatch(cand_id):
+                return None, ("uncertain", f"討論串 {resolved_thread_id} 缺少有效的分派 ID")
+            resolved_dispatch_id = cand_id
+        manifest_path = (thread_dir / "dispatches" / resolved_dispatch_id / "manifest.json").resolve()
+    else:
+        assert resolved_dispatch_id is not None
+        matches: List[Path] = []
+        if threads_root.is_dir():
+            for cand_thread in sorted(threads_root.iterdir()):
+                if not cand_thread.is_dir():
+                    continue
+                cand_manifest = cand_thread / "dispatches" / resolved_dispatch_id / "manifest.json"
+                if cand_manifest.is_file():
+                    matches.append(cand_manifest.resolve())
+        if not matches:
+            return None, ("uncertain", f"找不到分派 {resolved_dispatch_id} 的 manifest")
+        if len(matches) > 1:
+            return None, ("rejected", f"分派 {resolved_dispatch_id} 同時存在於多個討論串，身份衝突")
+        manifest_path = matches[0]
+        thread_dir = manifest_path.parent.parent.parent.resolve()
+        resolved_thread_id = thread_dir.name
+        state_path = thread_dir / "state.json"
+        if state_path.exists():
+            state_data, err = _read_json_dict(state_path)
+            if err is not None:
+                return None, err
+
+    assert thread_dir is not None and resolved_thread_id is not None and resolved_dispatch_id is not None
+    meta, m_err = _read_json_dict(manifest_path)
+    if m_err is not None or meta is None:
+        return None, m_err
+
+    if meta.get("dispatch_id") != resolved_dispatch_id:
+        return None, ("rejected", "分派 manifest 的 dispatch_id 與請求不符")
+
+    try:
+        expected_ctrl = ctrl_root.resolve()
+        meta_ctrl = Path(str(meta.get("control_root") or "")).resolve()
+        meta_thread = Path(str(meta.get("thread") or "")).resolve()
+        meta_manifest = Path(str(meta.get("manifest") or "")).resolve()
+        meta_msg = Path(str(meta.get("commit_message") or "")).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None, ("rejected", "分派 manifest 路徑欄位無效")
+
+    if (
+        os.path.normcase(str(meta_ctrl)) != os.path.normcase(str(expected_ctrl))
+        or os.path.normcase(str(meta_thread)) != os.path.normcase(str(thread_dir))
+        or os.path.normcase(str(meta_manifest)) != os.path.normcase(str(manifest_path))
+        or os.path.normcase(str(meta_msg)) != os.path.normcase(str((manifest_path.parent / "commit-message.md").resolve()))
+    ):
+        return None, ("rejected", "分派 manifest 身份欄位與工作區或討論串不符")
+
+    try:
+        worktree.validate_branch_ownership(meta)
+    except worktree.WorktreeError as exc:
+        return None, ("rejected", f"分派分支身份驗證失敗：{exc}")
+
+    # 檢查 state.json / relay.json 與 manifest 身份一致
+    relay_records: List[Dict[str, Any]] = []
+    if isinstance(state_data, dict):
+        latest_relay = state_data.get("relay")
+        if isinstance(latest_relay, dict) and latest_relay.get("dispatch_id") == resolved_dispatch_id:
+            relay_records.append(latest_relay)
+    relay_file = manifest_path.parent / "relay.json"
+    if relay_file.exists():
+        archived_relay, r_err = _read_json_dict(relay_file)
+        if r_err is not None:
+            return None, r_err
+        if archived_relay is not None:
+            relay_records.append(archived_relay)
+
+    for rel_rec in relay_records:
+        for field in ("dispatch_id", "branch", "base_sha", "worktree", "control_root", "manifest", "commit_message", "allowed_paths"):
+            if rel_rec.get(field) != meta.get(field):
+                return None, ("rejected", f"分派 relay 紀錄與 manifest 不一致（{field}）")
+        if rel_rec.get("commit_sha") is not None and meta.get("commit_sha") is not None:
+            if rel_rec.get("commit_sha") != meta.get("commit_sha"):
+                return None, ("rejected", "分派 relay 紀錄的 commit_sha 與 manifest 不一致")
+        if rel_rec.get("commit_status") is not None and meta.get("commit_status") is not None:
+            if rel_rec.get("commit_status") != meta.get("commit_status"):
+                return None, ("rejected", "分派 relay 紀錄的 commit_status 與 manifest 不一致")
+
+    try:
+        derived_digest, derived_rules = derive_dispatch_rules_digest(meta)
+    except ApprovalError as exc:
+        return None, ("rejected", str(exc))
+    derived_evidence = derive_dispatch_verification_evidence(meta)
+
+    meta_commit = meta.get("commit_sha")
+    if meta_commit is not None:
+        if not isinstance(meta_commit, str) or not _SHA_RE.fullmatch(meta_commit):
+            return None, ("rejected", "分派 manifest 的 commit_sha 格式無效")
+        if source_commit is not None and source_commit != meta_commit:
+            return None, ("rejected", f"來源 commit（{source_commit}）與分派 commit_sha（{meta_commit}）不符")
+        if meta.get("checked_tree") is not None and source_tree is not None and meta.get("checked_tree") != source_tree:
+            return None, ("rejected", "來源 tree 與分派 manifest 的 checked_tree 不符")
+        branch_name = meta.get("branch")
+        if isinstance(branch_name, str) and branch_name:
+            rc, br_sha, br_err = _git_ro_exec(ctrl_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}^{{commit}}")
+            if rc < 0:
+                return None, ("uncertain", f"無法檢查分派分支 {branch_name}（{br_err[:160]}）")
+            if rc == 0 and br_sha != meta_commit:
+                return None, ("rejected", f"分派分支 {branch_name} 目前指向 {br_sha}，與分派 commit_sha（{meta_commit}）不符")
+    else:
+        if action == "merge":
+            return None, ("rejected", f"分派 {resolved_dispatch_id} 尚未提交（commit_status={meta.get('commit_status')!r}），無法核對 merge 核准")
+        if meta.get("checked_tree") is not None and source_tree is not None and meta.get("checked_tree") != source_tree:
+            return None, ("rejected", "來源 tree 與分派 manifest 的 checked_tree 不符")
+
+    if action == "merge" and meta.get("source_branch"):
+        expected_ref = f"refs/heads/{meta['source_branch']}"
+        if target_ref is not None and target_ref != expected_ref:
+            return None, ("rejected", f"目標 ref（{target_ref}）與分派來源分支（{expected_ref}）不符")
+
+    if rules_digest is not None and rules_digest != derived_digest:
+        return None, ("rejected", "核准請求的 rules_digest 與目前分派規則不符")
+    if rules is not None and dict(rules) != derived_rules:
+        return None, ("rejected", "核准請求的 rules 內容與目前分派規則不符")
+    if verification_evidence is not None and verification_evidence != derived_evidence:
+        return None, ("rejected", "核准請求的驗證證據與目前分派狀態不符")
+
+    return {
+        "thread_id": resolved_thread_id,
+        "dispatch_id": resolved_dispatch_id,
+        "meta": meta,
+        "rules_digest": derived_digest,
+        "rules": derived_rules,
+        "verification_evidence": derived_evidence,
+    }, None
+
+
+def _verify_local_bindings(
+    ctrl_root: Path,
+    record: Mapping[str, Any],
+) -> Optional[Tuple[str, str]]:
+    """於核對與消耗前以唯讀方式重驗 Git 與分派綁定狀態。"""
+    git_err = _verify_git_binding(
+        ctrl_root,
+        source_commit=str(record["source_commit"]),
+        source_tree=str(record["source_tree"]),
+        target_ref=str(record["target_ref"]),
+        target_sha=str(record["target_sha"]),
+        allow_missing_repo=False,
+    )
+    if git_err is not None:
+        return git_err
+
+    if record.get("thread_id") is not None or record.get("dispatch_id") is not None:
+        _, disp_err = _resolve_and_verify_dispatch(
+            ctrl_root,
+            thread_id=record.get("thread_id"),
+            dispatch_id=record.get("dispatch_id"),
+            action=str(record["action"]),
+            source_commit=str(record["source_commit"]),
+            source_tree=str(record["source_tree"]),
+            target_ref=str(record["target_ref"]),
+            rules_digest=str(record["rules_digest"]),
+            rules=record.get("rules") if isinstance(record.get("rules"), Mapping) else None,
+            verification_evidence=record["verification_evidence"],
+        )
+        if disp_err is not None:
+            return disp_err
+    return None
+
+
+def register_request(
+    *,
+    workspace: Union[str, Path],
+    action: str,
+    source_commit: Optional[str] = None,
+    source_tree: Optional[str] = None,
+    target_ref: Optional[str] = None,
+    target_sha: Optional[str] = None,
     expires_at: Union[str, datetime],
     rules_digest: Optional[str] = None,
     rules: Optional[Mapping[str, Any]] = None,
-    verification_evidence: Union[Mapping[str, Any], str],
+    verification_evidence: Optional[Union[Mapping[str, Any], str]] = None,
     dispatch_id: Optional[str] = None,
     thread_id: Optional[str] = None,
     repo: Optional[str] = None,
@@ -498,8 +917,9 @@ def register_request(
     ledger_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """在本機帳本登錄一筆唯讀核准請求（不執行任何 Git 操作、不連線 GitHub）。"""
-    settings = load_approval_settings(workspace, settings_path=settings_path)
-    ws_key = _workspace_key(workspace)
+    ctrl_root = _control_root(workspace)
+    settings = load_approval_settings(ctrl_root, settings_path=settings_path)
+    ws_key = _workspace_key(ctrl_root)
 
     norm_action = _validate_action(action)
     if norm_action not in settings.allowed_actions:
@@ -528,14 +948,6 @@ def register_request(
             code="invalid_request",
         )
 
-    src_commit = _validate_sha(source_commit, "source_commit")
-    src_tree = _validate_sha(source_tree, "source_tree")
-    tgt_ref = _validate_target_ref(target_ref)
-    tgt_sha = _validate_sha(target_sha, "target_sha")
-
-    digest, normalized_rules = _normalize_rules_and_digest(rules_digest, rules)
-    evidence = _normalize_evidence(verification_evidence)
-
     clean_dispatch: Optional[str] = None
     if dispatch_id is not None:
         clean_dispatch = _validate_nonempty_line(dispatch_id, "dispatch_id")
@@ -544,7 +956,86 @@ def register_request(
 
     clean_thread: Optional[str] = None
     if thread_id is not None:
-        clean_thread = _validate_nonempty_line(thread_id, "thread_id")
+        clean_thread = _validate_thread_id(thread_id)
+
+    manual_src_commit = _validate_sha(source_commit, "source_commit") if source_commit is not None else None
+    manual_src_tree = _validate_sha(source_tree, "source_tree") if source_tree is not None else None
+    manual_tgt_ref = _validate_target_ref(target_ref) if target_ref is not None else None
+    manual_tgt_sha = _validate_sha(target_sha, "target_sha") if target_sha is not None else None
+
+    manual_digest: Optional[str] = None
+    manual_rules: Optional[Dict[str, Any]] = None
+    if rules_digest is not None or rules is not None:
+        manual_digest, manual_rules = _normalize_rules_and_digest(rules_digest, rules)
+    manual_evidence = _normalize_evidence(verification_evidence) if verification_evidence is not None else None
+
+    dispatch_bundle = None
+    if clean_thread is not None or clean_dispatch is not None:
+        dispatch_bundle, disp_err = _resolve_and_verify_dispatch(
+            ctrl_root,
+            thread_id=clean_thread,
+            dispatch_id=clean_dispatch,
+            action=norm_action,
+            source_commit=manual_src_commit,
+            source_tree=manual_src_tree,
+            target_ref=manual_tgt_ref,
+            rules_digest=manual_digest,
+            rules=manual_rules,
+            verification_evidence=manual_evidence,
+        )
+        if disp_err is not None or dispatch_bundle is None:
+            raise ApprovalError(disp_err[1] if disp_err else "無法取得分派綁定狀態", code="invalid_request")
+        clean_thread = dispatch_bundle["thread_id"]
+        clean_dispatch = dispatch_bundle["dispatch_id"]
+        meta = dispatch_bundle["meta"]
+        if manual_src_commit is None:
+            manual_src_commit = meta.get("commit_sha")
+        if manual_tgt_ref is None and meta.get("source_branch"):
+            manual_tgt_ref = _validate_target_ref(f"refs/heads/{meta['source_branch']}")
+        if manual_digest is None:
+            manual_digest = dispatch_bundle["rules_digest"]
+            manual_rules = dispatch_bundle["rules"]
+        elif manual_rules is None:
+            manual_rules = dispatch_bundle["rules"]
+        if manual_evidence is None:
+            manual_evidence = dispatch_bundle["verification_evidence"]
+
+    if manual_src_commit is None or manual_tgt_ref is None:
+        raise ApprovalError("必須提供 source_commit 與 target_ref（或透過分派綁定推導）", code="invalid_request")
+    if manual_digest is None:
+        raise ApprovalError("必須提供 rules_digest（或 rules／分派綁定）", code="invalid_request")
+    if manual_evidence is None:
+        raise ApprovalError("必須提供 verification_evidence（或透過分派綁定推導）", code="invalid_request")
+
+    if manual_src_tree is None or manual_tgt_sha is None:
+        git_info = read_only_git_binding(
+            ctrl_root,
+            source_ref=manual_src_commit,
+            target_ref=manual_tgt_ref,
+        )
+        if manual_src_tree is None:
+            manual_src_tree = git_info["source_tree"]
+        if manual_tgt_sha is None:
+            manual_tgt_sha = git_info["target_sha"]
+
+    git_err = _verify_git_binding(
+        ctrl_root,
+        source_commit=manual_src_commit,
+        source_tree=manual_src_tree,
+        target_ref=manual_tgt_ref,
+        target_sha=manual_tgt_sha,
+        allow_missing_repo=(dispatch_bundle is None),
+    )
+    if git_err is not None:
+        raise ApprovalError(git_err[1], code="invalid_request")
+
+    src_commit = manual_src_commit
+    src_tree = manual_src_tree
+    tgt_ref = manual_tgt_ref
+    tgt_sha = manual_tgt_sha
+    digest = manual_digest
+    normalized_rules = manual_rules
+    evidence = manual_evidence
 
     if request_id is None:
         clean_req_id = f"apr_{uuid.uuid4().hex[:16]}"
@@ -757,31 +1248,175 @@ def _parse_approval_payload(body: str, record: Mapping[str, Any]) -> Tuple[Optio
     return parsed, None
 
 
-def _expected_issue_api_urls(owner: str, repo: str, issue: int) -> str:
+def _expected_repo_api_url(owner: str, repo: str) -> str:
     owner_q = urllib.parse.quote(owner, safe="")
     repo_q = urllib.parse.quote(repo, safe="")
-    return f"{ghapp.API_BASE}/repos/{owner_q}/{repo_q}/issues/{issue}".casefold()
+    return f"{ghapp.API_BASE}/repos/{owner_q}/{repo_q}".casefold()
 
 
-def _check_comment_issue_binding(comment: Mapping[str, Any], owner: str, repo: str, issue: int) -> Optional[str]:
-    expected_api = _expected_issue_api_urls(owner, repo, issue)
-    issue_url = comment.get("issue_url")
-    if issue_url is not None:
-        try:
-            validated = ghapp.validate_api_url(str(issue_url))
-        except ghapp.GhAppError:
-            return "留言的 issue_url 不屬於 api.github.com"
-        if validated.casefold() != expected_api:
-            return f"留言屬於錯誤 issue（issue_url={validated}）"
-    html_url = comment.get("html_url")
-    if html_url is not None:
-        if not isinstance(html_url, str):
-            return "留言 html_url 格式無效"
-        parsed = urllib.parse.urlsplit(html_url)
-        expected_prefix = f"/{owner}/{repo}/issues/{issue}".casefold()
-        if parsed.scheme != "https" or parsed.netloc.lower() != "github.com" or not parsed.path.casefold().startswith(expected_prefix):
-            return f"留言 html_url 與目標 {owner}/{repo}#{issue} 不符"
+def _expected_issue_api_urls(owner: str, repo: str, issue: int) -> str:
+    return f"{_expected_repo_api_url(owner, repo)}/issues/{issue}".casefold()
+
+
+def _check_exact_api_url(
+    raw_url: Any,
+    expected_url: str,
+    *,
+    field: str,
+    required: bool,
+) -> Optional[Tuple[str, str]]:
+    if raw_url is None or (isinstance(raw_url, str) and not raw_url.strip()):
+        if required:
+            return "uncertain", f"API 回應缺少精確的 {field} 綁定資訊，採保守結果拒絕消耗"
+        return None
+    if not isinstance(raw_url, str):
+        return "uncertain", f"API 回應的 {field} 格式無效"
+    try:
+        validated = ghapp.validate_api_url(raw_url)
+    except ghapp.GhAppError:
+        return "rejected", f"{field} 不屬於 api.github.com"
+    parsed = urllib.parse.urlsplit(validated)
+    if parsed.query or parsed.fragment:
+        return "uncertain", f"{field} 含有查詢參數或片段，綁定資訊模糊，已拒絕"
+    if validated.casefold() != expected_url.casefold():
+        return "rejected", f"{field} 與預期目標不符（{validated}）"
     return None
+
+
+def _check_exact_html_issue_url(
+    raw_url: Any,
+    owner: str,
+    repo: str,
+    issue: int,
+    *,
+    expected_comment_id: Optional[int] = None,
+    allow_comment_fragment: bool = True,
+) -> Optional[Tuple[str, str]]:
+    if raw_url is None:
+        return None
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return "uncertain", "html_url 格式無效"
+    parsed = urllib.parse.urlsplit(raw_url)
+    owner_q = urllib.parse.quote(owner, safe="")
+    repo_q = urllib.parse.quote(repo, safe="")
+    expected_path = f"/{owner_q}/{repo_q}/issues/{issue}".casefold()
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc.lower() != "github.com"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or parsed.query != ""
+    ):
+        return "rejected", f"html_url 與目標 {owner}/{repo}#{issue} 不符"
+    if parsed.path.casefold() != expected_path:
+        return "rejected", f"html_url 路徑與目標 {owner}/{repo}#{issue} 不符"
+    if parsed.fragment:
+        if not allow_comment_fragment:
+            return "uncertain", "issue html_url 包含非預期片段，綁定資訊模糊"
+        if expected_comment_id is not None and parsed.fragment != f"issuecomment-{expected_comment_id}":
+            return "rejected", f"留言 html_url 片段與留言 ID #{expected_comment_id} 不符"
+    return None
+
+
+def _check_comment_issue_binding(
+    comment: Mapping[str, Any],
+    owner: str,
+    repo: str,
+    issue: int,
+    *,
+    expected_comment_id: Optional[int] = None,
+) -> Optional[Tuple[str, str]]:
+    if "pull_request_url" in comment and comment.get("pull_request_url") is not None:
+        return "rejected", "留言屬於 pull request review 而非指定 issue"
+    err = _check_exact_api_url(
+        comment.get("issue_url"),
+        _expected_issue_api_urls(owner, repo, issue),
+        field="issue_url",
+        required=True,
+    )
+    if err is not None:
+        return err
+    if expected_comment_id is not None and "url" in comment and comment.get("url") is not None:
+        err = _check_exact_api_url(
+            comment.get("url"),
+            f"{_expected_repo_api_url(owner, repo)}/issues/comments/{expected_comment_id}",
+            field="comment.url",
+            required=False,
+        )
+        if err is not None:
+            return err
+    return _check_exact_html_issue_url(
+        comment.get("html_url"),
+        owner,
+        repo,
+        issue,
+        expected_comment_id=expected_comment_id,
+        allow_comment_fragment=True,
+    )
+
+
+def _check_comment_approver(
+    comment: Mapping[str, Any],
+    expected_approver_id: int,
+    *,
+    context_label: str = "留言",
+) -> Optional[str]:
+    """列表與單則讀回一致的核准者檢查：要求 User 類型、匹配數字 ID，並排除 GitHub App 代作。"""
+    cid = comment.get("id")
+    if comment.get("performed_via_github_app") is not None:
+        return f"{context_label} #{cid} 透過 GitHub App 代為操作（performed_via_github_app），非本人直接操作，已拒絕"
+    user = comment.get("user")
+    if not isinstance(user, Mapping):
+        return f"{context_label} #{cid} 缺少有效的作者物件"
+    uid = user.get("id")
+    user_type = user.get("type")
+    login = user.get("login")
+    if type(uid) is not int or uid != expected_approver_id:
+        return f"{context_label} #{cid} 作者（user_id={uid!r}）與設定核准人 {expected_approver_id} 不符"
+    if user_type != "User":
+        return f"{context_label} #{cid} 作者類型必須為 'User'（實際為 {user_type!r}），已拒絕"
+    if login is not None:
+        if not isinstance(login, str) or not login.strip() or login.strip().lower().endswith("[bot]"):
+            return f"{context_label} #{cid} 作者帳號格式異常（login={login!r}），已拒絕"
+    return None
+
+
+def _record_snapshot_differs(fresh: Mapping[str, Any], snapshot_rec: Mapping[str, Any]) -> bool:
+    for field in _BINDING_SNAPSHOT_FIELDS:
+        if fresh.get(field) != snapshot_rec.get(field):
+            return True
+    return False
+
+
+def _persist_locked_outcome(
+    lpath: Path,
+    ledger: Dict[str, Any],
+    fresh: Dict[str, Any],
+    *,
+    outcome: str,
+    status: Optional[str],
+    error_message: str,
+    checked_at: datetime,
+    details: Optional[Mapping[str, Any]] = None,
+) -> None:
+    if fresh.get("status") == "consumed":
+        return
+    if status is not None and fresh.get("status") not in TERMINAL_STATUSES:
+        fresh["status"] = status
+    sanitized = ghapp._sanitize_message(error_message)
+    fresh["last_outcome"] = outcome
+    fresh["last_error"] = sanitized
+    fresh["last_checked_at"] = _iso_utc(checked_at)
+    attempt: Dict[str, Any] = {
+        "at": _iso_utc(checked_at),
+        "outcome": outcome,
+        "error": sanitized,
+    }
+    if details:
+        attempt["details"] = copy.deepcopy(dict(details))
+    fresh.setdefault("attempts", []).append(attempt)
+    _write_ledger(lpath, ledger)
 
 
 def _check_comment_timestamps(
@@ -833,22 +1468,16 @@ def _record_verification_outcome(
             rec = ledger["requests"].get(request_id)
             if not isinstance(rec, dict):
                 return
-            if rec.get("status") == "consumed":
-                return
-            if new_status is not None and rec.get("status") not in TERMINAL_STATUSES:
-                rec["status"] = new_status
-            rec["last_outcome"] = outcome
-            rec["last_error"] = ghapp._sanitize_message(error_message)
-            rec["last_checked_at"] = _iso_utc(checked_at)
-            attempt = {
-                "at": _iso_utc(checked_at),
-                "outcome": outcome,
-                "error": rec["last_error"],
-            }
-            if details:
-                attempt["details"] = copy.deepcopy(dict(details))
-            rec.setdefault("attempts", []).append(attempt)
-            _write_ledger(lpath, ledger)
+            _persist_locked_outcome(
+                lpath,
+                ledger,
+                rec,
+                outcome=outcome,
+                status=new_status,
+                error_message=error_message,
+                checked_at=checked_at,
+                details=details,
+            )
     except (ApprovalError, OSError, ValueError):
         pass
 
@@ -856,7 +1485,6 @@ def _record_verification_outcome(
 def _classify_ghapp_or_bridge_error(exc: Exception) -> Tuple[str, str]:
     status_code = getattr(exc, "status_code", None)
     transient = bool(getattr(exc, "transient", False))
-    msg = str(exc)
     if status_code in (301, 302, 303, 307, 308):
         return "rejected", "rejected"
     if transient or status_code is None or (isinstance(status_code, int) and status_code >= 500):
@@ -946,6 +1574,16 @@ def verify_approval(
         )
         raise ApprovalError(msg, code="expired", status="expired")
 
+    # 0. 核對前以唯讀方式重驗 Git commit/tree、target ref/SHA 與分派規則／證據／身份
+    local_err = _verify_local_bindings(ctrl_root, snapshot_rec)
+    if local_err is not None:
+        bind_code, bind_msg = local_err
+        _record_verification_outcome(
+            lpath, clean_req_id, outcome=bind_code, error_message=bind_msg,
+            checked_at=t_before, new_status=bind_code,
+        )
+        raise ApprovalError(bind_msg, code=bind_code, status=bind_code)
+
     owner, repo_name = settings.owner, settings.repo_name
     issue_num = settings.issue
 
@@ -1008,8 +1646,22 @@ def verify_approval(
             checked_at=t_before, new_status="rejected",
         )
         raise ApprovalError(msg, code="rejected", status="rejected")
+    if "url" in repo_info and repo_info.get("url") is not None:
+        repo_url_err = _check_exact_api_url(
+            repo_info.get("url"),
+            _expected_repo_api_url(owner, repo_name),
+            field="repo.url",
+            required=False,
+        )
+        if repo_url_err is not None:
+            r_code, r_msg = repo_url_err
+            _record_verification_outcome(
+                lpath, clean_req_id, outcome=r_code, error_message=r_msg,
+                checked_at=t_before, new_status=r_code,
+            )
+            raise ApprovalError(r_msg, code=r_code, status=r_code)
 
-    # 3. 驗證指定 issue 存在且非 pull request
+    # 3. 驗證指定 issue 存在且非 pull request，並檢查精確 issue API 綁定資訊
     try:
         issue_info = ghapp.approval_issue(
             owner, repo_name, issue_num, token, opener=opener, timeout=timeout
@@ -1029,18 +1681,48 @@ def verify_approval(
             checked_at=t_before, new_status="rejected",
         )
         raise ApprovalError(msg, code="rejected", status="rejected")
-    if "url" in issue_info:
-        try:
-            validated_issue_url = ghapp.validate_api_url(str(issue_info["url"]))
-        except ghapp.GhAppError:
-            validated_issue_url = ""
-        if validated_issue_url.casefold() != _expected_issue_api_urls(owner, repo_name, issue_num):
-            msg = f"issue API 網址與目標 {settings.repo}#{issue_num} 不符"
+    issue_url_err = _check_exact_api_url(
+        issue_info.get("url"),
+        _expected_issue_api_urls(owner, repo_name, issue_num),
+        field="issue.url",
+        required=True,
+    )
+    if issue_url_err is not None:
+        i_code, i_msg = issue_url_err
+        _record_verification_outcome(
+            lpath, clean_req_id, outcome=i_code, error_message=i_msg,
+            checked_at=t_before, new_status=i_code,
+        )
+        raise ApprovalError(i_msg, code=i_code, status=i_code)
+    if "repository_url" in issue_info and issue_info.get("repository_url") is not None:
+        repo_bind_err = _check_exact_api_url(
+            issue_info.get("repository_url"),
+            _expected_repo_api_url(owner, repo_name),
+            field="issue.repository_url",
+            required=False,
+        )
+        if repo_bind_err is not None:
+            rb_code, rb_msg = repo_bind_err
             _record_verification_outcome(
-                lpath, clean_req_id, outcome="rejected", error_message=msg,
-                checked_at=t_before, new_status="rejected",
+                lpath, clean_req_id, outcome=rb_code, error_message=rb_msg,
+                checked_at=t_before, new_status=rb_code,
             )
-            raise ApprovalError(msg, code="rejected", status="rejected")
+            raise ApprovalError(rb_msg, code=rb_code, status=rb_code)
+    if "html_url" in issue_info and issue_info.get("html_url") is not None:
+        html_bind_err = _check_exact_html_issue_url(
+            issue_info.get("html_url"),
+            owner,
+            repo_name,
+            issue_num,
+            allow_comment_fragment=False,
+        )
+        if html_bind_err is not None:
+            hb_code, hb_msg = html_bind_err
+            _record_verification_outcome(
+                lpath, clean_req_id, outcome=hb_code, error_message=hb_msg,
+                checked_at=t_before, new_status=hb_code,
+            )
+            raise ApprovalError(hb_msg, code=hb_code, status=hb_code)
 
     # 4. 處理分頁讀取指定 issue 全部留言，並掃描所有與本請求相關的回覆
     try:
@@ -1083,15 +1765,14 @@ def verify_approval(
             violations.append(("uncertain", "候選留言缺少有效的留言 ID"))
             continue
 
-        issue_err = _check_comment_issue_binding(item, owner, repo_name, issue_num)
-        if issue_err:
-            violations.append(("rejected", issue_err))
+        issue_err = _check_comment_issue_binding(item, owner, repo_name, issue_num, expected_comment_id=cid)
+        if issue_err is not None:
+            violations.append(issue_err)
             continue
 
-        user = item.get("user") if isinstance(item.get("user"), dict) else {}
-        uid = user.get("id")
-        if type(uid) is not int or uid != settings.approver_id or user.get("type") == "Bot":
-            violations.append(("rejected", f"留言 #{cid} 作者（user_id={uid!r}）與設定核准人 {settings.approver_id} 不符"))
+        approver_err = _check_comment_approver(item, settings.approver_id, context_label="留言")
+        if approver_err is not None:
+            violations.append(("rejected", approver_err))
             continue
 
         parsed_payload, payload_err = _parse_approval_payload(body, snapshot_rec)
@@ -1174,23 +1855,24 @@ def verify_approval(
         )
         raise ApprovalError(msg, code="rejected", status="rejected")
 
-    rb_issue_err = _check_comment_issue_binding(readback, owner, repo_name, issue_num)
-    if rb_issue_err:
+    rb_issue_err = _check_comment_issue_binding(
+        readback, owner, repo_name, issue_num, expected_comment_id=matched_id
+    )
+    if rb_issue_err is not None:
+        rb_code, rb_msg = rb_issue_err
         _record_verification_outcome(
-            lpath, clean_req_id, outcome="rejected", error_message=rb_issue_err,
-            checked_at=t_before, new_status="rejected",
+            lpath, clean_req_id, outcome=rb_code, error_message=rb_msg,
+            checked_at=t_before, new_status=rb_code,
         )
-        raise ApprovalError(rb_issue_err, code="rejected", status="rejected")
+        raise ApprovalError(rb_msg, code=rb_code, status=rb_code)
 
-    rb_user = readback.get("user") if isinstance(readback.get("user"), dict) else {}
-    rb_uid = rb_user.get("id")
-    if type(rb_uid) is not int or rb_uid != settings.approver_id or rb_user.get("type") == "Bot":
-        msg = f"讀回留言 #{matched_id} 的作者（user_id={rb_uid!r}）不符"
+    rb_approver_err = _check_comment_approver(readback, settings.approver_id, context_label="讀回留言")
+    if rb_approver_err is not None:
         _record_verification_outcome(
-            lpath, clean_req_id, outcome="rejected", error_message=msg,
+            lpath, clean_req_id, outcome="rejected", error_message=rb_approver_err,
             checked_at=t_before, new_status="rejected",
         )
-        raise ApprovalError(msg, code="rejected", status="rejected")
+        raise ApprovalError(rb_approver_err, code="rejected", status="rejected")
 
     if readback.get("body") != matched_comment.get("body"):
         msg = f"讀回留言 #{matched_id} 內容與列表讀取結果不同（疑似出現不同 payload 或編輯）"
@@ -1200,56 +1882,17 @@ def verify_approval(
         )
         raise ApprovalError(msg, code="rejected", status="rejected")
 
-    # 6. 驗證完成後再次檢查時間來源與時差邊界
-    t_after = _read_clock(now)
-    if t_after < t_before - timedelta(seconds=skew):
-        msg = "驗證期間系統時間發生異常回退，結果無法確認，拒絕消耗核准"
+    _, rb_payload_err = _parse_approval_payload(str(readback.get("body") or ""), snapshot_rec)
+    if rb_payload_err is not None:
+        msg = f"讀回留言 #{matched_id}：{rb_payload_err}"
         _record_verification_outcome(
-            lpath, clean_req_id, outcome="uncertain", error_message=msg,
-            checked_at=t_before, new_status="uncertain",
+            lpath, clean_req_id, outcome="rejected", error_message=msg,
+            checked_at=t_before, new_status="rejected",
         )
-        raise ApprovalError(msg, code="uncertain", status="uncertain")
+        raise ApprovalError(msg, code="rejected", status="rejected")
 
-    if t_after >= expires_dt:
-        msg = f"核准請求 {clean_req_id} 於驗證期間過期（expires_at={snapshot_rec['expires_at']}）"
-        _record_verification_outcome(
-            lpath, clean_req_id, outcome="expired", error_message=msg,
-            checked_at=t_after, new_status="expired",
-        )
-        raise ApprovalError(msg, code="expired", status="expired")
-
-    rb_created_dt, rb_ts_err, rb_ts_code = _check_comment_timestamps(
-        readback,
-        request_created_dt=request_created_dt,
-        expires_dt=expires_dt,
-        reference_now=t_after,
-        max_skew_seconds=skew,
-    )
-    if rb_ts_err or rb_created_dt is None or rb_created_dt != matched_created_dt:
-        err_msg = rb_ts_err or f"讀回留言 #{matched_id} 建立時間與列表不一致"
-        code = rb_ts_code or "rejected"
-        _record_verification_outcome(
-            lpath, clean_req_id, outcome=code, error_message=err_msg,
-            checked_at=t_after, new_status=code,
-        )
-        raise ApprovalError(err_msg, code=code, status=code)
-
-    # 7. 原子寫入單次消耗狀態並記下 comment ID（處理競爭）
-    consumed_at_iso = _iso_utc(t_after)
+    # 6. 最後取得帳本鎖：檢查快照一致、當場取實際消耗時間、重驗時間／過期／Git 與分派綁定，並原子寫入單次消耗
     comment_url = str(readback.get("html_url") or matched_comment.get("html_url") or "")
-    verification_record = {
-        "repo_id": live_repo_id,
-        "private": True,
-        "visibility": live_visibility,
-        "issue": issue_num,
-        "approver_id": settings.approver_id,
-        "comment_id": matched_id,
-        "t_before": _iso_utc(t_before),
-        "t_after": consumed_at_iso,
-        "clock_skew_seconds": skew,
-        "readback_verified": True,
-    }
-
     with config._config_lock(lpath):
         ledger = _read_ledger(lpath)
         fresh = ledger["requests"].get(clean_req_id)
@@ -1264,13 +1907,98 @@ def verify_approval(
         if fresh.get("status") in TERMINAL_STATUSES:
             st = str(fresh.get("status"))
             raise ApprovalError(f"核准請求 {clean_req_id} 已終止（{st}）", code=st, status=st)
+
+        if _record_snapshot_differs(fresh, snapshot_rec):
+            msg = f"取得帳本鎖時核准請求 {clean_req_id} 紀錄與核對快照不一致，已拒絕消耗"
+            _persist_locked_outcome(
+                lpath, ledger, fresh, outcome="rejected", status="rejected",
+                error_message=msg, checked_at=t_before,
+            )
+            raise ApprovalError(msg, code="rejected", status="rejected")
+
+        t_consume = _read_clock(now)
+        last_checked_dt: Optional[datetime] = None
+        if fresh.get("last_checked_at"):
+            try:
+                last_checked_dt = _parse_utc_timestamp(fresh["last_checked_at"], "last_checked_at")
+            except ApprovalError:
+                last_checked_dt = None
+
+        if t_consume < t_before - timedelta(seconds=skew) or (
+            last_checked_dt is not None and t_consume < last_checked_dt - timedelta(seconds=skew)
+        ):
+            msg = "驗證或等待鎖期間系統時間發生異常回退，結果無法確認，拒絕消耗核准"
+            _persist_locked_outcome(
+                lpath, ledger, fresh, outcome="uncertain", status="uncertain",
+                error_message=msg, checked_at=t_before,
+                details={"t_before": _iso_utc(t_before), "t_consume": _iso_utc(t_consume)},
+            )
+            raise ApprovalError(msg, code="uncertain", status="uncertain")
+
+        fresh_expires_dt = _parse_utc_timestamp(fresh["expires_at"], "expires_at")
+        if t_consume >= fresh_expires_dt:
+            msg = f"核准請求 {clean_req_id} 於核對／等待帳本鎖期間過期（expires_at={fresh['expires_at']}）"
+            _persist_locked_outcome(
+                lpath, ledger, fresh, outcome="expired", status="expired",
+                error_message=msg, checked_at=t_consume,
+                details={
+                    "comment_id": matched_id,
+                    "t_before": _iso_utc(t_before),
+                    "t_after": _iso_utc(t_consume),
+                    "expires_at": fresh["expires_at"],
+                    "waiting_lock_expired": True,
+                },
+            )
+            raise ApprovalError(msg, code="expired", status="expired")
+
+        rb_created_dt, rb_ts_err, rb_ts_code = _check_comment_timestamps(
+            readback,
+            request_created_dt=request_created_dt,
+            expires_dt=fresh_expires_dt,
+            reference_now=t_consume,
+            max_skew_seconds=skew,
+        )
+        if rb_ts_err or rb_created_dt is None or rb_created_dt != matched_created_dt:
+            err_msg = rb_ts_err or f"讀回留言 #{matched_id} 建立時間與列表不一致"
+            code = rb_ts_code or "rejected"
+            _persist_locked_outcome(
+                lpath, ledger, fresh, outcome=code, status=code,
+                error_message=err_msg, checked_at=t_consume,
+            )
+            raise ApprovalError(err_msg, code=code, status=code)
+
+        # 消耗前最後一次以唯讀方式重驗 Git 與分派綁定狀態
+        final_bind_err = _verify_local_bindings(ctrl_root, fresh)
+        if final_bind_err is not None:
+            bind_code, bind_msg = final_bind_err
+            _persist_locked_outcome(
+                lpath, ledger, fresh, outcome=bind_code, status=bind_code,
+                error_message=bind_msg, checked_at=t_consume,
+            )
+            raise ApprovalError(bind_msg, code=bind_code, status=bind_code)
+
         prev_req = ledger["consumed_comment_ids"].get(str(matched_id))
         if prev_req is not None:
-            raise ApprovalError(
-                f"留言 #{matched_id} 已被請求 {prev_req} 消耗，拒絕重放。",
-                code="already_consumed",
-                status="rejected",
+            msg = f"留言 #{matched_id} 已被請求 {prev_req} 消耗，拒絕重放。"
+            _persist_locked_outcome(
+                lpath, ledger, fresh, outcome="already_consumed", status="rejected",
+                error_message=msg, checked_at=t_consume,
             )
+            raise ApprovalError(msg, code="already_consumed", status="rejected")
+
+        consumed_at_iso = _iso_utc(t_consume)
+        verification_record = {
+            "repo_id": live_repo_id,
+            "private": True,
+            "visibility": live_visibility,
+            "issue": issue_num,
+            "approver_id": settings.approver_id,
+            "comment_id": matched_id,
+            "t_before": _iso_utc(t_before),
+            "t_after": consumed_at_iso,
+            "clock_skew_seconds": skew,
+            "readback_verified": True,
+        }
 
         fresh["status"] = "consumed"
         fresh["consumed_at"] = consumed_at_iso
@@ -1303,6 +2031,7 @@ def get_status(
     ledger_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """唯讀查詢單筆核准請求的帳本狀態與完整性檢查結果。"""
+    _ensure_ledger_query_allowed(workspace=workspace, cross_workspace=False)
     clean_req_id = _validate_nonempty_line(request_id, "request_id")
     ctrl_root = _control_root(workspace)
     ws_key = _workspace_key(ctrl_root)
@@ -1340,7 +2069,8 @@ def list_requests(
     now: Optional[ClockInput] = None,
     ledger_path: Optional[Union[str, Path]] = None,
 ) -> List[Dict[str, Any]]:
-    """唯讀列出帳本中的核准請求（指定 workspace 時僅列該控制根目錄的紀錄）。"""
+    """唯讀列出帳本中的核准請求（指定 workspace 時僅列該控制根目錄的紀錄；跨工作區僅限非分派主持方）。"""
+    _ensure_ledger_query_allowed(workspace=workspace, cross_workspace=(workspace is None))
     ws_key = _workspace_key(workspace) if workspace is not None else None
     lpath = ledger_file_path(ledger_path, workspace=workspace)
     ledger = _read_ledger(lpath)
@@ -1394,24 +2124,13 @@ def read_only_git_binding(
 ) -> Dict[str, str]:
     """唯讀查詢本機 Git commit/tree 與目標 ref/SHA（絕不執行任何寫入 Git 指令）。"""
     root = _control_root(control_root)
-    git_exe = executables.git(root)
 
     def _git_ro(*args: str) -> str:
-        proc = subprocess.run(
-            [git_exe, *args],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            stdin=subprocess.DEVNULL,
-            **quota.NO_WINDOW,
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        rc, out, err = _git_ro_exec(root, *args)
+        if rc != 0:
+            detail = err or out or f"exit {rc}"
             raise ApprovalError(f"唯讀 Git 查詢失敗（git {' '.join(args[:2])}）：{detail[:200]}", code="git_error")
-        return proc.stdout.strip()
+        return out
 
     src_spec = source_ref or "HEAD"
     src_commit = _git_ro("rev-parse", "--verify", f"{src_spec}^{{commit}}")

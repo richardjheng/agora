@@ -856,14 +856,22 @@ class TestApprovalAppReadOnlyAndDestinations(GhAppTestBase):
                     )
 
         # Redirects (both HTTPError 301/302 and status=302 response) must be rejected
-        for redirect_resp in (_http_error(ghapp.API_BASE, 301, "{}"), _FakeResponse({}, status=302)):
-            def redirect_opener(req, timeout=None, _resp=redirect_resp):
-                if isinstance(_resp, BaseException):
-                    raise _resp
-                return _resp
+        for label, resp_factory in (
+            ("http_error_301", lambda: _http_error(ghapp.API_BASE, 301, "{}")),
+            ("status_302", lambda: _FakeResponse({}, status=302)),
+        ):
+            def redirect_opener(req, timeout=None, _factory=resp_factory):
+                val = _factory()
+                if isinstance(val, BaseException):
+                    raise val
+                return val
 
-            with self.subTest(redirect=redirect_resp), self.assertRaises(ghapp.GhAppError):
+            with self.subTest(redirect=label), self.assertRaises(ghapp.GhAppError):
                 ghapp.approval_repository("example", "private-repo", "ghs_FakeToken_123", opener=redirect_opener)
+            with self.subTest(redirect_issue=label), self.assertRaises(ghapp.GhAppError):
+                ghapp.approval_issue("example", "private-repo", 77, "ghs_FakeToken_123", opener=redirect_opener)
+            with self.subTest(redirect_comment=label), self.assertRaises(ghapp.GhAppError):
+                ghapp.approval_issue_comment("example", "private-repo", 5001, "ghs_FakeToken_123", opener=redirect_opener)
 
 
 if __name__ == "__main__":

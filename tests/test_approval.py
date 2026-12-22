@@ -82,11 +82,145 @@ class ApprovalTestBase(unittest.TestCase):
     ISSUE = 77
     APPROVER_ID = 135790
     OTHER_USER_ID = 999888
-    SRC_COMMIT = "a" * 40
-    SRC_TREE = "b" * 40
     TGT_REF = "refs/heads/main"
-    TGT_SHA = "c" * 40
     RULES_DIGEST = "d" * 64
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._template_tmp = tempfile.TemporaryDirectory(prefix="agora-a5-git-tpl-")
+        cls._template_repo = Path(cls._template_tmp.name).resolve() / "repo"
+        cls._template_repo.mkdir()
+        git_bin = shutil.which("git")
+        if not git_bin:
+            raise unittest.SkipTest("Git required for approval tests")
+
+        def _git(*args: str) -> str:
+            return subprocess.run(
+                [git_bin, *args],
+                cwd=cls._template_repo,
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            ).stdout.strip()
+
+        _git("init", "-b", "main", "--template=")
+        _git("config", "user.name", "Test")
+        _git("config", "user.email", "test@example.invalid")
+        (cls._template_repo / "README.md").write_text("init\n", encoding="utf-8")
+        _git("add", "README.md")
+        _git("commit", "-m", "init main")
+        cls._TPL_TGT_SHA = _git("rev-parse", "HEAD")
+
+        _git("checkout", "-b", "feature/test")
+        (cls._template_repo / "feature.txt").write_text("feature change\n", encoding="utf-8")
+        _git("add", "feature.txt")
+        _git("commit", "-m", "feature commit")
+        cls._TPL_SRC_COMMIT = _git("rev-parse", "HEAD")
+        cls._TPL_SRC_TREE = _git("rev-parse", "HEAD^{tree}")
+        _git("checkout", "main")
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "_template_tmp"):
+            cls._template_tmp.cleanup()
+        super().tearDownClass()
+
+    def _run_git(self, repo_dir: Path, *args: str) -> str:
+        git_bin = shutil.which("git")
+        if not git_bin:
+            self.skipTest("Git required for approval tests")
+        return subprocess.run(
+            [git_bin, *args],
+            cwd=repo_dir,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        ).stdout.strip()
+
+    def _init_git_workspace(self, ws_dir: Path) -> tuple[str, str, str]:
+        shutil.copytree(self._template_repo, ws_dir, dirs_exist_ok=True)
+        return self._TPL_SRC_COMMIT, self._TPL_SRC_TREE, self._TPL_TGT_SHA
+
+    def _setup_dispatch(
+        self,
+        *,
+        thread_id: str = "20261221-100000-sample",
+        dispatch_id: str = "disp12345678",
+        commit_sha: str | None = None,
+        checked_tree: str | None = None,
+        commit_status: str = "committed",
+        branch: str | None = None,
+        allowed_paths: list[str] | None = None,
+        check_result: dict | None = None,
+        create_git_branch: bool = True,
+    ) -> dict:
+        commit_sha = commit_sha or self.SRC_COMMIT
+        checked_tree = checked_tree or self.SRC_TREE
+        branch = branch or f"codex/sample-{dispatch_id[:7]}"
+        if create_git_branch:
+            self._run_git(self.workspace, "branch", "-f", branch, commit_sha)
+
+        thread_dir = self.workspace / ".agora" / "threads" / thread_id
+        disp_dir = thread_dir / "dispatches" / dispatch_id
+        disp_dir.mkdir(parents=True, exist_ok=True)
+        wt_dir = self.workspace / ".agora" / "worktrees" / dispatch_id
+        msg_path = disp_dir / "commit-message.md"
+        msg_path.write_text("Sample commit\n\n## 為什麼\nwhy\n\n## 證據\nran 12\n\n## 邊界\nbounds\n\nAgora-Doc: behavior\n", encoding="utf-8")
+        manifest_path = disp_dir / "manifest.json"
+        meta = {
+            "dispatch_id": dispatch_id,
+            "source_branch": "main",
+            "base_sha": self.TGT_SHA,
+            "branch": branch,
+            "branch_naming_version": worktree.BRANCH_NAMING_VERSION,
+            "initial_worker": "codex",
+            "worktree": str(wt_dir),
+            "control_root": str(self.workspace),
+            "thread": str(thread_dir),
+            "allowed_paths": allowed_paths if allowed_paths is not None else ["feature.txt"],
+            "manifest": str(manifest_path),
+            "commit_message": str(msg_path),
+            "commit_doc": config.commit_doc_settings(None),
+            "commit_policy": "auto_on_check",
+            "commands": {"check": ["python", "-m", "unittest", "discover", "-s", "tests"]},
+            "check_result": check_result if check_result is not None else {
+                "exit_code": 0,
+                "status": "passed",
+                "output_tail": "Ran 12 tests in 0.1s\nOK",
+            },
+            "checked_tree": checked_tree,
+            "commit_sha": commit_sha,
+            "commit_status": commit_status,
+        }
+        manifest_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        relay = {
+            "dispatch_id": dispatch_id,
+            "source_branch": "main",
+            "base_sha": self.TGT_SHA,
+            "branch": branch,
+            "branch_naming_version": worktree.BRANCH_NAMING_VERSION,
+            "initial_worker": "codex",
+            "worktree": str(wt_dir),
+            "control_root": str(self.workspace),
+            "manifest": str(manifest_path),
+            "commit_message": str(msg_path),
+            "allowed_paths": list(meta["allowed_paths"]),
+            "commit_sha": commit_sha,
+            "commit_status": commit_status,
+            "status": "done",
+        }
+        (disp_dir / "relay.json").write_text(json.dumps(relay, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state = {
+            "topic": "sample",
+            "parties": {"codex": {"session_id": None, "seen": 0}},
+            "messages": [],
+            "relay": relay,
+        }
+        (thread_dir / "state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return meta
 
     def setUp(self):
         ghapp.clear_cache()
@@ -99,6 +233,8 @@ class ApprovalTestBase(unittest.TestCase):
         self.workspace = self.base / "workspace"
         (self.home / ".agora" / "github-app").mkdir(parents=True)
         (self.workspace / ".agora").mkdir(parents=True)
+
+        self.SRC_COMMIT, self.SRC_TREE, self.TGT_SHA = self._init_git_workspace(self.workspace)
 
         self.key_path = self.home / ".agora" / "github-app" / "approval.pem"
         self.key_path.write_text("DUMMY-TEST-KEY-NEVER-READ", encoding="utf-8")
@@ -174,16 +310,20 @@ class ApprovalTestBase(unittest.TestCase):
             expires_at=self.expires_at,
             rules_digest=self.RULES_DIGEST,
             verification_evidence={"check_status": "passed", "exit_code": 0, "ran": 12},
-            dispatch_id="disp12345678",
-            thread_id="20261221-100000-sample",
+            dispatch_id=None,
+            thread_id=None,
             now=self.base_now,
         )
         kwargs.update(overrides)
         return approval.register_request(**kwargs)
 
     def _mock_openssl(self):
+        real_run = subprocess.run
+
         def fake_run(cmd, **kwargs):
-            return subprocess.CompletedProcess(cmd, 0, stdout=b"fake-sig-bytes", stderr=b"")
+            if cmd and str(cmd[0]) == self.fake_openssl:
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"fake-sig-bytes", stderr=b"")
+            return real_run(cmd, **kwargs)
 
         return (
             patch.object(ghapp, "find_openssl", return_value=self.fake_openssl),
@@ -953,6 +1093,546 @@ class TestDuplicatesConcurrencyAbortAndGuards(ApprovalTestBase):
         self.assertEqual(info["target_sha"], head_before)
         self.assertEqual(run_git("status", "--porcelain"), "")
         self.assertEqual(run_git("rev-parse", "HEAD"), head_before)
+
+
+class TestGitAndDispatchReverification(ApprovalTestBase):
+    def test_register_compares_manual_fields_against_git_and_dispatch(self):
+        # Manual Git mismatches rejected when git repo is obtainable
+        for label, overrides in (
+            ("wrong_commit", {"source_commit": "f" * 40}),
+            ("wrong_tree", {"source_tree": "f" * 40}),
+            ("wrong_target_ref", {"target_ref": "refs/heads/nonexistent"}),
+            ("wrong_target_sha", {"target_sha": "f" * 40}),
+        ):
+            with self.subTest(case=label), self.assertRaises(approval.ApprovalError) as ctx:
+                self._register_sample(**overrides)
+            self.assertEqual(ctx.exception.code, "invalid_request")
+
+        # Dispatch-bound registration derives canonical rules & evidence and rejects manual conflicts
+        meta = self._setup_dispatch()
+        expected_digest, expected_rules = approval.derive_dispatch_rules_digest(meta)
+        expected_evidence = approval.derive_dispatch_verification_evidence(meta)
+
+        rec = approval.register_request(
+            workspace=self.workspace,
+            action="merge",
+            thread_id="20261221-100000-sample",
+            dispatch_id="disp12345678",
+            expires_at=self.expires_at,
+            now=self.base_now,
+        )
+        self.assertEqual(rec["rules_digest"], expected_digest)
+        self.assertEqual(rec["rules"], expected_rules)
+        self.assertEqual(rec["verification_evidence"], expected_evidence)
+        self.assertEqual(rec["source_commit"], meta["commit_sha"])
+        self.assertEqual(rec["source_tree"], self.SRC_TREE)
+        self.assertEqual(rec["target_ref"], "refs/heads/main")
+        self.assertEqual(rec["target_sha"], self.TGT_SHA)
+
+        # Manual overrides matching derived dispatch values succeed; mismatches fail
+        for bad_kw in (
+            {"rules_digest": "e" * 64},
+            {"verification_evidence": {"commit_status": "committed", "check_status": "failed", "exit_code": 1, "summary": "x"}},
+            {"source_commit": self.TGT_SHA},
+            {"target_ref": "refs/heads/feature/test"},
+        ):
+            with self.subTest(bad_kw=bad_kw), self.assertRaises(approval.ApprovalError) as ctx:
+                approval.register_request(
+                    workspace=self.workspace,
+                    action="merge",
+                    thread_id="20261221-100000-sample",
+                    dispatch_id="disp12345678",
+                    expires_at=self.expires_at,
+                    now=self.base_now,
+                    **bad_kw,
+                )
+            self.assertEqual(ctx.exception.code, "invalid_request")
+
+    def test_verify_rechecks_git_state_before_verify_and_consume(self):
+        # 1. target_ref moves after registration -> rejected, not consumed
+        rec_moved = self._register_sample(request_id="apr_git_moved_001")
+        (self.workspace / "main_move.txt").write_text("moved\n", encoding="utf-8")
+        self._run_git(self.workspace, "add", "main_move.txt")
+        self._run_git(self.workspace, "commit", "-m", "move main")
+
+        p1, p2 = self._mock_openssl()
+        with p1, p2, self.assertRaises(approval.ApprovalError) as ctx:
+            approval.verify_approval(
+                workspace=self.workspace,
+                request_id=rec_moved["request_id"],
+                now=self.base_now + timedelta(minutes=5),
+                opener=self._make_github_opener(record=rec_moved),
+            )
+        self.assertEqual(ctx.exception.code, "rejected")
+        st = approval.get_status(workspace=self.workspace, request_id=rec_moved["request_id"], now=self.base_now)
+        self.assertEqual(st["status"], "rejected")
+        self.assertIsNone(st["request"]["consumed_comment_id"])
+
+        # 2. target_ref moves DURING GitHub verification (between pre-check and final consume) -> rejected, not consumed
+        cur_main = self._run_git(self.workspace, "rev-parse", "HEAD")
+        rec_mid = self._register_sample(request_id="apr_git_mid_001", target_sha=cur_main)
+        base_opener = self._make_github_opener(record=rec_mid)
+
+        def move_ref_on_readback(req, timeout=None):
+            if "/issues/comments/" in req.full_url:
+                (self.workspace / "mid_move.txt").write_text("mid\n", encoding="utf-8")
+                self._run_git(self.workspace, "add", "mid_move.txt")
+                self._run_git(self.workspace, "commit", "-m", "mid move")
+            return base_opener(req, timeout=timeout)
+
+        with p1, p2, self.assertRaises(approval.ApprovalError) as ctx_mid:
+            approval.verify_approval(
+                workspace=self.workspace,
+                request_id=rec_mid["request_id"],
+                now=self.base_now + timedelta(minutes=5),
+                opener=move_ref_on_readback,
+            )
+        self.assertEqual(ctx_mid.exception.code, "rejected")
+        st_mid = approval.get_status(workspace=self.workspace, request_id=rec_mid["request_id"], now=self.base_now)
+        self.assertEqual(st_mid["status"], "rejected")
+        self.assertIsNone(st_mid["request"]["consumed_comment_id"])
+
+        # 3. Git repo becomes unobtainable -> uncertain, not consumed
+        rec_nogit = self._register_sample(
+            request_id="apr_git_unavail_001",
+            target_sha=self._run_git(self.workspace, "rev-parse", "HEAD"),
+        )
+        with p1, p2, patch.object(approval, "_git_ro_exec", return_value=(-1, "", "git unavailable")):
+            with self.assertRaises(approval.ApprovalError) as ctx_un:
+                approval.verify_approval(
+                    workspace=self.workspace,
+                    request_id=rec_nogit["request_id"],
+                    now=self.base_now + timedelta(minutes=5),
+                    opener=self._make_github_opener(record=rec_nogit),
+                )
+        self.assertEqual(ctx_un.exception.code, "uncertain")
+        st_un = approval.get_status(workspace=self.workspace, request_id=rec_nogit["request_id"], now=self.base_now)
+        self.assertEqual(st_un["status"], "uncertain")
+        self.assertIsNone(st_un["request"]["consumed_comment_id"])
+
+    def test_dispatch_bound_request_revalidates_rules_evidence_and_identity(self):
+        meta = self._setup_dispatch()
+        manifest_path = Path(meta["manifest"])
+        p1, p2 = self._mock_openssl()
+
+        # Positive dispatch-bound flow via CLI --thread
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf), \
+                patch.object(approval, "_read_clock", return_value=self.base_now):
+            cli.main([
+                "--workspace", str(self.workspace),
+                "approval", "register",
+                "--action", "merge",
+                "--thread", "20261221-100000-sample",
+                "--expires-at", self.expires_at,
+                "--request-id", "apr_disp_ok_001",
+                "--json",
+            ])
+        reg_cli = json.loads(out_buf.getvalue())["request"]
+        self.assertEqual(reg_cli["rules_digest"], approval.derive_dispatch_rules_digest(meta)[0])
+        self.assertEqual(reg_cli["verification_evidence"], approval.derive_dispatch_verification_evidence(meta))
+
+        with p1, p2:
+            consumed = approval.verify_approval(
+                workspace=self.workspace,
+                request_id="apr_disp_ok_001",
+                now=self.base_now + timedelta(minutes=5),
+                opener=self._make_github_opener(record=reg_cli),
+            )
+        self.assertEqual(consumed["status"], "consumed")
+
+        # Tamper scenarios on dispatch manifest after registration -> rejected / uncertain, never consumed
+        tamper_cases = [
+            ("rules_changed", {"allowed_paths": ["other.py"]}, "rejected"),
+            ("evidence_changed", {"check_result": {"exit_code": 1, "status": "failed", "output_tail": "FAILED"}}, "rejected"),
+            ("identity_changed", {"branch": "codex/hijacked-disp123"}, "rejected"),
+            ("commit_changed", {"commit_sha": self.TGT_SHA}, "rejected"),
+        ]
+        for idx, (label, patch_fields, expected_code) in enumerate(tamper_cases):
+            with self.subTest(case=label):
+                # Restore clean manifest before registering
+                clean_meta = self._setup_dispatch(dispatch_id=f"disp_case_{idx}")
+                req = approval.register_request(
+                    workspace=self.workspace,
+                    action="merge",
+                    thread_id="20261221-100000-sample",
+                    dispatch_id=f"disp_case_{idx}",
+                    expires_at=self.expires_at,
+                    request_id=f"apr_disp_tamper_{idx}",
+                    now=self.base_now,
+                )
+                mutated = dict(clean_meta)
+                mutated.update(patch_fields)
+                Path(clean_meta["manifest"]).write_text(json.dumps(mutated, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                with p1, p2, self.assertRaises(approval.ApprovalError) as ctx:
+                    approval.verify_approval(
+                        workspace=self.workspace,
+                        request_id=req["request_id"],
+                        now=self.base_now + timedelta(minutes=5),
+                        opener=self._make_github_opener(record=req),
+                    )
+                self.assertEqual(ctx.exception.code, expected_code)
+                st = approval.get_status(workspace=self.workspace, request_id=req["request_id"], now=self.base_now)
+                self.assertEqual(st["status"], expected_code)
+                self.assertIsNone(st["request"]["consumed_comment_id"])
+
+        # Missing dispatch manifest -> uncertain, not consumed
+        clean_meta = self._setup_dispatch(dispatch_id="disp_missing_case")
+        req_miss = approval.register_request(
+            workspace=self.workspace,
+            action="merge",
+            thread_id="20261221-100000-sample",
+            dispatch_id="disp_missing_case",
+            expires_at=self.expires_at,
+            request_id="apr_disp_missing_001",
+            now=self.base_now,
+        )
+        Path(clean_meta["manifest"]).unlink()
+        with p1, p2, self.assertRaises(approval.ApprovalError) as ctx_miss:
+            approval.verify_approval(
+                workspace=self.workspace,
+                request_id=req_miss["request_id"],
+                now=self.base_now + timedelta(minutes=5),
+                opener=self._make_github_opener(record=req_miss),
+            )
+        self.assertEqual(ctx_miss.exception.code, "uncertain")
+        st_miss = approval.get_status(workspace=self.workspace, request_id=req_miss["request_id"], now=self.base_now)
+        self.assertEqual(st_miss["status"], "uncertain")
+        self.assertIsNone(st_miss["request"]["consumed_comment_id"])
+
+
+class TestLockTimeConsistencyAndLedgerIndex(ApprovalTestBase):
+    def test_waiting_for_ledger_lock_across_expiration_preserves_expired_evidence(self):
+        rec = self._register_sample(request_id="apr_lock_exp_001")
+        opener = self._make_github_opener(record=rec)
+        p1, p2 = self._mock_openssl()
+
+        current_clock = [self.base_now + timedelta(hours=1, minutes=59, seconds=30)]
+        start_lock_holder = threading.Event()
+        lock_acquired_by_holder = threading.Event()
+
+        def hold_lock():
+            if not start_lock_holder.wait(timeout=10):
+                return
+            with config._config_lock(self.ledger_path):
+                lock_acquired_by_holder.set()
+                # Advance clock past expires_at while verifier waits for the final ledger lock
+                time.sleep(0.15)
+                current_clock[0] = self.base_now + timedelta(hours=2, seconds=5)
+
+        base_opener = opener
+
+        def sync_opener(req, timeout=None):
+            resp = base_opener(req, timeout=timeout)
+            if "/issues/comments/" in req.full_url:
+                start_lock_holder.set()
+                self.assertTrue(lock_acquired_by_holder.wait(timeout=10))
+            return resp
+
+        t = threading.Thread(target=hold_lock)
+        t.start()
+        try:
+            with p1, p2, self.assertRaises(approval.ApprovalError) as ctx:
+                approval.verify_approval(
+                    workspace=self.workspace,
+                    request_id=rec["request_id"],
+                    now=lambda: current_clock[0],
+                    opener=sync_opener,
+                )
+            self.assertEqual(ctx.exception.code, "expired")
+        finally:
+            start_lock_holder.set()
+            t.join(timeout=10)
+
+        st = approval.get_status(workspace=self.workspace, request_id=rec["request_id"], now=self.base_now)
+        self.assertEqual(st["status"], "expired")
+        self.assertIsNone(st["request"]["consumed_comment_id"])
+        self.assertTrue(st["request"]["attempts"])
+        last_attempt = st["request"]["attempts"][-1]
+        self.assertEqual(last_attempt["outcome"], "expired")
+        self.assertTrue(last_attempt["details"]["waiting_lock_expired"])
+        self.assertEqual(last_attempt["details"]["comment_id"], 5001)
+
+    def test_snapshot_change_before_final_lock_rejects_without_consuming(self):
+        rec = self._register_sample(request_id="apr_snap_change_001")
+        base_opener = self._make_github_opener(record=rec)
+        p1, p2 = self._mock_openssl()
+
+        def mutate_ledger_on_readback(req, timeout=None):
+            resp = base_opener(req, timeout=timeout)
+            if "/issues/comments/" in req.full_url:
+                with config._config_lock(self.ledger_path):
+                    ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+                    target_rec = ledger["requests"][rec["request_id"]]
+                    # Replace with another valid-fingerprint snapshot whose target_sha changed
+                    target_rec["target_sha"] = self.SRC_COMMIT
+                    target_rec["fingerprint"] = approval.compute_fingerprint(target_rec)
+                    self.ledger_path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+            return resp
+
+        with p1, p2, self.assertRaises(approval.ApprovalError) as ctx:
+            approval.verify_approval(
+                workspace=self.workspace,
+                request_id=rec["request_id"],
+                now=self.base_now + timedelta(minutes=5),
+                opener=mutate_ledger_on_readback,
+            )
+        self.assertEqual(ctx.exception.code, "rejected")
+        st = approval.get_status(workspace=self.workspace, request_id=rec["request_id"], now=self.base_now)
+        self.assertEqual(st["status"], "rejected")
+        self.assertIsNone(st["request"]["consumed_comment_id"])
+
+    def test_corrupted_or_missing_comment_index_in_existing_ledger_is_not_treated_as_empty(self):
+        rec = self._register_sample(request_id="apr_idx_001")
+        p1, p2 = self._mock_openssl()
+        with p1, p2:
+            approval.verify_approval(
+                workspace=self.workspace,
+                request_id=rec["request_id"],
+                now=self.base_now + timedelta(minutes=5),
+                opener=self._make_github_opener(record=rec),
+            )
+        original_ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+
+        corrupt_variants = [
+            lambda d: d.pop("consumed_comment_ids", None),
+            lambda d: d.__setitem__("consumed_comment_ids", None),
+            lambda d: d.__setitem__("consumed_comment_ids", ["5001"]),
+            lambda d: d.__setitem__("consumed_comment_ids", {"not-an-int": "apr_idx_001"}),
+            lambda d: d.__setitem__("consumed_comment_ids", {}),  # missing index for consumed request
+        ]
+        for idx, mutator in enumerate(corrupt_variants):
+            with self.subTest(variant=idx):
+                broken = json.loads(json.dumps(original_ledger))
+                mutator(broken)
+                self.ledger_path.write_text(json.dumps(broken, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                with self.assertRaises(approval.ApprovalError) as ctx_list:
+                    approval.list_requests(workspace=self.workspace)
+                self.assertEqual(ctx_list.exception.code, "ledger_error")
+
+                with self.assertRaises(approval.ApprovalError) as ctx_reg:
+                    self._register_sample(request_id=f"apr_new_{idx:03d}")
+                self.assertEqual(ctx_reg.exception.code, "ledger_error")
+
+
+class TestApproverTypeDelegationAndIssueBinding(ApprovalTestBase):
+    def test_rejects_unexpected_approver_type_or_github_app_delegation_on_list_and_readback(self):
+        created_iso = (self.base_now + timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+        p1, p2 = self._mock_openssl()
+
+        cases = [
+            ("missing_user_type_list", {"user": {"id": self.APPROVER_ID, "login": "fake-approver"}}, None),
+            ("org_user_type_list", {"user": {"id": self.APPROVER_ID, "login": "org", "type": "Organization"}}, None),
+            ("bot_login_suffix_list", {"user": {"id": self.APPROVER_ID, "login": "app[bot]", "type": "User"}}, None),
+            ("performed_via_github_app_list", {"performed_via_github_app": {"id": 99, "slug": "helper-app"}}, None),
+            ("missing_user_type_readback", {}, {"user": {"id": self.APPROVER_ID, "login": "fake-approver"}}),
+            ("performed_via_github_app_readback", {}, {"performed_via_github_app": {"id": 99, "slug": "helper-app"}}),
+        ]
+
+        for idx, (label, list_patch, rb_patch) in enumerate(cases):
+            with self.subTest(case=label):
+                req = self._register_sample(request_id=f"apr_actor_{idx:03d}")
+                base_comment = {
+                    "id": 6100 + idx,
+                    "user": {"id": self.APPROVER_ID, "login": "fake-approver", "type": "User"},
+                    "issue_url": f"https://api.github.com/repos/{self.REPO}/issues/{self.ISSUE}",
+                    "html_url": f"https://github.com/{self.REPO}/issues/{self.ISSUE}#issuecomment-{6100 + idx}",
+                    "created_at": created_iso,
+                    "updated_at": created_iso,
+                    "body": _valid_reply_body(req),
+                }
+                list_comment = {**base_comment, **list_patch}
+                rb_map = {base_comment["id"]: {**base_comment, **rb_patch}} if rb_patch is not None else None
+                opener = self._make_github_opener(record=req, comments_pages=[[list_comment]], readback_map=rb_map)
+                with p1, p2, self.assertRaises(approval.ApprovalError) as ctx:
+                    approval.verify_approval(
+                        workspace=self.workspace,
+                        request_id=req["request_id"],
+                        now=self.base_now + timedelta(minutes=5),
+                        opener=opener,
+                    )
+                self.assertEqual(ctx.exception.code, "rejected")
+                st = approval.get_status(workspace=self.workspace, request_id=req["request_id"], now=self.base_now)
+                self.assertEqual(st["status"], "rejected")
+                self.assertIsNone(st["request"]["consumed_comment_id"])
+
+    def test_strict_issue_binding_and_conservative_missing_ambiguous_responses(self):
+        created_iso = (self.base_now + timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+        p1, p2 = self._mock_openssl()
+
+        # Comment binding cases (both list & readback)
+        cases = [
+            ("missing_issue_url_list", lambda c: c.pop("issue_url", None), None, "uncertain"),
+            ("ambiguous_issue_url_query_list", lambda c: c.__setitem__("issue_url", f"https://api.github.com/repos/{self.REPO}/issues/{self.ISSUE}?foo=bar"), None, "uncertain"),
+            ("html_url_prefix_collision_list", lambda c: c.__setitem__("html_url", f"https://github.com/{self.REPO}/issues/{self.ISSUE}0#issuecomment-{c['id']}"), None, "rejected"),
+            ("missing_issue_url_readback", None, lambda c: c.pop("issue_url", None), "uncertain"),
+            ("wrong_issue_url_readback", None, lambda c: c.__setitem__("issue_url", f"https://api.github.com/repos/{self.REPO}/issues/{self.ISSUE + 1}"), "rejected"),
+            ("html_url_prefix_collision_readback", None, lambda c: c.__setitem__("html_url", f"https://github.com/{self.REPO}/issues/{self.ISSUE}0#issuecomment-{c['id']}"), "rejected"),
+        ]
+        for idx, (label, list_mut, rb_mut, expected_code) in enumerate(cases):
+            with self.subTest(case=label):
+                req = self._register_sample(request_id=f"apr_bind_{idx:03d}")
+                cid = 6200 + idx
+                base_comment = {
+                    "id": cid,
+                    "user": {"id": self.APPROVER_ID, "login": "fake-approver", "type": "User"},
+                    "issue_url": f"https://api.github.com/repos/{self.REPO}/issues/{self.ISSUE}",
+                    "html_url": f"https://github.com/{self.REPO}/issues/{self.ISSUE}#issuecomment-{cid}",
+                    "created_at": created_iso,
+                    "updated_at": created_iso,
+                    "body": _valid_reply_body(req),
+                }
+                list_c = dict(base_comment)
+                if list_mut:
+                    list_mut(list_c)
+                rb_map = None
+                if rb_mut:
+                    rb_c = dict(base_comment)
+                    rb_mut(rb_c)
+                    rb_map = {cid: rb_c}
+                opener = self._make_github_opener(record=req, comments_pages=[[list_c]], readback_map=rb_map)
+                with p1, p2, self.assertRaises(approval.ApprovalError) as ctx:
+                    approval.verify_approval(
+                        workspace=self.workspace,
+                        request_id=req["request_id"],
+                        now=self.base_now + timedelta(minutes=5),
+                        opener=opener,
+                    )
+                self.assertEqual(ctx.exception.code, expected_code)
+                st = approval.get_status(workspace=self.workspace, request_id=req["request_id"], now=self.base_now)
+                self.assertEqual(st["status"], expected_code)
+                self.assertIsNone(st["request"]["consumed_comment_id"])
+
+        # Missing issue.url on issue metadata endpoint -> conservative uncertain
+        req_issue = self._register_sample(request_id="apr_issue_missing_url")
+        opener_missing_url = self._make_github_opener(record=req_issue, issue_override={"url": None})
+        with p1, p2, self.assertRaises(approval.ApprovalError) as ctx_iu:
+            approval.verify_approval(
+                workspace=self.workspace,
+                request_id=req_issue["request_id"],
+                now=self.base_now + timedelta(minutes=5),
+                opener=opener_missing_url,
+            )
+        self.assertEqual(ctx_iu.exception.code, "uncertain")
+
+
+class TestLedgerQueryPermissionsAndCLI(ApprovalTestBase):
+    def _run_cli(self, ws: Path, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        exit_msg = None
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                cli.main(["--workspace", str(ws), *argv])
+            except SystemExit as exc:
+                if isinstance(exc.code, int):
+                    code = exc.code
+                elif exc.code is None:
+                    code = 0
+                else:
+                    code = 1
+                    exit_msg = str(exc.code)
+        return code, out.getvalue(), err.getvalue() + (f"\n{exit_msg}" if exit_msg else "")
+
+    def test_cross_workspace_isolation_and_allowed_vs_dispatch_cli_queries(self):
+        # Create second isolated git workspace sharing the same user-level settings & ledger
+        ws_other = self.base / "workspace_other"
+        (ws_other / ".agora").mkdir(parents=True)
+        other_commit, other_tree, other_tgt_sha = self._init_git_workspace(ws_other)
+        config.save(ws_other, {"parties": {p: {"enabled": True} for p in parties.AI_PARTIES}})
+
+        cfg_data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        cfg_data["workspaces"][str(ws_other)] = {
+            "repo": "example/other-private",
+            "repo_id": 998877,
+            "issue": 12,
+            "approver_id": self.APPROVER_ID,
+        }
+        self.settings_path.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        req_a = self._register_sample(request_id="apr_ws_a_001")
+        req_b = approval.register_request(
+            workspace=ws_other,
+            action="push",
+            source_commit=other_commit,
+            source_tree=other_tree,
+            target_ref="refs/heads/main",
+            target_sha=other_tgt_sha,
+            expires_at=self.expires_at,
+            rules_digest="e" * 64,
+            verification_evidence={"check_status": "passed", "secret_note": "ws_b_evidence"},
+            request_id="apr_ws_b_001",
+            now=self.base_now,
+        )
+
+        # Allowed host context: scoped list, status, and list --all work cleanly
+        with patch.object(approval, "_read_clock", return_value=self.base_now):
+            c_ls, out_ls, err_ls = self._run_cli(self.workspace, ["approval", "list", "--json"])
+            self.assertEqual(c_ls, 0, msg=err_ls)
+            items_a = json.loads(out_ls)
+            self.assertEqual([i["request_id"] for i in items_a], ["apr_ws_a_001"])
+
+            c_all, out_all, err_all = self._run_cli(self.workspace, ["approval", "list", "--all", "--json"])
+            self.assertEqual(c_all, 0, msg=err_all)
+            all_ids = {i["request_id"] for i in json.loads(out_all)}
+            self.assertEqual(all_ids, {"apr_ws_a_001", "apr_ws_b_001"})
+
+            c_st, out_st, err_st = self._run_cli(self.workspace, ["approval", "status", "apr_ws_a_001", "--json"])
+            self.assertEqual(c_st, 0, msg=err_st)
+            self.assertEqual(json.loads(out_st)["request_id"], "apr_ws_a_001")
+
+            # Cross-workspace status query rejected even in host context
+            c_cross, _, err_cross = self._run_cli(self.workspace, ["approval", "status", "apr_ws_b_001"])
+            self.assertNotEqual(c_cross, 0)
+            self.assertIn("不屬於目前工作區", err_cross)
+
+        # Dispatch / AGORA_INVOKED / worktree environments MUST block all ledger queries (especially list --all)
+        for env_patch in (
+            {parties.NESTED_ENV: "1"},
+            {worktree.DISPATCH_ENV: "disp-x"},
+            {worktree.MANIFEST_ENV: str(self.base / "m.json")},
+            {worktree.WORK_ENV: str(self.workspace)},
+        ):
+            with self.subTest(env=env_patch), patch.dict(os.environ, env_patch, clear=False):
+                for argv in (
+                    ["approval", "list", "--all", "--json"],
+                    ["approval", "list", "--json"],
+                    ["approval", "status", "apr_ws_a_001", "--json"],
+                    ["approval", "summary", "apr_ws_a_001"],
+                ):
+                    code, out, err = self._run_cli(self.workspace, argv)
+                    self.assertNotEqual(code, 0)
+                    self.assertEqual(out, "")
+                    self.assertNotIn("apr_ws_b_001", err)
+                    self.assertNotIn("ws_b_evidence", err)
+
+                with self.assertRaises(approval.ApprovalError) as ctx_api:
+                    approval.list_requests(workspace=None)
+                self.assertEqual(ctx_api.exception.code, "forbidden")
+
+        # Worktree workspace path must also be blocked from querying host or full ledger
+        wt_dir = self.workspace / ".agora" / "worktrees" / "disp-wt-test"
+        self._run_git(self.workspace, "worktree", "add", "-b", "codex/wt-test-disp", str(wt_dir), self.TGT_SHA)
+        for argv in (
+            ["approval", "list", "--all", "--json"],
+            ["approval", "list", "--json"],
+            ["approval", "status", "apr_ws_a_001", "--json"],
+            ["approval", "summary", "apr_ws_a_001"],
+        ):
+            code, out, err = self._run_cli(wt_dir, argv)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(out, "")
+            self.assertIn("主持方", err)
+
+        with self.assertRaises(approval.ApprovalError) as ctx_wt:
+            approval.get_status(workspace=wt_dir, request_id="apr_ws_a_001")
+        self.assertEqual(ctx_wt.exception.code, "forbidden")
+
+        # Ensure req_a and req_b were never mutated
+        self.assertEqual(req_a["status"], "pending")
+        self.assertEqual(req_b["status"], "pending")
 
 
 if __name__ == "__main__":

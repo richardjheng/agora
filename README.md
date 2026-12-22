@@ -682,13 +682,13 @@ agora import <id>
 
 ### 請求綁定、去敏感摘要與唯讀核對規則
 
-- **完整綁定與正規化指紋**：請求固定紀錄版本（`version=1`）、`repo_id`、`issue`、`approver_id`、控制工作區／分派 ID、明確操作、來源 commit/tree SHA、目標 ref 與目前 SHA、規則摘要、驗證證據、UTC 有效期及 SHA-256 正規化指紋。**`--expires-at` 必須由使用者明確提供（含時區 UTC ISO 8601），第一批不提供預設有效期，正式帳號與預設值等部署決定留到上線前。**
+- **完整綁定與正規化指紋**：請求固定紀錄版本（`version=1`）、`repo_id`、`issue`、`approver_id`、控制工作區／分派 ID、明確操作、來源 commit/tree SHA、目標 ref 與目前 SHA、規則摘要、驗證證據、UTC 有效期及 SHA-256 正規化指紋。登錄時會與可取得的實際 Git 與分派狀態比對，分派綁定的請求在登錄與核對階段共用同一套規則與證據推導。**`--expires-at` 必須由使用者明確提供（含時區 UTC ISO 8601），第一批不提供預設有效期，正式帳號與預設值等部署決定留到上線前。**
 - **手動摘要（無 GitHub 寫入）**：`agora approval register` 與 `agora approval summary` 產出的摘要僅包含必要欄位與核准回覆格式，輸出前沿用 `bridge.check_outbound_safety`（`parties.redact()`、私鑰標頭與 `consent.DEFAULT_DENY_PATHS` 檢查）進行去敏感檢查，由操作者手動貼至指定私有 issue。
-- **唯讀核對與時差邊界**：`agora approval verify` 在核對前後皆以可測時間來源（允許時差邊界 `CLOCK_SKEW_SECONDS = 60` 秒）檢查 UTC 有效期；確認即時 `repo_id` 相符且嚴格為 `private`（`private=True` 且 `visibility="private"`）；分頁掃描指定 issue 的全部留言後，再以單則留言 API 讀回驗證。拒絕錯誤 issue 或作者、代轉／引文（`>`）、編輯（`updated_at != created_at`）、讀回時已刪除、網路逾時、出現不同 payload 的回覆、重複核准與並發競爭。任何查核失敗或無法確認的結果皆保留工作單與狀態證據，絕不消耗核准。
+- **唯讀核對、重驗與鎖內一致性**：`agora approval verify` 在核對與消耗前皆以唯讀方式重驗來源 commit/tree、目標 ref/SHA，以及分派綁定的規則、驗證證據與分派身份；確認即時 `repo_id` 相符且嚴格為 `private`（`private=True` 且 `visibility="private"`）；分頁掃描指定 issue 的全部留言後，再以單則留言 API 讀回驗證，並於列表與讀回一致要求作者類型為 `User`、排除 GitHub App 代作（`performed_via_github_app`）及嚴格驗證 `issue_url`／`html_url` 綁定。最後取得帳本鎖時會當場取實際消耗時間並再次檢查 UTC 到期時間、系統時間回退、目前紀錄與快照是否一致、單次留言索引是否完整，通過後才原子寫入 `consumed`（等待鎖跨過到期時間或任何查核失敗／無法取得／衝突時皆保留可辨識狀態與證據，絕不消耗核准）。
 
 ### 安全邊界與後續批次規劃
 
-- **帳號 ID 無法單獨證明本人操作**：GitHub 數字帳號 ID（`approver_id`）只能確認留言來自該 GitHub 帳號，無法單獨證明當下為本人操作（例如帳號遭盜用或共用風險）。因此**核准者憑證（登入 GitHub 貼出核准留言的帳號與瀏覽器環境，以及 `approval-app.json` 私鑰）必須與執行主機的 AI 環境嚴格隔離**；`AGORA_INVOKED=1` 與分派 worktree 環境一律禁止呼叫 `register`／`summary`／`verify`。
+- **帳號證據與本人操作的區別**：GitHub 核准查核能驗證的是**帳號層級證據**（留言確實來自設定的數字 `approver_id`、`user.type == "User"`、未經 `performed_via_github_app` 代作、位於確切綁定的私有 issue、未經編輯且通過單則讀回），但**帳號證據無法單獨證明當下為本人親手操作**——若核准者的登入工作階段、瀏覽器、雙重驗證裝置或個人憑證遭他人存取／共用，或 AI 執行環境能接觸該帳號憑證，系統仍無法僅憑 GitHub API 回應區分是否為本人操作。因此**核准者憑證（登入 GitHub 貼出核准留言的帳號與瀏覽器環境，以及 `approval-app.json` 私鑰）必須與執行主機的 AI 環境嚴格隔離**；`AGORA_INVOKED=1`、分派環境與 worktree 一律禁止呼叫 `register`／`summary`／`verify`／`status`／`list`（含 `list --all` 跨工作區全帳本列出），避免分派環境讀取其他工作區的請求或驗證證據。
 - **三層機制各自獨立生效**：單次外送核准（`agora approval`）、工作區外送同意紀錄（`agora consent`）與平台審核／沙箱機制（例如工具授權提示）各自獨立生效，互不取代或繞過。
 - **後續批次**：第二批才考慮連接本機 `merge`（且保留 worktree）；雙機去重與綁定推送 commit 的機密掃描由 A3／A4 驗收。
 
