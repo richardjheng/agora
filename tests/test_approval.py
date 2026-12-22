@@ -1635,5 +1635,197 @@ class TestLedgerQueryPermissionsAndCLI(ApprovalTestBase):
         self.assertEqual(req_b["status"], "pending")
 
 
+class TestFailClosedPreMergeFixes(ApprovalTestBase):
+    def test_deleted_dispatch_branch_rejects_verify_and_never_consumes(self):
+        # 1. Committed dispatch whose branch is deleted before verify -> rejected, not consumed
+        meta = self._setup_dispatch(dispatch_id="disp_br_del_001")
+        req = approval.register_request(
+            workspace=self.workspace,
+            action="merge",
+            thread_id="20261221-100000-sample",
+            dispatch_id="disp_br_del_001",
+            expires_at=self.expires_at,
+            request_id="apr_br_del_001",
+            now=self.base_now,
+        )
+        # Keep commit reachable via feature/test so source_commit remains valid,
+        # while deleting the dispatch branch itself.
+        self._run_git(self.workspace, "branch", "-D", meta["branch"])
+
+        p1, p2 = self._mock_openssl()
+        with p1, p2, self.assertRaises(approval.ApprovalError) as ctx:
+            approval.verify_approval(
+                workspace=self.workspace,
+                request_id=req["request_id"],
+                now=self.base_now + timedelta(minutes=5),
+                opener=self._make_github_opener(record=req),
+            )
+        self.assertEqual(ctx.exception.code, "rejected")
+        st = approval.get_status(workspace=self.workspace, request_id=req["request_id"], now=self.base_now)
+        self.assertEqual(st["status"], "rejected")
+        self.assertIsNone(st["request"]["consumed_comment_id"])
+        self.assertIn(meta["branch"], st["request"]["last_error"])
+
+        # 2. Uncommitted dispatch (action="accept", commit_sha=None) whose branch is deleted -> rejected
+        meta_uncomm = self._setup_dispatch(
+            dispatch_id="disp_br_del_002",
+            commit_status="pending",
+        )
+        mutated_uncomm = dict(meta_uncomm)
+        mutated_uncomm["commit_sha"] = None
+        Path(meta_uncomm["manifest"]).write_text(json.dumps(mutated_uncomm, ensure_ascii=False, indent=2), encoding="utf-8")
+        # Keep relay.json consistent with commit_sha=None
+        relay_path = Path(meta_uncomm["manifest"]).with_name("relay.json")
+        relay_data = json.loads(relay_path.read_text(encoding="utf-8"))
+        relay_data["commit_sha"] = None
+        relay_path.write_text(json.dumps(relay_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        req_acc = approval.register_request(
+            workspace=self.workspace,
+            action="accept",
+            thread_id="20261221-100000-sample",
+            dispatch_id="disp_br_del_002",
+            source_commit=self.SRC_COMMIT,
+            source_tree=self.SRC_TREE,
+            target_ref=self.TGT_REF,
+            target_sha=self.TGT_SHA,
+            expires_at=self.expires_at,
+            request_id="apr_br_del_002",
+            now=self.base_now,
+        )
+        self._run_git(self.workspace, "branch", "-D", meta_uncomm["branch"])
+
+        with p1, p2, self.assertRaises(approval.ApprovalError) as ctx_acc:
+            approval.verify_approval(
+                workspace=self.workspace,
+                request_id=req_acc["request_id"],
+                now=self.base_now + timedelta(minutes=5),
+                opener=self._make_github_opener(record=req_acc),
+            )
+        self.assertEqual(ctx_acc.exception.code, "rejected")
+        st_acc = approval.get_status(workspace=self.workspace, request_id=req_acc["request_id"], now=self.base_now)
+        self.assertEqual(st_acc["status"], "rejected")
+        self.assertIsNone(st_acc["request"]["consumed_comment_id"])
+
+        # 3. Execution failure (rc < 0) when checking dispatch branch -> uncertain, not consumed
+        meta_unc = self._setup_dispatch(dispatch_id="disp_br_unc_001")
+        req_unc = approval.register_request(
+            workspace=self.workspace,
+            action="merge",
+            thread_id="20261221-100000-sample",
+            dispatch_id="disp_br_unc_001",
+            expires_at=self.expires_at,
+            request_id="apr_br_unc_001",
+            now=self.base_now,
+        )
+        real_git_ro = approval._git_ro_exec
+
+        def fail_branch_lookup(root, *args):
+            if args[:3] == ("rev-parse", "--verify", "--quiet") and f"refs/heads/{meta_unc['branch']}" in (args[3] if len(args) > 3 else ""):
+                return -1, "", "simulated git failure"
+            return real_git_ro(root, *args)
+
+        with p1, p2, patch.object(approval, "_git_ro_exec", side_effect=fail_branch_lookup):
+            with self.assertRaises(approval.ApprovalError) as ctx_unc:
+                approval.verify_approval(
+                    workspace=self.workspace,
+                    request_id=req_unc["request_id"],
+                    now=self.base_now + timedelta(minutes=5),
+                    opener=self._make_github_opener(record=req_unc),
+                )
+        self.assertEqual(ctx_unc.exception.code, "uncertain")
+        st_unc = approval.get_status(workspace=self.workspace, request_id=req_unc["request_id"], now=self.base_now)
+        self.assertEqual(st_unc["status"], "uncertain")
+        self.assertIsNone(st_unc["request"]["consumed_comment_id"])
+
+    def test_clock_crossing_expires_at_during_final_reverification_records_expired(self):
+        # 1. Clock advances past expires_at DURING final _verify_local_bindings inside lock
+        rec_exp = self._register_sample(request_id="apr_reverify_exp_001")
+        current_clock = [self.base_now + timedelta(hours=1, minutes=59, seconds=50)]
+        real_verify_local = approval._verify_local_bindings
+        calls = [0]
+
+        def advance_past_expiry_on_final_reverify(ctrl_root, record):
+            calls[0] += 1
+            res = real_verify_local(ctrl_root, record)
+            if calls[0] == 2:
+                current_clock[0] = self.base_now + timedelta(hours=2, seconds=5)
+            return res
+
+        p1, p2 = self._mock_openssl()
+        with p1, p2, patch.object(approval, "_verify_local_bindings", side_effect=advance_past_expiry_on_final_reverify):
+            with self.assertRaises(approval.ApprovalError) as ctx:
+                approval.verify_approval(
+                    workspace=self.workspace,
+                    request_id=rec_exp["request_id"],
+                    now=lambda: current_clock[0],
+                    opener=self._make_github_opener(record=rec_exp),
+                )
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(ctx.exception.code, "expired")
+        st = approval.get_status(workspace=self.workspace, request_id=rec_exp["request_id"], now=self.base_now)
+        self.assertEqual(st["status"], "expired")
+        self.assertIsNone(st["request"]["consumed_comment_id"])
+        last_attempt = st["request"]["attempts"][-1]
+        self.assertEqual(last_attempt["outcome"], "expired")
+        self.assertTrue(last_attempt["details"]["waiting_lock_expired"])
+        self.assertEqual(last_attempt["details"]["comment_id"], 5001)
+
+        # 2. Clock advances slightly (still valid) during final _verify_local_bindings -> consumed_at uses post-reverify time
+        rec_ok = self._register_sample(request_id="apr_reverify_time_001")
+        pre_time = self.base_now + timedelta(minutes=10)
+        post_time = self.base_now + timedelta(minutes=12)
+        clock_ok = [pre_time]
+        calls_ok = [0]
+
+        def advance_within_validity_on_final_reverify(ctrl_root, record):
+            calls_ok[0] += 1
+            res = real_verify_local(ctrl_root, record)
+            if calls_ok[0] == 2:
+                clock_ok[0] = post_time
+            return res
+
+        with p1, p2, patch.object(approval, "_verify_local_bindings", side_effect=advance_within_validity_on_final_reverify):
+            consumed = approval.verify_approval(
+                workspace=self.workspace,
+                request_id=rec_ok["request_id"],
+                now=lambda: clock_ok[0],
+                opener=self._make_github_opener(record=rec_ok),
+            )
+        self.assertEqual(calls_ok[0], 2)
+        self.assertEqual(consumed["status"], "consumed")
+        self.assertEqual(consumed["consumed_at"], post_time.isoformat().replace("+00:00", "Z"))
+        self.assertEqual(consumed["verification"]["t_after"], post_time.isoformat().replace("+00:00", "Z"))
+
+    def test_repo_response_missing_visibility_or_private_is_rejected(self):
+        p1, p2 = self._mock_openssl()
+        missing_cases = (
+            ("missing_visibility", {"id": self.REPO_ID, "full_name": self.REPO, "private": True}),
+            ("none_visibility", {"id": self.REPO_ID, "full_name": self.REPO, "private": True, "visibility": None}),
+            ("missing_private", {"id": self.REPO_ID, "full_name": self.REPO, "visibility": "private"}),
+        )
+        for label, repo_payload in missing_cases:
+            with self.subTest(case=label):
+                req = self._register_sample(request_id=f"apr_{label}_001")
+                base_opener = self._make_github_opener(record=req)
+
+                def missing_field_opener(req_obj, timeout=None, _base=base_opener, _payload=repo_payload):
+                    if req_obj.get_method() == "GET" and req_obj.full_url == f"https://api.github.com/repos/{self.REPO}":
+                        return _FakeResponse(_payload)
+                    return _base(req_obj, timeout=timeout)
+
+                with p1, p2, self.assertRaises(approval.ApprovalError) as ctx:
+                    approval.verify_approval(
+                        workspace=self.workspace,
+                        request_id=req["request_id"],
+                        now=self.base_now + timedelta(minutes=5),
+                        opener=missing_field_opener,
+                    )
+                self.assertEqual(ctx.exception.code, "rejected")
+                st = approval.get_status(workspace=self.workspace, request_id=req["request_id"], now=self.base_now)
+                self.assertEqual(st["status"], "rejected")
+                self.assertIsNone(st["request"]["consumed_comment_id"])
+
+
 if __name__ == "__main__":
     unittest.main()
