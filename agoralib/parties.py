@@ -1029,7 +1029,7 @@ def agy_version(executable: str) -> str:
 AGY_ADVICE = {
     "auth": "在一般終端執行 agy 重新登入後，執行 agora quota --unblock antigravity 解除標記再試。",
     "network": "請檢查必要服務的 DNS、代理伺服器與防火牆連線；telemetry 警告不代表必要服務被擋。",
-    "timeout": "呼叫已逾時；請檢查 agy 是否能在一般終端回覆及必要連線，再視情況調整逾時上限。",
+    "timeout": "呼叫已逾時；可用 AGORA_TIMEOUT 調高逾時上限，或縮小要它讀取的範圍（也請檢查 agy 是否能在一般終端回覆及必要連線）。",
     "denied": "請核對被拒工具、工作區與 --add-dir／--mode 權限；推定目標不是確證。",
     "unknown": "原因未明；請依下列診斷在一般終端查證，勿重複送出等價請求。",
     "quota": "請等額度重置或改用其他可用的 AI。",
@@ -1038,10 +1038,33 @@ AGY_ADVICE = {
 }
 
 
+def _is_agy_print_timeout(stderr: str, result_error=None) -> bool:
+    """辨識 agy 的結構化 print timeout（AGY_ERROR JSON 或退回比對 print timeout 字樣）。"""
+    combined = "\n".join(part for part in (str(result_error or ""), stderr or "") if part)
+    for line in combined.splitlines():
+        if "AGY_ERROR:" not in line:
+            continue
+        raw_json = line.split("AGY_ERROR:", 1)[1].strip()
+        try:
+            payload = json.loads(raw_json)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and (
+            payload.get("reason") == "print_timeout"
+            or payload.get("status") == "DEADLINE_EXCEEDED"
+        ):
+            return True
+    return bool(re.search(r"\bprint\s+timeout\b", combined, re.I))
+
+
 def agy_failure(result: dict, stderr: str, cmd: list, workspace: Path, scratch: Path,
-                steps: list, exit_code=None, kind=None) -> CallError:
+                steps: list, exit_code=None, kind=None,
+                timeout_seconds: Optional[int] = None, partial_chars: int = 0) -> CallError:
     denials = agy_denials(result.get("denied_actions"), steps)
-    kind = error_kind({"error": result.get("error")}, stderr) or kind or ("denied" if denials else "unknown")
+    kind = (error_kind({"error": result.get("error")}, stderr)
+            or kind
+            or ("timeout" if _is_agy_print_timeout(stderr, result.get("error")) else None)
+            or ("denied" if denials else "unknown"))
     diagnostics = redact({
         "kind": kind, "agy_version": agy_version(cmd[0]), "exit_code": exit_code,
         "result_error": result.get("error"), "stderr_summary": redact(stderr)[-2000:],
@@ -1050,6 +1073,9 @@ def agy_failure(result: dict, stderr: str, cmd: list, workspace: Path, scratch: 
         "args": {flag: [cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg == flag]
                  for flag in ("--add-dir", "--mode")},
     })
+    if partial_chars > 0:
+        diagnostics["partial"] = True
+        diagnostics["partial_chars"] = partial_chars
     if kind == "auth":
         if sandbox.is_codex_sandbox():
             diagnostics["sandbox_note"] = sandbox.AUTH_NOTE
@@ -1070,8 +1096,18 @@ def agy_failure(result: dict, stderr: str, cmd: list, workspace: Path, scratch: 
             record.write(f"\n## {time.strftime('%Y-%m-%d %H:%M:%S')} · Agora：Antigravity 呼叫診斷\n\n```json\n{body}\n```\n")
     except OSError as exc:
         diagnostics["record_error"] = redact(str(exc))
+    advice = AGY_ADVICE[kind]
+    if kind == "timeout" and isinstance(timeout_seconds, int) and timeout_seconds > 0:
+        if timeout_seconds >= 60 and timeout_seconds % 60 == 0:
+            limit_text = f"{timeout_seconds // 60} 分鐘"
+        elif timeout_seconds >= 60:
+            limit_text = f"{timeout_seconds} 秒（約 {timeout_seconds // 60} 分鐘）"
+        else:
+            limit_text = f"{timeout_seconds} 秒"
+        advice = (f"呼叫逾時（上限 {limit_text}）；可用 AGORA_TIMEOUT 調高上限，"
+                  f"或縮小要它讀取的範圍（也請檢查 agy 是否能在一般終端回覆及必要連線）。")
     label = "原因未明" if kind == "unknown" else kind
-    message = f"Antigravity 未產生回覆（{label}）：{AGY_ADVICE[kind]}\n診斷：{json.dumps(diagnostics, ensure_ascii=False)}"
+    message = f"Antigravity 未產生回覆（{label}）：{advice}\n診斷：{json.dumps(diagnostics, ensure_ascii=False)}"
     return CallError(message, kind=kind, diagnostics=diagnostics, blocked=kind in ("auth", "billing"),
                      quota_exhausted=kind == "quota", denials=denials if kind != "auth" else [],
                      session_id=result.get("conversation_id"))
@@ -1143,10 +1179,17 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
         if opts.get("effort"):
             cmd += ["--effort", opts["effort"]]
         steps = []   # 這輪的工具動作（名稱、參數、狀態、step_id），被拒時用來找出目標
+        partial_chunks = []
 
         def on_event(e):
             stats.event(e)
             collect_agy_step(steps, e)
+            if isinstance(e, dict) and e.get("event") == "step_update":
+                step = e.get("step_update") or {}
+                if step.get("step_type") == "agent_response":
+                    delta = step.get("text_delta") or ""
+                    if delta:
+                        partial_chunks.append(delta)
             if live:
                 antigravity_event(live, e)
 
@@ -1160,7 +1203,9 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
             stderr = exc.stderr or ""
             if isinstance(stderr, bytes):
                 stderr = stderr.decode("utf-8", errors="replace")
-            failure = agy_failure({"error": "呼叫逾時"}, stderr, cmd, workspace, scratch, steps, kind="timeout")
+            failure = agy_failure({"error": "呼叫逾時"}, stderr, cmd, workspace, scratch, steps,
+                                  kind="timeout", timeout_seconds=timeout,
+                                  partial_chars=sum(len(c) for c in partial_chunks))
             if failure.blocked:
                 raise failure from None
             raise _AgyTimeout(failure, exc.timeout) from None
@@ -1168,10 +1213,11 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
             stats.set_wall_seconds(time.monotonic() - started)
             raise agy_failure({"error": exc.diagnostics.get("output") or str(exc)},
                               exc.diagnostics.get("stderr", ""), cmd, workspace, scratch, steps,
-                              exit_code=exc.diagnostics.get("exit_code")) from None
+                              exit_code=exc.diagnostics.get("exit_code"), timeout_seconds=timeout,
+                              partial_chars=sum(len(c) for c in partial_chunks)) from None
         except OSError as exc:
             stats.set_wall_seconds(time.monotonic() - started)
-            failure = agy_failure({"error": str(exc)}, "", cmd, workspace, scratch, steps)
+            failure = agy_failure({"error": str(exc)}, "", cmd, workspace, scratch, steps, timeout_seconds=timeout)
             if failure.blocked:
                 raise failure from None
             error = type(exc)(str(failure))
@@ -1180,16 +1226,27 @@ def call_antigravity(prompt: str, session_id: Optional[str], opts: dict, work: b
         elapsed = _elapsed_seconds(events, started)
         stats.set_wall_seconds(elapsed)
         collect_from_events = not steps
+        collect_partial = not partial_chunks
         for e in events:
             stats.event(e)   # 也支援非串流 JSON fallback；重播不增加計數
             if collect_from_events:
                 collect_agy_step(steps, e)
+            if collect_partial and isinstance(e, dict) and e.get("event") == "step_update":
+                step = e.get("step_update") or {}
+                if step.get("step_type") == "agent_response":
+                    delta = step.get("text_delta") or ""
+                    if delta:
+                        partial_chunks.append(delta)
         result = next((e["result"] for e in reversed(events) if e.get("event") == "result" and e.get("result")),
                       events[-1])
         reply = (result.get("response") or "").strip()
         interrupted = stream_interrupted(result, reply)
         if ((result.get("status") != "SUCCESS" or not reply) and not interrupted) or result.get("denied_actions"):
-            raise agy_failure(result, stderr, cmd, workspace, scratch, steps, getattr(events, "exit_code", None))
+            partial_chars = sum(len(c) for c in partial_chunks)
+            if partial_chars == 0 and isinstance(result, dict) and result.get("response"):
+                partial_chars = len(str(result.get("response")))
+            raise agy_failure(result, stderr, cmd, workspace, scratch, steps, getattr(events, "exit_code", None),
+                              timeout_seconds=timeout, partial_chars=partial_chars)
         meta = f"{elapsed:.0f}s, {_format_agy_tokens(stats.data, result.get('usage') or {})}"
         if interrupted:
             meta += f", {STREAM_INTERRUPTED}"

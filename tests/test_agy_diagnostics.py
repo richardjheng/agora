@@ -449,6 +449,89 @@ class TestAgyDiagnostics(unittest.TestCase):
             "target_inferred": False,
         }])
 
+    def test_print_timeout_structured_agy_error_classified_as_timeout(self):
+        stderr = (
+            "[agy] print timeout after 10m0s with turn in progress; returning partial output\n"
+            "error: print timeout after 10m0s with the turn still in progress; the response is partial\n"
+            'AGY_ERROR: {"short_error":"print timeout after 10m0s with the turn still in progress; '
+            'the response is partial","status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}\n'
+        )
+        exc = parties.CallError("unparseable")
+        exc.diagnostics = {"exit_code": 3, "output": "", "stderr": stderr}
+        with patch.object(parties, "_run", side_effect=exc), self.assertRaises(parties.CallError) as caught:
+            parties.call_antigravity("p", None, {}, False, self.workspace, 600, self.root)
+        error = caught.exception
+        self.assertEqual(error.kind, "timeout")
+        self.assertFalse(error.blocked)
+        self.assertFalse(error.quota_exhausted)
+        self.assertEqual(error.diagnostics["exit_code"], 3)
+        self.assertNotIn("原因未明", str(error))
+        self.assertIn("上限 10 分鐘", str(error))
+        self.assertIn("AGORA_TIMEOUT", str(error))
+        self.assertIn("縮小", str(error))
+
+    def test_print_timeout_does_not_override_higher_priority_errors(self):
+        timeout_stderr = (
+            'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}\n'
+        )
+        for prefix, expected_kind in (
+            ("not logged in\n", "auth"),
+            ("out of credits\n", "billing"),
+            ("HTTP 429 rate limit\n", "quota"),
+            ("prompt is too long\n", "context_limit"),
+        ):
+            with self.subTest(expected_kind=expected_kind):
+                exc = parties.CallError("unparseable")
+                exc.diagnostics = {"exit_code": 3, "output": "", "stderr": prefix + timeout_stderr}
+                with patch.object(parties, "_run", side_effect=exc), self.assertRaises(parties.CallError) as caught:
+                    parties.call_antigravity("p", None, {}, False, self.workspace, 600, self.root)
+                self.assertEqual(caught.exception.kind, expected_kind)
+
+    def test_print_timeout_plain_text_fallback_without_agy_error_json(self):
+        for stderr in (
+            "error: print timeout after 10m0s with the turn still in progress\n",
+            "AGY_ERROR: {broken json\nprint timeout after 10m0s\n",
+        ):
+            with self.subTest(stderr=stderr):
+                exc = parties.CallError("unparseable")
+                exc.diagnostics = {"exit_code": 3, "output": "", "stderr": stderr}
+                with patch.object(parties, "_run", side_effect=exc), self.assertRaises(parties.CallError) as caught:
+                    parties.call_antigravity("p", None, {}, False, self.workspace, 600, self.root)
+                self.assertEqual(caught.exception.kind, "timeout")
+                self.assertFalse(caught.exception.blocked)
+                self.assertFalse(caught.exception.quota_exhausted)
+
+    def test_print_timeout_records_partial_chars_without_leaking_partial_text(self):
+        secret_partial = "PARTIAL_SECRET_TEXT_SHOULD_NOT_BE_IN_DIAGNOSTICS"
+        stream_events = [
+            {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": secret_partial[:20]}},
+            {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": secret_partial[20:]}},
+            {"event": "result", "result": {"status": "ERROR", "error": "print timeout", "response": secret_partial}},
+        ]
+        events = parties._RunEvents(stream_events)
+        events.exit_code = 3
+        stderr = (
+            'AGY_ERROR: {"short_error":"print timeout","status":"DEADLINE_EXCEEDED",'
+            '"retryable":false,"reason":"print_timeout"}\n'
+        )
+
+        def run(cmd, workspace, stdin_text, timeout, on_event=None, extra_env=None):
+            for event in stream_events:
+                if on_event:
+                    on_event(event)
+            return events, stderr
+
+        with patch.object(parties, "_run", side_effect=run), self.assertRaises(parties.CallError) as caught:
+            parties.call_antigravity("p", None, {}, False, self.workspace, 600, self.root)
+        error = caught.exception
+        self.assertEqual(error.kind, "timeout")
+        self.assertTrue(error.diagnostics.get("partial"))
+        self.assertEqual(error.diagnostics.get("partial_chars"), len(secret_partial))
+        record = (self.root / "progress.md").read_text(encoding="utf-8")
+        self.assertNotIn(secret_partial, str(error))
+        self.assertNotIn(secret_partial, record)
+        self.assertNotIn(secret_partial, json.dumps(error.diagnostics, ensure_ascii=False))
+
     def test_work_adds_control_directory_and_check_slots_once(self):
         control = str(self.root / "thread")
         slots = str(self.root / "check-slots")
