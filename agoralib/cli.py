@@ -40,7 +40,7 @@ try:
 except ImportError:  # Python 3.9 and 3.10
     tomllib = None
 
-from agoralib import __version__, approval, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, trust, worktree
+from agoralib import __version__, approval, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, timeline, trust, worktree
 from agoralib import baseline as failure_baseline
 from agoralib import executables
 from agoralib.atomicfile import atomic_write_text
@@ -4299,19 +4299,86 @@ def invalidate_manual_acceptance(meta):
         _record_pending_acceptance(thread, state, meta, relay)
 
 
+INTERNAL_CHECK_TOKEN_ENV = "AGORA_INTERNAL_CHECK_TOKEN"
+
+
+def _internal_check_token_path(control_root: Path, token: str) -> Path:
+    return Path(control_root).resolve() / ".agora" / "internal-check-tokens" / f"{token}.json"
+
+
+def _consume_internal_check_token(ws: Workspace, task: Optional[dict]) -> bool:
+    """驗證並消耗 Agora 內部呼叫（run_task_check）核發的一次性 token；被 Agora 呼叫的 AI（AGORA_INVOKED）一律拒絕。"""
+    if os.getenv(NESTED_ENV):
+        return False
+    token = os.getenv(INTERNAL_CHECK_TOKEN_ENV) or ""
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        return False
+    token_path = _internal_check_token_path(ws.control_root, token)
+    try:
+        data = json.loads(token_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    expected_did = (task or {}).get("dispatch_id") or ws.root.resolve().name
+    if not isinstance(data, dict) or data.get("dispatch_id") != expected_did:
+        return False
+    try:
+        token_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True
+
+
+def _reject_isolated_worker_check(ws: Workspace, task: Optional[dict]) -> None:
+    """隔離分派接手方在 worktree 內呼叫完整 agora check 時，立即結束並提示改用 agora test 或交由收尾。"""
+    thread = Path(task["thread"]) if isinstance(task, dict) and task.get("thread") else None
+    if thread and thread.is_dir():
+        try:
+            append_progress(
+                thread,
+                "略過隔離分派內完整驗證",
+                "接手方在 worktree 內呼叫完整 agora check，已立即結束並提示改用 agora test 或寫好 commit-message.md 後宣告完成交由收尾。",
+            )
+        except OSError:
+            pass
+    agora = agora_cmd()
+    print(
+        "隔離分派的接手方在 worktree 內不應執行完整的 `agora check`（會排隊等待槽位並重複驗證）。\n"
+        f"請寫好 `commit-message.md` 後宣告完成（【工作完成】），完整驗證交給 Agora 收尾執行；局部驗證請改用 `{agora} test`。",
+        file=sys.stderr,
+        flush=True,
+    )
+    sys.exit(2)
+
+
 def run_task_check(meta, *, manual=False):
     trust.ensure_trusted(Path(meta["control_root"]), frozen_commands=meta["commands"])
     if manual and meta.get("commit_status") == "awaiting_acceptance":
         invalidate_manual_acceptance(meta)
     env = worktree.environment(meta)
+    env.pop(NESTED_ENV, None)
     env[LOCKED_ENV] = json.dumps(meta["commands"], ensure_ascii=False)
     prefix = "manual-check" if manual else "check"
     record = Path(meta["manifest"]).parent / f"{prefix}-{uuid.uuid4().hex}.json"
     env[failure_baseline.RECORD_ENV] = str(record)
+    token = uuid.uuid4().hex
+    token_path = _internal_check_token_path(Path(meta["control_root"]), token)
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(token_path, json.dumps({
+        "pid": os.getpid(),
+        "dispatch_id": meta["dispatch_id"],
+        "created_at": time.time(),
+    }, ensure_ascii=False))
+    env[INTERNAL_CHECK_TOKEN_ENV] = token
     command = [str(worktree.python_path(Path(meta["worktree"]))), str(AGORA_ROOT_DIR / "agora.py"),
                "--workspace", meta["worktree"], "check"]
-    proc = subprocess.run(command, cwd=meta["worktree"], env=env, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", **quota.NO_WINDOW)
+    try:
+        proc = subprocess.run(command, cwd=meta["worktree"], env=env, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", **quota.NO_WINDOW)
+    finally:
+        try:
+            token_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     # The child may have refreshed the venv. Keep its manifest updates when the
     # controller next saves the check result or frozen command.
     updated = worktree.load(meta)
@@ -4438,6 +4505,14 @@ def cmd_check(ws: Workspace, args):
             print(f'重跑指令：{agora_cmd()} check --task "{args.task}"')
         sys.exit(0 if result["exit_code"] == 0 else 1)
     task = active_task(ws)
+    resolved_root = ws.root.resolve()
+    resolved_ctrl = ws.control_root.resolve()
+    is_isolated_worktree = (
+        task is not None
+        or (resolved_root != resolved_ctrl and resolved_root.parent == (resolved_ctrl / ".agora" / "worktrees").resolve())
+    )
+    if is_isolated_worktree and os.getenv(NESTED_ENV) and not _consume_internal_check_token(ws, task):
+        _reject_isolated_worker_check(ws, task)
     if task and task.get("commit_status") == "awaiting_acceptance":
         invalidate_manual_acceptance(task)
     require_workspace_trust(ws, frozen_commands=(task or {}).get("commands"))
@@ -5600,6 +5675,16 @@ def cmd_activity(ws: Workspace, args):
             print(f"🛠 {urgent}{it['thread']}｜{it['topic']}｜{NAMES[it['worker']]} 接手 {it['status']}{wait}｜已跑 {it['rounds']} 輪"
                   + verif_str
                   + (f"｜⚠️ {it['denied_summary']}" if it.get("denied_summary") else ""))
+
+
+def cmd_timeline(ws: Workspace, args):
+    """列出分派各步驟的開始時間、耗時、偏慢／異常標記與證據來源。"""
+    thread = ws.resolve_thread(args.thread)
+    data = timeline.build_timeline(ws.control_root, thread, dispatch_id=getattr(args, "dispatch_id", None))
+    if getattr(args, "json", False):
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    print(timeline.format_timeline(data))
 
 
 def cmd_keep(ws: Workspace, args):
@@ -6788,6 +6873,12 @@ def _main(argv):
     p = sub.add_parser("activity", help="列出進行中的討論與分派")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_activity)
+
+    p = sub.add_parser("timeline", help="列出分派各步驟的開始時間、耗時、偏慢／異常標記與證據來源")
+    p.add_argument("thread")
+    p.add_argument("--dispatch-id", help="查看指定分派；預設最近一次")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_timeline)
 
     p = sub.add_parser("prune", help="清理不再需要的討論串（預設只列出，--yes 才刪除）；--merged 只清已合併分派資源")
     p.add_argument("--days", type=float, default=30, help="超過幾天沒有活動才清理（預設 30）")

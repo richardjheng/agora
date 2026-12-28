@@ -128,11 +128,18 @@ def _duration(seconds):
 def activity_summary(entry, *, include_kind=True):
     kind = {"check": "完整驗證", "merge": "整合驗證", "baseline": "基準重跑"}[entry["kind"]] if include_kind else ""
     urgent = "【急件】" if entry.get("priority") == "urgent" else ""
+    slow = "【偏慢】" if entry.get("slow") else ""
     if "elapsed_seconds" not in entry:
         pos = entry.get("queue_position")
-        pos_str = f"（第 {pos} 位）" if isinstance(pos, int) and pos > 0 else ""
+        waited = entry.get("waited_seconds")
+        wait_parts = []
+        if isinstance(pos, int) and pos > 0:
+            wait_parts.append(f"第 {pos} 位")
+        if isinstance(waited, (int, float)) and not isinstance(waited, bool):
+            wait_parts.append(f"已等 {_duration(waited)}")
+        pos_str = f"（{'，'.join(wait_parts)}）" if wait_parts else ""
         return f"{urgent}{kind}等待槽位{pos_str}"
-    summary = f"{urgent}{kind}已執行 {_duration(entry['elapsed_seconds'])}"
+    summary = f"{slow}{urgent}{kind}已執行 {_duration(entry['elapsed_seconds'])}"
     if entry.get("median_seconds") is not None:
         summary += f"（平常約 {_duration(entry['median_seconds'])}）"
     return summary
@@ -327,9 +334,18 @@ def matching_verifications(control_root, thread, *, request_abort=False):
                     history = _read_entry(_history_path(directory, entry["workspace"], entry["kind"])) or {}
                     durations = history.get("success_seconds") or []
                     if durations:
-                        entry["median_seconds"] = statistics.median(durations)
+                        median = statistics.median(durations)
+                        entry["median_seconds"] = median
+                        thresholds = config.slow_thresholds(control_root)
+                        if (len(durations) >= thresholds["min_samples"]
+                                and entry["elapsed_seconds"] > median * thresholds["multiplier"]
+                                and (entry["elapsed_seconds"] - median) >= thresholds["min_extra_seconds"]):
+                            entry["slow"] = True
             elif path in wait_positions:
                 entry["queue_position"] = wait_positions[path]
+                enqueued_ts = entry.get("enqueued_ts")
+                if isinstance(enqueued_ts, (int, float)) and not isinstance(enqueued_ts, bool):
+                    entry["waited_seconds"] = max(0.0, time.time() - enqueued_ts)
             matches.append(entry)
     return matches
 
