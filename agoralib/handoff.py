@@ -236,7 +236,7 @@ def _read_repository(project, name, repo_id):
 
 
 def _is_private(info):
-    return info["private"] is True and info.get("visibility", "private") == "private"
+    return info["private"] is True and info.get("visibility") == "private"
 
 
 def _verify_repository(info, name, repo_id):
@@ -575,7 +575,7 @@ def status(control_root, *, emit=print):
     info, _ = _read_repository(project, name, project.repo_id)
     visibility = info.get("visibility")
     if visibility not in ("private", "public", "internal"):
-        visibility = "private" if info["private"] else "public"
+        visibility = "無法確認"
     emit(f"GitHub 即時狀態：{info['full_name']}，ID {info['id']}，可見性 {visibility}")
     _verify_repository(info, name, project.repo_id)
     if isinstance(record, dict):

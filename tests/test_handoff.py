@@ -186,13 +186,16 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(self.authorization_file().exists())
         self.assertIn("agora handoff authorize", self.messages[-1])
 
-    def test_setup_rejects_public_repo_or_unexpected_id(self):
+    def test_setup_rejects_unconfirmed_privacy_or_unexpected_id(self):
         for update, error in (
             ({"private": False, "visibility": "public"}, "private"),
             ({"private": True, "visibility": "internal"}, "private"),
+            ({"private": True, "visibility": None}, "private"),
             ({"private": True, "visibility": "private", "id": DUMMY_ID + 1}, "ID"),
+            ({"private": True, "id": DUMMY_ID}, "private"),
         ):
             with self.subTest(update=update):
+                self.record.pop("visibility", None)
                 self.record.update(update)
                 with self.assertRaisesRegex(handoff.HandoffError, error):
                     self.setup_handoff()
@@ -266,6 +269,14 @@ class HandoffTests(unittest.TestCase):
                 handoff.authorize(self.root, 31)
         self.assertFalse(self.authorization_file().exists())
 
+    def test_authorize_rejects_missing_visibility(self):
+        self.setup_handoff()
+        del self.record["visibility"]
+
+        with self.assertRaisesRegex(handoff.HandoffError, "private"):
+            self.authorize()
+        self.assertFalse(self.authorization_file().exists())
+
     def test_expiration_and_revoke(self):
         self.setup_handoff()
         self.authorize(days=30)
@@ -325,6 +336,17 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(any("期限" in message for message in self.messages))
         self.assertEqual(self.authorization_file().read_bytes(), before)
 
+    def test_status_reports_missing_visibility_as_unconfirmed(self):
+        self.setup_handoff()
+        self.authorize()
+        before = self.authorization_file().read_bytes()
+        del self.record["visibility"]
+
+        with self.assertRaisesRegex(handoff.HandoffError, "private"):
+            handoff.status(self.root, emit=self.messages.append)
+        self.assertIn("可見性 無法確認", self.messages[-1])
+        self.assertEqual(self.authorization_file().read_bytes(), before)
+
     def test_revocation_during_api_mismatch_is_not_resurrected(self):
         self.setup_handoff()
         self.authorize()
@@ -350,6 +372,24 @@ class HandoffTests(unittest.TestCase):
                     handoff.push_wip(self.root, self.root, url, ref, self.sha)
         self.assertEqual(self.effects, before)
         self.assertEqual(self.refs(self.origin), [f"{self.sha} refs/heads/main"])
+
+    def test_dispatch_push_pauses_without_transport_when_visibility_is_missing(self):
+        self.setup_handoff()
+        self.authorize()
+        before = list(self.effects)
+        del self.record["visibility"]
+
+        result = handoff.push_dispatch({
+            "control_root": str(self.root),
+            "commit_status": "committed",
+            "commit_sha": self.sha,
+            "branch": "task",
+        })
+
+        self.assertEqual(self.effects, before)
+        self.assertEqual(result["status"], "paused")
+        self.assertIn("private", result["error"])
+        self.assertIn("paused", self.stored())
 
     def test_push_uses_literal_destination_and_one_create_only_ref(self):
         self.setup_handoff()
