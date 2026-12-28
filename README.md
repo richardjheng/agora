@@ -805,6 +805,27 @@ pip 使用 UTF-8，遇到暫時性錯誤最多重試三次。重試間隔預設�
   - 省略 `target_format` 時：`agora test` 會明確提示未宣告 `target_format` 並以非 0 結束，接手方的工作說明亦不提及 `agora test`（收尾完整驗證與既有失敗比對仍照常運作）。
 - **凍結與驗證**：`check_framework` 納入受保護與凍結設定（`GUARDED_KEYS`、`LOCKED_KEYS`）並進入基準比對的快取鍵與核准綁定。設定不合法時，`agora assign` 會在建立 worktree 前直接拒絕並說明錯誤；比對階段若遇到無效設定則標為無法比對並附上原因。
 
+## 本機驗證節點
+
+節點使用 `~/.agora/node/` 儲存任務紀錄、日誌、工作目錄與鎖。可用 `AGORA_NODE_HOME` 指定其他目錄。
+同一節點跨專案依受理順序逐筆執行。Version 1 任務提交完整 40 碼 commit SHA 和驗證項目名稱。
+節點原子保存受理紀錄並分配序號，相同 ID 和內容重送會回傳原紀錄。
+
+在節點根目錄的 `config.json` 設定節點維護者核准的驗證項目與工作目錄保留天數：
+
+```json
+{
+  "checks": {"unit": ["C:/Python/python.exe", "-m", "unittest", "discover", "-s", "tests"]},
+  "retention_days": 7
+}
+```
+
+- `agora node serve` 持續輪詢，`agora node serve --once` 處理啟動時已排隊的任務後退出。
+- `agora node queue` 依受理順序顯示狀態與結果。上次執行者已結束的任務會在重啟後標成 `interrupted`，工作目錄保留給維護者處理。
+- `agora node prune` 預覽可清理的工作目錄，`agora node prune --yes` 執行清理。常駐程式也會定期清理結案工作目錄，條件是結果已確認收取或已超過保留天數。讀取佇列或單筆紀錄是唯讀操作，結果收取端須另行確認。任務紀錄與日誌持續保留。
+
+D1 的本機執行器在各任務的工作目錄執行設定中的 argv。專案來源準備、實際 SHA 核對與派工端收取結果由後續工作接上。目前本機執行器的 `actual_sha` 為 `null`，可注入的執行器能回報實際驗證的 SHA。
+
 ## 專案結構
 
 ```

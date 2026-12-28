@@ -6948,7 +6948,15 @@ def _main(argv):
     ap.add_argument("--json", action="store_true")
     ap.set_defaults(func=cmd_approval)
 
+    from agoralib import node
+
+    node.register_cli(sub)
     args = parser.parse_args(argv)
+    if args.command == "node":
+        node.run_cli(args)
+        if sys.stdout is not None:
+            sys.stdout.flush()
+        return
     ws = Workspace(resolve_workspace(args.workspace))
     os.environ.setdefault("AGORA_WORKSPACE", str(ws.root))
     job_thread = os.getenv(jobs.JOB_ENV)
