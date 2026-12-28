@@ -624,7 +624,7 @@ def python_path(target):
 def environment(meta):
     target = Path(meta["worktree"])
     env = dict(os.environ)
-    for key in ("PYTHONPATH", "PYTHONHOME", "AGORA_JOB"):
+    for key in ("PYTHONPATH", "PYTHONHOME", "AGORA_JOB", parties.NESTED_ENV):
         env.pop(key, None)
     env.update(VIRTUAL_ENV=str(target / ".venv"), PYTHONNOUSERSITE="1",
                PATH=str(python_path(target).parent) + os.pathsep + env.get("PATH", ""),
@@ -636,7 +636,8 @@ def environment(meta):
 def project_environment(env):
     """Keep the project runtime environment and withhold controller state from project code."""
     controller_keys = (RECORD_ENV, parties.LOCKED_ENV, MANIFEST_ENV, CONTROL_ENV, DISPATCH_ENV,
-                       jobs.JOB_ENV, INTEGRATION_CHECK_ENV, checkqueue.INTEGRATION_CONTEXT_ENV, quota.PROBE_ENV)
+                       jobs.JOB_ENV, INTEGRATION_CHECK_ENV, checkqueue.INTEGRATION_CONTEXT_ENV,
+                       quota.PROBE_ENV, parties.NESTED_ENV, "AGORA_INTERNAL_CHECK_TOKEN")
     return {key: value for key, value in env.items() if key not in controller_keys}
 
 

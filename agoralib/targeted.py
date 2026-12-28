@@ -508,7 +508,7 @@ def execute_commands(
         if remaining <= 0:
             timed_out = True
             exit_code = 124
-            chunks.append(f"\n[逾時] 局部測試超過 {timeout:g} 秒上限，未繼續執行後續目標。\n")
+            chunks.append(f"\n[逾時] 局部測試超過 {timeout:g} 秒上限，未繼續執行後續目標。請縮小 test-targets.txt 或宣告完成交由收尾驗證。\n")
             break
         chunks.append(f"$ {' '.join(argv)}\n")
         code, output, hit_timeout = _run_one_command(list(argv), root, run_env, remaining)
@@ -518,7 +518,7 @@ def execute_commands(
         if hit_timeout:
             timed_out = True
             exit_code = 124
-            chunks.append(f"\n[逾時] 局部測試超過 {timeout:g} 秒上限，已終止整棵程序樹。\n")
+            chunks.append(f"\n[逾時] 局部測試超過 {timeout:g} 秒上限，已終止整棵程序樹。請縮小 test-targets.txt 或宣告完成交由收尾驗證。\n")
             break
         zero_msg = _detect_zero_tests(framework, code, output)
         if zero_msg:
@@ -828,6 +828,8 @@ def run_targeted_tests(
         f"紀錄：{log_path}（局部測試，不作為提交依據）"
     )
     print(summary, flush=True)
+    if result["timed_out"]:
+        print("局部測試逾時：請縮小 test-targets.txt 或宣告完成交由收尾驗證。", flush=True)
     return 0 if result["exit_code"] == 0 else (124 if result["timed_out"] else 1)
 
 

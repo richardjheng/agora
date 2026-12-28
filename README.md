@@ -109,8 +109,9 @@ $A test                                             # 隔離分派內跑相關�
 $A build                                            # 專案建置（.agora/config.json 的 build 指令）
 $A quota [--refresh] [--json]                       # 三方剩餘額度
 $A quota --unblock codex                            # 清除「無法使用」標記（帳務或權限問題處理好之後）
-$A activity                                         # 所有進行中的討論與分派（誰正在回覆）
-$A watch [--timeout 540]                            # 等到任一分派或討論結束就返回，列出尚未回報的結果與下一步
+$A activity                                         # 所有進行中的討論與分派（含驗證順位、已等時間與【偏慢】標示）
+$A timeline <id> [--dispatch-id <分派ID>] [--json]  # 列出分派各步驟的開始時間、耗時、偏慢／異常標記與證據來源
+$A watch [--timeout 540]                            # 等到任一分派或討論結束就返回，列出尚未回報的結果與最慢步驟摘要
 $A route --me claude [--json]                       # 依勾選分工：對話框所在的 AI 該怎麼處理使用者的訊息
 $A wait <id>                                        # 接上背景進行中的討論，顯示回覆直到結束
 $A stop <id>                                        # 停止進行中的討論
@@ -228,6 +229,8 @@ manifest 保存兩份診斷結果、時間、log 及核准理由；commit 記錄
   - **主持方限定優先序**：`assign`（含 `--resume`）、`finalize`、`merge` 可加 `--priority {normal,urgent} --priority-reason "<理由>"`（`urgent` 理由必填，不共用既有 `--reason`）；已排隊項目可用 `agora check-priority <討論串> [--dispatch-id <分派ID>] {normal,urgent} --priority-reason "<理由>"` 原地調整排隊順序與分派紀錄（之後的收尾與重跑沿用）。分派環境（`AGORA_DISPATCH_MANIFEST`／`AGORA_DISPATCH_ID`／`AGORA_WORKTREE`）或 `AGORA_INVOKED=1` 一律拒絕。基準重跑繼承所屬收尾的優先序；`merge` 預設繼承分派優先序，可用 `--priority` 覆寫。優先序紀錄為 `check_priority={level, reason, by, time}` 並寫入 `progress.md`。
   - **中止／逾時狀態與恢復**：完整驗證明顯異常時，主持方可執行 `agora recall <討論串> --abort-check`。排隊中的驗證會退出，執行中的驗證會自行結束程序樹，確認退出後釋放槽位。中止要求僅適用於當下的批次。主持方中止後的終態為 `check_aborted`、驗證逾時為 `check_timeout`（皆不起草問題回報，成果保留，`status`／`activity`／`watch` 顯示「驗證已由主持方中止（成果保留）」／「驗證逾時（上限 N 秒，成果保留）」並附恢復指令，且於 relay 寫入 `recovery_command`）。恢復指令依階段：完整驗證用 `agora finalize "<討論串>" --dispatch-id <分派ID>`；`merge` 整合驗證中止用 `agora merge "<討論串>" --dispatch-id <分派ID>`；基準重跑中止則維持 `check_failed` 並標示「基準比對未完成」，不覆蓋為主驗證中止。
 - `agora status <討論串>` 顯示完整驗證已執行的時間。有同一工作區、同類驗證的成功紀錄時，會顯示最近五次以內的耗時中位數。
+- **步驟耗時與偏慢標示**：`agora timeline <討論串> [--dispatch-id <ID>] [--json]` 唯讀彙整既有紀錄（`environment.log`、`work_log.jsonl`、`test-last.json`、`check-*.json`、`integration-check-*.json`、`manifest.json`），列出環境準備、AI 各輪、局部測試、收尾完整驗證（排隊與執行分開）、基準重跑、整合驗證（依 `batch_id` 去重）與人工等待（「等待人」，不計入偏慢判定）。比對同專案、同類型、同驗證指令在本次之前的最近 5 筆成功紀錄中位數，執行時間超過 1.5 倍且多出至少 60 秒標「偏慢」（不足 5 筆顯示「基準不足」；門檻可在 `.agora/config.json` 的 `slow_thresholds` 調整）；排隊超過 5 分鐘且佔該次驗證總時間 40% 以上標「排隊過久」；逾時與重跑 2 次以上獨立標示；缺檔或壞檔降級為「未知」。`agora activity` 會顯示驗證順位、已等候時間與「【偏慢】」；`agora watch` 與 hook 結案摘要會附上一行最慢步驟與偏慢／異常摘要。
+- **隔離分派內禁止接手方自跑完整 `agora check`**：隔離分派的接手方在 worktree 內呼叫完整 `agora check` 時不會排隊等候，而是立即以結束碼 2 結束並在 `progress.md` 留下一行紀錄，提示改用 `agora test` 做局部驗證，或寫好 `commit-message.md` 後宣告完成交由 Agora 收尾執行；`agora test` 撞 300 秒上限時也會提示縮小 `test-targets.txt` 或宣告完成交由收尾驗證。Agora 收尾驗證（`finalize`／`run_task_check`）、整合驗證（`merge`）、主持方 `agora check --task` 與非隔離分派的 `agora check` 照常執行。
 - 不提供強制中止（`--now`）：每一輪結束時，Agora 會還原接手方改動的 hook、自動執行的設定與 `.agora/config.json`（見[權限與安全](#權限與安全)）。
   中途終止會跳過這一步，等於讓接手方繞過指令白名單；被中斷的 CLI 對話狀態也無法預期。
   真的必須立刻停止時，從工作管理員結束接手程序，再用 `agora changes <id>` 與 `git status` 檢查工作區，並手動確認 `.claude/`、`.agents/`、`.codex/`、git hooks 沒有被改動。

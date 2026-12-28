@@ -53,6 +53,13 @@ CHECK_FRAMEWORK_OUTPUTS = ("unittest", "pytest")
 CHECK_FRAMEWORK_TARGET_FORMATS = ("path", "module")
 DEFAULT_CHECK_TIMEOUT_SECONDS = 7200
 DEFAULT_DEPENDENCY_CACHE_HOURS = 24
+DEFAULT_SLOW_THRESHOLDS = {
+    "multiplier": 1.5,
+    "min_extra_seconds": 60.0,
+    "min_samples": 5,
+    "queue_wait_seconds": 300.0,
+    "queue_wait_ratio": 0.4,
+}
 GITHUB_IDENTITIES = ("user", "app")
 DEFAULT_GITHUB_IDENTITY = "user"
 DEFAULT_REPORT_REPO = "richardjheng/agora"
@@ -422,6 +429,30 @@ def check_timeout_seconds(data: dict) -> int:
     if type(value) is not int or value < 0:
         raise ValueError("check_timeout_seconds 必須是非負整數（0 表示不限）")
     return value
+
+
+def slow_thresholds(root: Path, data: Optional[dict] = None) -> dict:
+    """讀取步驟耗時偏慢與排隊過久門檻（.agora/config.json 的 slow_thresholds）。"""
+    raw = (load(root) if data is None else data).get("slow_thresholds")
+    cfg = dict(DEFAULT_SLOW_THRESHOLDS)
+    if not isinstance(raw, dict):
+        return cfg
+    mult = raw.get("multiplier")
+    if not isinstance(mult, bool) and isinstance(mult, (int, float)) and math.isfinite(mult) and mult > 1.0:
+        cfg["multiplier"] = float(mult)
+    extra = raw.get("min_extra_seconds")
+    if not isinstance(extra, bool) and isinstance(extra, (int, float)) and math.isfinite(extra) and extra >= 0:
+        cfg["min_extra_seconds"] = float(extra)
+    samples = raw.get("min_samples")
+    if type(samples) is int and samples >= 1:
+        cfg["min_samples"] = samples
+    q_wait = raw.get("queue_wait_seconds")
+    if not isinstance(q_wait, bool) and isinstance(q_wait, (int, float)) and math.isfinite(q_wait) and q_wait >= 0:
+        cfg["queue_wait_seconds"] = float(q_wait)
+    q_ratio = raw.get("queue_wait_ratio")
+    if not isinstance(q_ratio, bool) and isinstance(q_ratio, (int, float)) and math.isfinite(q_ratio) and 0.0 <= q_ratio <= 1.0:
+        cfg["queue_wait_ratio"] = float(q_ratio)
+    return cfg
 
 
 def validate_check_framework(spec, root: Optional[Path] = None) -> Optional[dict]:

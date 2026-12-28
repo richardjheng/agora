@@ -67,6 +67,13 @@ def event(thread, kind, record, topic=""):
         summary = targeted.dispatch_test_summary(record, dispatch_dir=dispatch_dir)
         if summary is not None:
             item["targeted_test"] = summary
+        if isinstance(thread, Path) and thread.parent.name == "threads" and thread.parent.parent.name == ".agora":
+            from agoralib import timeline
+            tl_summary = timeline.summarize_dispatch(
+                thread.parent.parent.parent, thread, dispatch_id=record.get("dispatch_id")
+            )
+            if tl_summary:
+                item["timeline_summary"] = tl_summary
     return item
 
 
@@ -262,10 +269,14 @@ def describe(item):
     )
     baseline_text = baseline.describe(item) if (item.get("baseline_comparison") or item.get("baseline_classification")) else ""
     handoff_text = handoff.format_push_status(item.get("handoff_push"), for_completion=True) or ""
-    return one_line(f"{kind} {item['thread']} / {identity}｜{item.get('topic') or ''}｜{status_display}｜{details}"
+    main_line = one_line(f"{kind} {item['thread']} / {identity}｜{item.get('topic') or ''}｜{status_display}｜{details}"
                     + (f"｜{error}" if error else "") + (f"｜{outcomes}" if outcomes else "")
                     + (f"｜{targeted_summary}" if targeted_summary else "")
                     + (f"｜{handoff_text}" if handoff_text else "")
                     + (f"｜{draft_note}" if draft_note else "")
                     + f"｜下一步：{next_step}"
                     + (f"｜{baseline_text}" if baseline_text else ""))
+    timeline_summary = item.get("timeline_summary")
+    if timeline_summary:
+        return f"{main_line}\n  {timeline_summary}"
+    return main_line
