@@ -27,6 +27,11 @@ from agoralib import (
     worktree,
 )
 
+try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
 
 def _init_repo(root: Path):
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -140,7 +145,8 @@ class TestTrustStoreAndFingerprint(unittest.TestCase):
 
 class TestTrustGatesAndCommands(unittest.TestCase):
     def setUp(self):
-        self.tmp_obj = tempfile.TemporaryDirectory()
+        self.tmp_obj = ResilientTemporaryDirectory()
+        self.addCleanup(self.tmp_obj.cleanup)
         self.home_obj = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmp_obj.name).resolve()
         self.home = Path(self.home_obj.name).resolve()
@@ -159,7 +165,6 @@ class TestTrustGatesAndCommands(unittest.TestCase):
         self.home_patch.stop()
         self.env_patch.stop()
         self.home_obj.cleanup()
-        self.tmp_obj.cleanup()
 
     def test_untrusted_grant_modify_revoke_cycle(self):
         marker = self.tmp / "ran.txt"
@@ -400,7 +405,8 @@ class TestTrustGatesAndCommands(unittest.TestCase):
 
 class TestHookLauncherSecurity(unittest.TestCase):
     def setUp(self):
-        self.tmp_obj = tempfile.TemporaryDirectory()
+        self.tmp_obj = ResilientTemporaryDirectory()
+        self.addCleanup(self.tmp_obj.cleanup)
         self.home_obj = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmp_obj.name).resolve()
         self.home = Path(self.home_obj.name).resolve()
@@ -419,7 +425,6 @@ class TestHookLauncherSecurity(unittest.TestCase):
         self.home_patch.stop()
         self.env_patch.stop()
         self.home_obj.cleanup()
-        self.tmp_obj.cleanup()
 
     def test_quota_hook_silently_skips_untrusted_workspace_and_runs_when_trusted(self):
         config.update_parties(self.tmp, disable=["antigravity"])
@@ -546,7 +551,8 @@ class TestHookLauncherSecurity(unittest.TestCase):
 
 class TestWorktreeControlRootTrust(unittest.TestCase):
     def setUp(self):
-        self.tmp_obj = tempfile.TemporaryDirectory()
+        self.tmp_obj = ResilientTemporaryDirectory()
+        self.addCleanup(self.tmp_obj.cleanup)
         self.home_obj = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmp_obj.name).resolve()
         self.home = Path(self.home_obj.name).resolve()
@@ -567,7 +573,6 @@ class TestWorktreeControlRootTrust(unittest.TestCase):
         self.home_patch.stop()
         self.env_patch.stop()
         self.home_obj.cleanup()
-        self.tmp_obj.cleanup()
 
     def test_worktree_task_check_finalize_and_merge_follow_control_root_trust(self):
         cmd = [sys._base_executable, "-m", "unittest", "discover", "-s", "tests"]

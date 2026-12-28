@@ -19,6 +19,11 @@ from unittest.mock import Mock, call, mock_open, patch
 from agoralib import checkqueue, cli, config, trust, worktree
 
 try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
+try:
     from . import waiting
 except ImportError:
     import waiting
@@ -412,7 +417,7 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
                      worktree.DISPATCH_ENV, worktree.MANIFEST_ENV, cli.LOCKED_ENV,
                      cli.failure_baseline.RECORD_ENV, cli.jobs.JOB_ENV):
             os.environ.pop(name, None)
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = ResilientTemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self._trust_tmp = tempfile.TemporaryDirectory()

@@ -13,7 +13,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -27,6 +26,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agoralib import approval, bridge, cli, config, ghapp, handoff, jobs, merge, parties, sandbox, worktree  # noqa: E402
+
+try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
 
 
 class _FakeResponse:
@@ -88,7 +92,8 @@ class ApprovalTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls._template_tmp = tempfile.TemporaryDirectory(prefix="agora-a5-git-tpl-")
+        cls._template_tmp = ResilientTemporaryDirectory(prefix="agora-a5-git-tpl-")
+        cls.addClassCleanup(cls._template_tmp.cleanup)
         cls._template_repo = Path(cls._template_tmp.name).resolve() / "repo"
         cls._template_repo.mkdir()
         git_bin = shutil.which("git")
@@ -120,12 +125,6 @@ class ApprovalTestBase(unittest.TestCase):
         cls._TPL_SRC_COMMIT = _git("rev-parse", "HEAD")
         cls._TPL_SRC_TREE = _git("rev-parse", "HEAD^{tree}")
         _git("checkout", "main")
-
-    @classmethod
-    def tearDownClass(cls):
-        if hasattr(cls, "_template_tmp"):
-            cls._template_tmp.cleanup()
-        super().tearDownClass()
 
     def _run_git(self, repo_dir: Path, *args: str) -> str:
         git_bin = shutil.which("git")
@@ -226,7 +225,7 @@ class ApprovalTestBase(unittest.TestCase):
         ghapp.clear_cache()
         self.addCleanup(ghapp.clear_cache)
 
-        self._tmp = tempfile.TemporaryDirectory(prefix="agora-a5-test-")
+        self._tmp = ResilientTemporaryDirectory(prefix="agora-a5-test-")
         self.addCleanup(self._tmp.cleanup)
         self.base = Path(self._tmp.name).resolve()
         self.home = self.base / "home"

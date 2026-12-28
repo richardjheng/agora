@@ -11,6 +11,11 @@ from unittest.mock import patch
 
 from agoralib import cli, commitdoc, config
 
+try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
 
 BEHAVIOR = (
     "Preserve check evidence\n\n## Why\nBind approval to the checked tree.\n\n"
@@ -107,7 +112,8 @@ class CommitDocTests(unittest.TestCase):
 
 class CommitCheckCliTests(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = ResilientTemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self._git("init")
         self._git("config", "user.name", "Test")
@@ -115,9 +121,6 @@ class CommitCheckCliTests(unittest.TestCase):
         (self.root / "README.md").write_text("init\n", encoding="utf-8")
         self._git("add", "README.md")
         self._git("commit", "-m", "init")
-
-    def tearDown(self):
-        self._tmp.cleanup()
 
     def _git(self, *args):
         return subprocess.run(

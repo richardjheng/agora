@@ -15,6 +15,11 @@ from unittest.mock import patch
 
 from agoralib import cli, config, consent, parties, prune, report, snapshot, trust, worktree
 
+try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
 
 @contextmanager
 def capture_manifest_at_ref_update(meta):
@@ -109,10 +114,10 @@ class WorktreeTests(unittest.TestCase):
                      worktree.DISPATCH_ENV, worktree.MANIFEST_ENV, cli.LOCKED_ENV,
                      cli.failure_baseline.RECORD_ENV, cli.jobs.JOB_ENV):
             os.environ.pop(name, None)
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = ResilientTemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
-        self._agora_home_tmp = tempfile.TemporaryDirectory()
+        self._agora_home_tmp = ResilientTemporaryDirectory()
         self.addCleanup(self._agora_home_tmp.cleanup)
         os.environ[report.HISTORY_ENV] = str(Path(self._agora_home_tmp.name).resolve() / "report_history.json")
         os.environ[consent.STORE_ENV] = str(Path(self._agora_home_tmp.name).resolve() / "consents.json")

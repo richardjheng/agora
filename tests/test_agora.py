@@ -18,6 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agoralib import cli, config, consent, jobs, parties, prune, quota, quota_hook, report, sandbox, shares, snapshot, trust  # noqa: E402
 from agoralib.parties import HUMAN, canonical  # noqa: E402
 
+try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
 # 測試不能動到使用者真正的「無法使用」標記（~/.agora/blocked.json）與回報／同意／信任紀錄
 _TEST_HOME = Path(tempfile.mkdtemp())
 quota.BLOCKED_FILE = _TEST_HOME / "blocked.json"
@@ -343,7 +348,7 @@ def make_repo(tmp) -> Path:
 
 class TestSnapshot(unittest.TestCase):
     def test_snapshot_keeps_user_index_and_worktree(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = make_repo(tmp)
             (root / "a.txt").write_text("a2\n", encoding="utf-8")
             (root / "staged.txt").write_text("s\n", encoding="utf-8")
@@ -355,7 +360,7 @@ class TestSnapshot(unittest.TestCase):
             self.assertEqual(git(root, "status", "--porcelain"), before_status)
 
     def test_snapshot_contents_and_secret_exclusion(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = make_repo(tmp)
             (root / "old_untracked.txt").write_text("u\n", encoding="utf-8")
             (root / ".env").write_text("SECRET=changed\n", encoding="utf-8")   # 已追蹤的機密檔
@@ -372,7 +377,7 @@ class TestSnapshot(unittest.TestCase):
             self.assertEqual(git(root, "rev-parse", "refs/agora/t1").strip(), base["commit"])
 
     def test_changes_only_lists_changes_during_assignment(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = make_repo(tmp)
             (root / "a.txt").write_text("改到一半\n", encoding="utf-8")       # 分派前就有的修改
             (root / "draft.txt").write_text("草稿\n", encoding="utf-8")     # 分派前就有的未追蹤檔
@@ -386,7 +391,7 @@ class TestSnapshot(unittest.TestCase):
             self.assertEqual(got, {"draft.txt": "M", "new.txt": "A", "a.txt": "D"})
 
     def test_changes_in_subdirectory_workspace(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = make_repo(tmp)
             sub = root / "pkg"
             sub.mkdir()
@@ -401,7 +406,7 @@ class TestSnapshot(unittest.TestCase):
             self.assertEqual(git(sub, "show", f"{base['commit']}:./a.py"), "1\n")
 
     def test_delete_ref_and_missing_baseline(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = make_repo(tmp)
             base = snapshot.create(root, "t1")
             snapshot.delete(root, "t1")
@@ -418,7 +423,7 @@ class TestSnapshot(unittest.TestCase):
                 snapshot.create(Path(tmp), "t1")
 
     def test_changes_command_and_prune_removes_ref(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = make_repo(tmp)
             ws = cli.Workspace(root)
             thread = ws.threads / "t1"
@@ -1481,7 +1486,7 @@ class TestAgentsMdMigration(unittest.TestCase):
                 self.assertTrue(status["manual"], text)
 
     def test_deletes_agora_created_file_and_drops_exclude(self):
-        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+        with ResilientTemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
             root = make_repo(tmp)
             exclude = root / ".git" / "info" / "exclude"
             exclude.write_text(f"/zhanlu-owned\n{cli.EXCLUDE_BEGIN}\n/.agora/\n/AGENTS.md\n{cli.EXCLUDE_END}\n", encoding="utf-8")
@@ -1533,7 +1538,7 @@ class TestInstall(unittest.TestCase):
             self.assertTrue((Path(tmp) / ".claude" / "skills" / "agora" / "SKILL.md").exists())
 
     def test_install_excludes_agora_files_from_git(self):
-        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+        with ResilientTemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
             root = make_repo(tmp)
             gitignore_before = (root / ".gitignore").read_bytes()
             (root / ".agents").mkdir()
@@ -1556,7 +1561,7 @@ class TestInstall(unittest.TestCase):
 
     def test_reinstall_repairs_missing_hook_excludes(self):
         """搬移專案留下純 Agora hook、但遺失本機排除時，重裝應補回且不改 hook。"""
-        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+        with ResilientTemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
             root = make_repo(tmp)
             ws = cli.Workspace(root)
             hooks = [root / rel for rel in (".agents/hooks.json", ".codex/hooks.json")]
@@ -1583,7 +1588,7 @@ class TestInstall(unittest.TestCase):
 
     def test_reinstall_keeps_custom_and_tracked_hooks_visible(self):
         for tracked in (False, True):
-            with self.subTest(tracked=tracked), tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+            with self.subTest(tracked=tracked), ResilientTemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
                 root = make_repo(tmp)
                 ws = cli.Workspace(root)
                 rels = (".agents/hooks.json", ".codex/hooks.json")
@@ -1616,7 +1621,7 @@ class TestInstall(unittest.TestCase):
                     self.assertEqual(set(status.splitlines()), {"?? " + rel for rel in rels})
 
     def test_install_warns_about_tracked_agora_files(self):
-        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+        with ResilientTemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
             root = make_repo(tmp)
             skill = root / ".claude" / "skills" / "agora" / "SKILL.md"
             skill.parent.mkdir(parents=True)
@@ -1643,7 +1648,7 @@ class TestInstall(unittest.TestCase):
             self.assertIn(f"command({parties.LEGACY_CMD} quota)", allow)   # 舊指令保留相容
 
     def test_exclude_in_subdirectory_workspace(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = make_repo(tmp)
             sub = root / "pkg"
             sub.mkdir()
@@ -2554,7 +2559,7 @@ class TestBuildAndSandbox(unittest.TestCase):
             self.assertEqual(self.run_cmd(cli.cmd_build, ws)[0], 1)
 
     def test_check_syntax_without_writing_pycache(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             ws = cli.Workspace(Path(tmp))
             trust.grant(ws.root)
             subprocess.run(["git", "init", "-q"], cwd=ws.root, check=True)
@@ -2580,7 +2585,7 @@ class TestBuildAndSandbox(unittest.TestCase):
 
     def test_check_uses_project_venv_and_pytest(self):
         """沒設定 check：工作區有 .venv 就用它的 Python；有 pytest 設定且裝了 pytest 就跑 pytest，第一行印出指令與 Python"""
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             ws = cli.Workspace(Path(tmp))
             trust.grant(ws.root)
             subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(ws.root / ".venv")], check=True,
@@ -2748,7 +2753,7 @@ class TestBuildAndSandbox(unittest.TestCase):
             self.assertIn("已還原", (thread / "transcript.md").read_text(encoding="utf-8"))
 
     def test_guard_files_restores_hooks(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root, thread = Path(tmp), Path(tmp) / "thread"
             thread.mkdir()
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)

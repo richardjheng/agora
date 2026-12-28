@@ -7,11 +7,15 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 import unittest
 from unittest.mock import patch
 
 from agoralib import cli, completions, consent, handoff, report, trust, worktree
+
+try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
 
 
 class HandoffFormattingTests(unittest.TestCase):
@@ -90,7 +94,7 @@ class HandoffMissingOriginTests(unittest.TestCase):
         return result.stdout.strip()
 
     def test_missing_origin_skips_without_handoff_and_fails_with_handoff(self):
-        with tempfile.TemporaryDirectory(prefix="agora-a7-noorigin-") as folder:
+        with ResilientTemporaryDirectory(prefix="agora-a7-noorigin-") as folder:
             base = Path(folder).resolve()
             home = base / "home"
             home.mkdir()

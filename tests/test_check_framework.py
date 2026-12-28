@@ -15,6 +15,11 @@ from unittest.mock import patch
 from agoralib import baseline, cli, completions, config, merge, parties, targeted, trust, worktree
 
 try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
+try:
     from . import test_worktree as fixtures
 except ImportError:
     import test_worktree as fixtures
@@ -92,7 +97,7 @@ class TestCheckFrameworkValidation(unittest.TestCase):
                 self.assertIn(expected, str(caught.exception))
 
     def test_assign_rejects_invalid_check_framework_before_creating_worktree(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             worktree.git(root, "init", "-b", "main")
             worktree.git(root, "config", "user.email", "t@localhost")
@@ -391,7 +396,8 @@ class TestBaselineDescribe(unittest.TestCase):
 
 class TestTargetedCustomFramework(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = ResilientTemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
         (self.root / "ops").mkdir()
         (self.root / "ops" / "run_tests.py").write_text(
@@ -413,9 +419,6 @@ class TestTargetedCustomFramework(unittest.TestCase):
             "import unittest\nclass B(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
             encoding="utf-8",
         )
-
-    def tearDown(self):
-        self._tmp.cleanup()
 
     def test_build_commands_for_path_and_module_formats(self):
         cf_path = {

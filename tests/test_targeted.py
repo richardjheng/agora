@@ -17,6 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agoralib import checkqueue, cli, config, jobs, parties, targeted, trust, worktree  # noqa: E402
 
+try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
 def setUpModule():
     home = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(home.cleanup)
@@ -204,7 +209,7 @@ class TestValidateTargets(unittest.TestCase):
 
 class TestAutoPickTargets(unittest.TestCase):
     def test_picks_changed_test_and_mapped_source_test_and_untracked(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             base_sha = _git(root, "rev-parse", "HEAD")
             # 1. 改動 pkg/alpha.py → 對應到 tests/test_alpha.py
@@ -219,7 +224,7 @@ class TestAutoPickTargets(unittest.TestCase):
             )
 
     def test_returns_empty_when_no_matching_test_exists(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             base_sha = _git(root, "rev-parse", "HEAD")
             (root / "pkg" / "lonely.py").write_text("X = 2\n", encoding="utf-8")
@@ -267,7 +272,7 @@ class TestBuildCommandsAndExecution(unittest.TestCase):
 
     def test_unittest_runs_with_and_without_init_py(self):
         for with_init in (False, True):
-            with self.subTest(with_init=with_init), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(with_init=with_init), ResilientTemporaryDirectory() as tmp:
                 root = _make_repo(tmp)
                 if with_init:
                     (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
@@ -342,7 +347,7 @@ class TestIsolatedWorkflowAndSlots(unittest.TestCase):
             self.assertIn("agora check", str(ctx.exception.code))
 
     def test_auto_pick_empty_exits_nonzero_with_targets_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             _, meta = _make_isolated_dispatch(root)
             wt = Path(meta["worktree"])
@@ -356,7 +361,7 @@ class TestIsolatedWorkflowAndSlots(unittest.TestCase):
             self.assertIn(str(targeted.targets_file_path(meta)), msg)
 
     def test_runner_inference_failure_adds_guidance_but_invalid_target_does_not(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             _, meta = _make_isolated_dispatch(root)
             wt = Path(meta["worktree"])
@@ -387,7 +392,7 @@ class TestIsolatedWorkflowAndSlots(unittest.TestCase):
                         self.assertEqual(message, str(expected.exception))
 
     def test_end_to_end_isolated_test_writes_log_and_never_touches_check_result(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             _, meta = _make_isolated_dispatch(root)
             wt = Path(meta["worktree"])
@@ -467,7 +472,7 @@ class TestIsolatedWorkflowAndSlots(unittest.TestCase):
                              [node, paths[1]])
 
     def test_empty_targets_file_runs_discovered_targets(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             _, meta = _make_isolated_dispatch(root)
             wt = Path(meta["worktree"])
@@ -565,7 +570,7 @@ class TestPermissionsAndPrompts(unittest.TestCase):
         self.assertIn(f"Bash({parties.agora_cmd()} test*)", seen["cmd"])
 
     def test_codex_and_antigravity_receive_test_slots_in_add_dirs(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             thread, meta = _make_isolated_dispatch(root)
             test_slots = checkqueue.slots_dir(root, dirname=checkqueue.TEST_SLOTS_DIRNAME)
@@ -615,7 +620,7 @@ class TestPermissionsAndPrompts(unittest.TestCase):
                 self.assertEqual(info["python"], os.path.abspath(sys.executable))
 
     def test_cmd_work_prompt_and_add_dirs_for_isolated_vs_non_isolated(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             ws = cli.Workspace(root)
             thread, meta = _make_isolated_dispatch(root, "disp-prompt-1")
@@ -755,7 +760,7 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
     def test_resume_scope_reminder_requires_targeted_test_offered(self):
         for added_paths, missing_test in ((["pkg/alpha.py"], False), (["pkg/alpha.py"], True), ([], False)):
             with self.subTest(added_paths=added_paths, missing_test=missing_test), \
-                    tempfile.TemporaryDirectory() as tmp:
+                    ResilientTemporaryDirectory() as tmp:
                 root = _make_repo(tmp)
                 thread, meta = _make_isolated_dispatch(root)
                 prompts = []
@@ -796,7 +801,7 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
             self.assertEqual(summary["partial_nodes"], record["partial_nodes"])
 
     def test_offered_without_record_warns_in_status_completions_and_system_note(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             thread, meta = _make_isolated_dispatch(root, "disp-untested-1")
             ws, relay = self._run_work_once(root, thread, meta)
@@ -817,7 +822,7 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
             self.assertIn(targeted.UNTESTED_WARNING, completions.describe(item))
 
     def test_offered_with_pass_or_fail_record_shows_last_result(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             thread, meta = _make_isolated_dispatch(root, "disp-tested-pass")
             dispatch_dir = Path(meta["manifest"]).parent
@@ -853,7 +858,7 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
 
     def test_omitted_due_to_missing_permission_or_target_format_never_warns(self):
         from agoralib import completions
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             # 1) 權限不足（Antigravity 缺少 agora test 權限）
             thread1, meta1 = _make_isolated_dispatch(root, "disp-no-perm")
@@ -890,7 +895,7 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
             ("codex", ["python", "-c", "pass"], "無法推導測試框架"),
             ("antigravity", ["python", "-m", "pytest", "-q"], "未安裝 pytest"),
         ):
-            with self.subTest(worker=worker), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(worker=worker), ResilientTemporaryDirectory() as tmp:
                 root = _make_repo(tmp)
                 thread, meta = _make_isolated_dispatch(root, "disp-unavailable")
                 meta["commands"]["check"] = check
@@ -913,7 +918,7 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
                 self.assertNotIn(targeted.UNTESTED_WARNING, self._run_status(ws, thread.name))
 
     def test_resume_preserves_prior_test_record_without_warning(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             thread, meta = _make_isolated_dispatch(root, "disp-resume-tested")
             dispatch_dir = Path(meta["manifest"]).parent
@@ -932,7 +937,7 @@ class TestUntestedFlagAndSummaries(unittest.TestCase):
             targeted.format_test_result({"passed": False, "timed_out": True}),
             "最後一次 agora test：失敗（逾時）",
         )
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             root = _make_repo(tmp)
             ws = cli.Workspace(root)
             thread, meta = _make_isolated_dispatch(root, "disp-checking-1")
