@@ -95,6 +95,19 @@ class TestClassify(unittest.TestCase):
             self.assertEqual(report.list_drafts(Path(tmp)), [])
             self.assertIn(report.CODE_CALL_CONTEXT_LIMIT, report._DEFAULT_SUMMARIES)
 
+    def test_agy_print_timeout_is_recorded_not_drafted_as_unknown(self):
+        err = parties.CallError(
+            "Antigravity 未產生回覆（timeout）：呼叫逾時（上限 10 分鐘）",
+            kind="timeout",
+            diagnostics={"kind": "timeout", "exit_code": 3},
+        )
+        event = {"error": err, "operation": "send"}
+        self.assertEqual(report.classify(event), "record")
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = report.process_event(Path(tmp), event, history_file=Path(tmp) / "history.json")
+            self.assertEqual(outcome["action"], "record")
+            self.assertEqual(report.list_drafts(Path(tmp)), [])
+
 
 class TestSanitize(unittest.TestCase):
     def test_removes_paths_home_user_project_sha_email_thread_and_tokens(self):
