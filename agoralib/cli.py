@@ -4299,35 +4299,6 @@ def invalidate_manual_acceptance(meta):
         _record_pending_acceptance(thread, state, meta, relay)
 
 
-INTERNAL_CHECK_TOKEN_ENV = "AGORA_INTERNAL_CHECK_TOKEN"
-
-
-def _internal_check_token_path(control_root: Path, token: str) -> Path:
-    return Path(control_root).resolve() / ".agora" / "internal-check-tokens" / f"{token}.json"
-
-
-def _consume_internal_check_token(ws: Workspace, task: Optional[dict]) -> bool:
-    """驗證並消耗 Agora 內部呼叫（run_task_check）核發的一次性 token；被 Agora 呼叫的 AI（AGORA_INVOKED）一律拒絕。"""
-    if os.getenv(NESTED_ENV):
-        return False
-    token = os.getenv(INTERNAL_CHECK_TOKEN_ENV) or ""
-    if not re.fullmatch(r"[0-9a-f]{32}", token):
-        return False
-    token_path = _internal_check_token_path(ws.control_root, token)
-    try:
-        data = json.loads(token_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    expected_did = (task or {}).get("dispatch_id") or ws.root.resolve().name
-    if not isinstance(data, dict) or data.get("dispatch_id") != expected_did:
-        return False
-    try:
-        token_path.unlink(missing_ok=True)
-    except OSError:
-        pass
-    return True
-
-
 def _reject_isolated_worker_check(ws: Workspace, task: Optional[dict]) -> None:
     """隔離分派接手方在 worktree 內呼叫完整 agora check 時，立即結束並提示改用 agora test 或交由收尾。"""
     thread = Path(task["thread"]) if isinstance(task, dict) and task.get("thread") else None
@@ -4360,25 +4331,10 @@ def run_task_check(meta, *, manual=False):
     prefix = "manual-check" if manual else "check"
     record = Path(meta["manifest"]).parent / f"{prefix}-{uuid.uuid4().hex}.json"
     env[failure_baseline.RECORD_ENV] = str(record)
-    token = uuid.uuid4().hex
-    token_path = _internal_check_token_path(Path(meta["control_root"]), token)
-    token_path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(token_path, json.dumps({
-        "pid": os.getpid(),
-        "dispatch_id": meta["dispatch_id"],
-        "created_at": time.time(),
-    }, ensure_ascii=False))
-    env[INTERNAL_CHECK_TOKEN_ENV] = token
     command = [str(worktree.python_path(Path(meta["worktree"]))), str(AGORA_ROOT_DIR / "agora.py"),
                "--workspace", meta["worktree"], "check"]
-    try:
-        proc = subprocess.run(command, cwd=meta["worktree"], env=env, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", **quota.NO_WINDOW)
-    finally:
-        try:
-            token_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    proc = subprocess.run(command, cwd=meta["worktree"], env=env, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", **quota.NO_WINDOW)
     # The child may have refreshed the venv. Keep its manifest updates when the
     # controller next saves the check result or frozen command.
     updated = worktree.load(meta)
@@ -4511,7 +4467,7 @@ def cmd_check(ws: Workspace, args):
         task is not None
         or (resolved_root != resolved_ctrl and resolved_root.parent == (resolved_ctrl / ".agora" / "worktrees").resolve())
     )
-    if is_isolated_worktree and os.getenv(NESTED_ENV) and not _consume_internal_check_token(ws, task):
+    if is_isolated_worktree and os.getenv(NESTED_ENV):
         _reject_isolated_worker_check(ws, task)
     if task and task.get("commit_status") == "awaiting_acceptance":
         invalidate_manual_acceptance(task)
@@ -4598,7 +4554,7 @@ def check_workspace(ws: Workspace):
                                            timeout_seconds, thread=task_thread,
                                            dispatch_id=slot_label if task_thread else None,
                                            batch_id=integration_context.get("batch_id"),
-                                           priority=slot_priority)
+                                           priority=slot_priority, command=check)
     record = os.getenv(failure_baseline.RECORD_ENV)
     manual = bool(manifest and not record)
     if manual:
