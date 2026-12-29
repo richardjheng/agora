@@ -623,6 +623,39 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         with batch().acquire(label="status-test"):
             self.assertIn("平常約 2:00", status())
 
+    def test_history_aggregates_across_worktrees_and_marks_slow(self):
+        config.save(self.root, {"slow_thresholds": {"min_samples": 2, "multiplier": 1.5, "min_extra_seconds": 60}})
+        wt1 = self.root / ".agora" / "worktrees" / "disp-a"
+        wt2 = self.root / ".agora" / "worktrees" / "disp-b"
+        wt3 = self.root / ".agora" / "worktrees" / "disp-c"
+        cmd1 = [str(wt1 / ".venv" / "Scripts" / "python.exe"), "-m", "unittest", "discover", "-s", "tests"]
+        cmd2 = [str(wt2 / ".venv" / "Scripts" / "python.exe"), "-m", "unittest", "discover", "-s", "tests"]
+        cmd3 = [str(wt3 / ".venv" / "Scripts" / "python.exe"), "-m", "unittest", "discover", "-s", "tests"]
+
+        v1 = checkqueue.Verification(self.root, wt1, "check", 0, thread=self.thread, dispatch_id="disp-a", command=cmd1)
+        with v1.acquire(label="disp-a"):
+            v1.run_start -= 100
+            v1.finish(passed=True)
+
+        v2 = checkqueue.Verification(self.root, wt2, "check", 0, thread=self.thread, dispatch_id="disp-b", command=cmd2)
+        with v2.acquire(label="disp-b"):
+            v2.run_start -= 100
+            v2.finish(passed=True)
+
+        v3 = checkqueue.Verification(self.root, wt3, "check", 0, thread=self.thread, dispatch_id="disp-c", command=cmd3)
+        with v3.acquire(label="disp-c"):
+            # 模擬已執行 200s（> 100 * 1.5 且差 100s >= 60s）
+            directory = checkqueue.slots_dir(self.root)
+            slot_entry = json.loads(v3.slot_path.read_text(encoding="utf-8"))
+            slot_entry["started_ts"] -= 200
+            v3.slot_path.write_text(json.dumps(slot_entry), encoding="utf-8")
+            matches = checkqueue.matching_verifications(self.root, self.thread)
+            self.assertEqual(len(matches), 1)
+            self.assertTrue(matches[0].get("slow"))
+            self.assertAlmostEqual(matches[0].get("median_seconds"), 100.0, delta=2.0)
+            self.assertTrue(checkqueue.activity_summary(matches[0]).startswith("【偏慢】"))
+            v3.finish(passed=True)
+
     def test_manual_check_in_worktree_uses_control_slots_and_preserves_pytest_options(self):
         meta = self._prepare_task("manual")
         target = Path(meta["worktree"])

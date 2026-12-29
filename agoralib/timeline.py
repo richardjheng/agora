@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from agoralib import config, trust
+from agoralib import checkqueue, config, trust
 
 UNKNOWN = "未知"
 _ENV_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2})?)\]")
@@ -96,12 +96,7 @@ def format_duration(seconds: Optional[float]) -> str:
 
 
 def _command_key(spec: Any) -> Optional[str]:
-    if spec is None:
-        return None
-    try:
-        return json.dumps(spec, sort_keys=True, ensure_ascii=False)
-    except (TypeError, ValueError):
-        return str(spec)
+    return checkqueue.command_key(spec)
 
 
 def _file_mtime(path: Path) -> Optional[float]:
@@ -373,14 +368,31 @@ def _collect_ai_steps(control_root: Path, thread: Path, state: dict, meta: dict,
     entries = _safe_read_jsonl(work_log)
     work_timeout = int(os.getenv("AGORA_WORK_TIMEOUT", "7200"))
 
-    start_bound = _parse_ts((relay or {}).get("started"))
-    calls = [
-        e for e in entries
-        if e.get("kind") == "call"
-        and e.get("thread") == thread.name
-        and e.get("call_kind") == "work"
-        and (start_bound is None or (_parse_ts(e.get("time")) or 0.0) >= start_bound - 5.0)
-    ]
+    # 優先使用 manifest.json 的原始 started（assign --resume 會覆寫 relay.started）
+    start_bound = _parse_ts((meta or {}).get("started")) or _parse_ts((relay or {}).get("started"))
+    cur_did = (meta or {}).get("dispatch_id") or (relay or {}).get("dispatch_id")
+    end_bound: Optional[float] = None
+    if start_bound is not None:
+        for e in entries:
+            if e.get("kind") == "dispatch" and e.get("thread") == thread.name:
+                if cur_did and e.get("dispatch_id") == cur_did:
+                    continue
+                dts = _parse_ts(e.get("time"))
+                if dts is not None and dts > start_bound + 5.0:
+                    if end_bound is None or dts < end_bound:
+                        end_bound = dts
+
+    calls = []
+    for e in entries:
+        if e.get("kind") != "call" or e.get("thread") != thread.name or e.get("call_kind") != "work":
+            continue
+        ts = _parse_ts(e.get("time"))
+        if start_bound is not None and (ts is None or ts < start_bound - 5.0):
+            continue
+        if end_bound is not None and (ts is None or ts >= end_bound):
+            continue
+        calls.append(e)
+
     steps: List[dict] = []
     if calls:
         for idx, entry in enumerate(calls, 1):
@@ -418,10 +430,14 @@ def _collect_ai_steps(control_root: Path, thread: Path, state: dict, meta: dict,
         stats = msg.get("stats") if isinstance(msg.get("stats"), dict) else None
         if not stats or stats.get("call_kind") != "work":
             continue
+        end_ts = _parse_ts(msg.get("time"))
+        if start_bound is not None and (end_ts is None or end_ts < start_bound - 5.0):
+            continue
+        if end_bound is not None and (end_ts is None or end_ts >= end_bound):
+            continue
         idx += 1
         wall = stats.get("wall_seconds")
         dur = float(wall) if isinstance(wall, (int, float)) and not isinstance(wall, bool) else None
-        end_ts = _parse_ts(msg.get("time"))
         start_ts = (end_ts - dur) if (end_ts is not None and dur is not None) else end_ts
         steps.append({
             "name": f"AI 第 {idx} 輪（{msg.get('speaker') or 'AI'}）",
@@ -436,6 +452,24 @@ def _collect_ai_steps(control_root: Path, thread: Path, state: dict, meta: dict,
             "baseline": None,
         })
     return steps
+
+
+_UNITTEST_RAN_RE = re.compile(r"^Ran\s+\d+\s+tests?\s+in\s+(\d+(?:\.\d+)?)s\s*$", re.M)
+_PYTEST_SUMMARY_RE = re.compile(
+    r"^=*\s*\d+\s+(?:passed|failed|error|errors|skipped|xfailed|xpassed|warnings?|deselected).*?\bin\s+(\d+(?:\.\d+)?)s\b",
+    re.M | re.I,
+)
+
+
+def _parse_test_log_duration(log_path: Path) -> Optional[float]:
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    matches = _UNITTEST_RAN_RE.findall(text) or _PYTEST_SUMMARY_RE.findall(text)
+    if not matches:
+        return None
+    return round(sum(float(m) for m in matches), 3)
 
 
 def _collect_targeted_steps(control_root: Path, dispatch_dir: Optional[Path]) -> List[dict]:
@@ -491,6 +525,8 @@ def _collect_targeted_steps(control_root: Path, dispatch_dir: Optional[Path]) ->
                 flags.append("逾時")
                 reasons.append("局部測試撞上限")
             evidence = f"{_rel_evidence(control_root, last_path)} ({log_path.name})"
+        if dur is None:
+            dur = _parse_test_log_duration(log_path)
         if dur is None:
             flags.append(UNKNOWN)
         start_ts = (end_ts - dur) if (end_ts is not None and dur is not None) else end_ts
@@ -805,20 +841,30 @@ def _collect_human_wait_steps(control_root: Path, dispatch_dir: Optional[Path], 
     return steps
 
 
-def _mark_reruns(steps: List[dict]) -> None:
+_RERUN_LABELS = {
+    "finalize_check_run": "收尾完整驗證",
+    "integration_check_run": "整合驗證",
+    "baseline_rerun": "基準重跑",
+}
+
+
+def _mark_reruns(steps: List[dict]) -> List[dict]:
+    """統計可重跑步驟（局部測試屬正常開發迭代，不算重跑）；重跑 >= 2 次時僅於摘要標示一次。"""
     counts: Dict[str, int] = {}
-    repeatable = {"targeted_test", "finalize_check_run", "integration_check_run", "baseline_rerun"}
     for step in steps:
         kind = step["kind"]
-        if kind in repeatable:
+        if kind in _RERUN_LABELS:
             counts[kind] = counts.get(kind, 0) + 1
-    for step in steps:
-        kind = step["kind"]
-        cnt = counts.get(kind, 0)
-        if kind in repeatable and cnt >= 2:
-            flag = f"重跑 {cnt} 次"
-            if flag not in step["flags"]:
-                step["flags"].append(flag)
+    rerun_anomalies: List[dict] = []
+    for kind, label in _RERUN_LABELS.items():
+        rerun_count = counts.get(kind, 0) - 1
+        if rerun_count >= 2:
+            rerun_anomalies.append({
+                "name": label,
+                "flags": [f"重跑 {rerun_count} 次"],
+                "duration_display": "",
+            })
+    return rerun_anomalies
 
 
 def build_timeline(control_root: Path, thread: Path, *, dispatch_id: Optional[str] = None) -> dict:
@@ -837,7 +883,7 @@ def build_timeline(control_root: Path, thread: Path, *, dispatch_id: Optional[st
         steps.extend(_collect_targeted_steps(control_root, dispatch_dir))
         steps.extend(_collect_check_and_merge_steps(control_root, dispatch_dir, meta, all_records, thresholds))
         steps.extend(_collect_human_wait_steps(control_root, dispatch_dir, meta))
-        _mark_reruns(steps)
+        rerun_anomalies = _mark_reruns(steps)
 
         process_steps = [s for s in steps if s["kind"] != "human_wait" and s["duration_seconds"] is not None]
         slowest = max(process_steps, key=lambda s: s["duration_seconds"]) if process_steps else None
@@ -845,7 +891,7 @@ def build_timeline(control_root: Path, thread: Path, *, dispatch_id: Optional[st
             {"name": s["name"], "flags": [f for f in s["flags"] if f not in ("基準不足", "等待人", UNKNOWN)], "duration_display": s["duration_display"]}
             for s in steps
             if any(f not in ("基準不足", "等待人", UNKNOWN) for f in s["flags"])
-        ]
+        ] + rerun_anomalies
         return {
             "thread": thread.name,
             "dispatch_id": did,
@@ -900,7 +946,6 @@ def format_timeline(data: dict) -> str:
         )
         for reason in step.get("reasons") or []:
             lines.append(f"    原因（紀錄事實）：{reason}")
-    summary = summarize_dispatch(Path("."), Path(data["thread"]), data.get("dispatch_id")) if False else None
     parts = []
     if data.get("slowest_step"):
         s = data["slowest_step"]

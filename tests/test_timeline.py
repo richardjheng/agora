@@ -184,11 +184,11 @@ class TestTimelineRules(unittest.TestCase):
             self.assertNotIn("排隊過久", q_steps[1]["flags"])
 
             t_steps = [s for s in data["steps"] if s["kind"] == "targeted_test"]
-            self.assertIn("重跑 2 次", t_steps[0]["flags"])
+            self.assertFalse(any("重跑" in f for f in t_steps[0]["flags"]))
             self.assertIn("逾時", t_steps[1]["flags"])
 
             c_steps = [s for s in data["steps"] if s["kind"] == "finalize_check_run"]
-            self.assertIn("重跑 2 次", c_steps[0]["flags"])
+            self.assertFalse(any("重跑" in f for f in c_steps[0]["flags"]))
             self.assertIn("逾時", c_steps[1]["flags"])
             self.assertIn("驗證失敗後重跑", c_steps[1]["reasons"])
 
@@ -275,6 +275,152 @@ class TestTimelineRules(unittest.TestCase):
             })
             self.assertTrue(slow_summary.startswith("【偏慢】"))
 
+    def test_command_normalization_groups_different_worktrees_and_control_venv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            threads = root / ".agora" / "threads"
+            # 5 個不同分派 ID 的 worktree Python 路徑應視為同一組樣本
+            for i in range(5):
+                did = f"disp-{i}"
+                ddir = threads / f"t{i}" / "dispatches" / did
+                ddir.mkdir(parents=True)
+                _write_check_record(
+                    ddir, f"check-{i}.json", batch_id=f"b{i}", wait_seconds=1.0, run_seconds=100.0,
+                    check_command=[
+                        str(root / ".agora" / "worktrees" / did / ".venv" / "Scripts" / "python.exe"),
+                        "-m", "unittest", "discover", "-s", "tests",
+                    ],
+                    time_str=f"2026-12-28 10:0{i}:00",
+                )
+            # 整合驗證（merge）分開比對，不應與 check 混在一起
+            int_ddir = threads / "t-int" / "dispatches" / "d-int"
+            int_ddir.mkdir(parents=True)
+            _write_check_record(
+                int_ddir, "integration-check-1.json", batch_id="bi1", wait_seconds=1.0, run_seconds=100.0,
+                check_command=[
+                    str(root / ".venv" / "Scripts" / "python.exe"),
+                    "-m", "unittest", "discover", "-s", "tests",
+                ],
+                time_str="2026-12-28 10:08:00",
+            )
+            cur_thread = threads / "tcur"
+            cur_ddir = cur_thread / "dispatches" / "dcur"
+            cur_ddir.mkdir(parents=True)
+            _write_check_record(
+                cur_ddir, "check-cur.json", batch_id="bcur", wait_seconds=1.0, run_seconds=200.0,
+                check_command=[
+                    str(root / ".agora" / "worktrees" / "dcur" / ".venv" / "Scripts" / "python.exe"),
+                    "-m", "unittest", "discover", "-s", "tests",
+                ],
+                time_str="2026-12-28 10:10:00",
+            )
+            _write_check_record(
+                cur_ddir, "integration-check-cur.json", batch_id="bicur", wait_seconds=1.0, run_seconds=100.0,
+                check_command=[
+                    str(root / ".venv" / "Scripts" / "python.exe"),
+                    "-m", "unittest", "discover", "-s", "tests",
+                ],
+                time_str="2026-12-28 10:15:00",
+            )
+            data = timeline.build_timeline(root, cur_thread, dispatch_id="dcur")
+            check_step = next(s for s in data["steps"] if s["kind"] == "finalize_check_run")
+            self.assertNotIn("基準不足", check_step["flags"])
+            self.assertIn("偏慢", check_step["flags"])
+            self.assertEqual(check_step["baseline"]["sample_count"], 5)
+
+            merge_step = next(s for s in data["steps"] if s["kind"] == "integration_check_run")
+            self.assertIn("基準不足", merge_step["flags"])
+            self.assertEqual(merge_step["baseline"]["sample_count"], 1)
+
+    def test_rerun_semantics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            thread = root / ".agora" / "threads" / "trerun"
+            ddir = thread / "dispatches" / "drerun"
+            ddir.mkdir(parents=True)
+            # 7 次局部測試：不應出現重跑標示
+            for i in range(7):
+                (ddir / f"test-20261228-10000{i}.log").write_text("Ran 1 test in 1.000s\nOK\n", encoding="utf-8")
+
+            # 2 次收尾驗證：實際重跑 1 次，不列為異常
+            _write_check_record(ddir, "check-1.json", batch_id="bc1", wait_seconds=1.0, run_seconds=10.0,
+                                status="failed", exit_code=1, time_str="2026-12-28 10:10:00")
+            _write_check_record(ddir, "check-2.json", batch_id="bc2", wait_seconds=1.0, run_seconds=10.0,
+                                time_str="2026-12-28 10:12:00")
+            data2 = timeline.build_timeline(root, thread, dispatch_id="drerun")
+            text2 = timeline.format_timeline(data2)
+            self.assertNotIn("重跑 ", text2)
+            self.assertEqual(data2["anomalies"], [])
+
+            # 3 次收尾驗證：實際重跑 2 次，只在摘要出現一次「重跑 2 次」
+            _write_check_record(ddir, "check-3.json", batch_id="bc3", wait_seconds=1.0, run_seconds=10.0,
+                                time_str="2026-12-28 10:14:00")
+            data3 = timeline.build_timeline(root, thread, dispatch_id="drerun")
+            text3 = timeline.format_timeline(data3)
+            self.assertEqual(text3.count("重跑 2 次"), 1)
+            summary3 = timeline.summarize_dispatch(root, thread, "drerun") or ""
+            self.assertEqual(summary3.count("重跑 2 次"), 1)
+
+    def test_collect_ai_steps_includes_initial_round_after_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            thread = root / ".agora" / "threads" / "tresume"
+            ddir = thread / "dispatches" / "d1"
+            ddir.mkdir(parents=True)
+            (ddir / "manifest.json").write_text(json.dumps({
+                "dispatch_id": "d1",
+                "started": "2026-12-28 16:18:19",
+                "worker": "antigravity",
+            }), encoding="utf-8")
+            (thread / "state.json").write_text(json.dumps({
+                "topic": "resume-test",
+                "parties": {},
+                "messages": [],
+                "relay": {
+                    "dispatch_id": "d1",
+                    "started": "2026-12-29 03:27:08",
+                    "worker": "antigravity",
+                },
+            }), encoding="utf-8")
+            wl_entries = [
+                {"time": timeline._parse_ts("2026-12-28 16:18:19"), "kind": "dispatch", "dispatch_id": "d1", "thread": "tresume"},
+                {"time": timeline._parse_ts("2026-12-28 16:46:01"), "kind": "call", "call_kind": "work", "party": "antigravity", "thread": "tresume", "wall_seconds": 1626.0, "ok": True},
+                {"time": timeline._parse_ts("2026-12-29 03:38:59"), "kind": "call", "call_kind": "work", "party": "antigravity", "thread": "tresume", "wall_seconds": 709.0, "ok": True},
+                {"time": timeline._parse_ts("2026-12-29 12:03:08"), "kind": "dispatch", "dispatch_id": "d2", "thread": "tresume"},
+                {"time": timeline._parse_ts("2026-12-29 12:15:00"), "kind": "call", "call_kind": "work", "party": "antigravity", "thread": "tresume", "wall_seconds": 500.0, "ok": True},
+            ]
+            (root / ".agora" / "work_log.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in wl_entries) + "\n", encoding="utf-8",
+            )
+            data = timeline.build_timeline(root, thread, dispatch_id="d1")
+            ai_steps = [s for s in data["steps"] if s["kind"] == "ai_round"]
+            self.assertEqual(len(ai_steps), 2)
+            self.assertEqual(ai_steps[0]["name"], "AI 第 1 輪（antigravity）")
+            self.assertEqual(ai_steps[1]["name"], "AI 第 2 輪（antigravity）")
+
+    def test_targeted_log_duration_parsed_from_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            thread = root / ".agora" / "threads" / "tlogs"
+            ddir = thread / "dispatches" / "dlogs"
+            ddir.mkdir(parents=True)
+            (ddir / "test-20261228-100001.log").write_text(
+                "Ran 7 tests in 12.242s\n\nOK\nRan 2 tests in 3.500s\n\nOK\n",
+                encoding="utf-8",
+            )
+            (ddir / "test-20261228-100002.log").write_text(
+                "=== 5 passed, 1 skipped in 4.20s ===\n",
+                encoding="utf-8",
+            )
+            (ddir / "test-20261228-100003.log").write_text("no summary here\n", encoding="utf-8")
+            data = timeline.build_timeline(root, thread, dispatch_id="dlogs")
+            t_steps = [s for s in data["steps"] if s["kind"] == "targeted_test"]
+            self.assertEqual(len(t_steps), 3)
+            self.assertAlmostEqual(t_steps[0]["duration_seconds"], 15.742)
+            self.assertAlmostEqual(t_steps[1]["duration_seconds"], 4.2)
+            self.assertIsNone(t_steps[2]["duration_seconds"])
+            self.assertIn("未知", t_steps[2]["flags"])
+
 
 class TestIsolatedCheckGuard(unittest.TestCase):
     def _make_repo(self, tmp: str) -> Path:
@@ -307,7 +453,6 @@ class TestIsolatedCheckGuard(unittest.TestCase):
             env = worktree.environment(meta)
             env[parties.LOCKED_ENV] = json.dumps(meta["commands"])
             env[parties.NESTED_ENV] = "1"
-            env.pop(cli.INTERNAL_CHECK_TOKEN_ENV, None)
 
             err = io.StringIO()
             with patch.dict(os.environ, env, clear=False), \

@@ -308,8 +308,42 @@ def _path_key(path):
     return os.path.normcase(str(Path(path).resolve()))
 
 
-def _history_path(directory, workspace, kind):
-    key = hashlib.sha256(json.dumps([workspace, kind]).encode()).hexdigest()
+_VENV_PYTHON_RE = re.compile(
+    r"(?:[A-Za-z]:)?(?:[^\"'\s]*?[/\\])?(?:\.agora[/\\]worktrees[/\\][^/\\\"'\s]+[/\\])?\.venv[/\\](?:Scripts|bin)[/\\]python[\d.]*(?:\.exe)?",
+    re.IGNORECASE,
+)
+_WORKTREE_PREFIX_RE = re.compile(
+    r"(?:[A-Za-z]:)?[^\"'\s]*?[/\\]\.agora[/\\]worktrees[/\\][^/\\\"'\s]+",
+    re.IGNORECASE,
+)
+
+
+def normalize_command(spec):
+    """將驗證指令中的 worktree 與控制區 .venv Python 路徑換成固定佔位符，只保留實際驗證參數。"""
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        text = _VENV_PYTHON_RE.sub("<venv-python>", spec)
+        return _WORKTREE_PREFIX_RE.sub("<worktree>", text)
+    if isinstance(spec, list):
+        return [normalize_command(item) for item in spec]
+    if isinstance(spec, dict):
+        return {k: normalize_command(v) for k, v in spec.items()}
+    return spec
+
+
+def command_key(spec) -> Optional[str]:
+    if spec is None:
+        return None
+    normalized = normalize_command(spec)
+    try:
+        return json.dumps(normalized, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(normalized)
+
+
+def _history_path(directory, control_root_key, kind, cmd_key=None):
+    key = hashlib.sha256(json.dumps([control_root_key, kind, cmd_key]).encode()).hexdigest()
     return directory / f"history-{key}.json"
 
 
@@ -319,6 +353,7 @@ def matching_verifications(control_root, thread, *, request_abort=False):
     if not directory.is_dir():
         return []
     thread_key = _path_key(thread)
+    ctrl_key = _path_key(control_root)
     matches = []
     with _queue_lock(directory):
         slots, waiters = _reap_locked(directory)
@@ -331,7 +366,10 @@ def matching_verifications(control_root, thread, *, request_abort=False):
             if "started_ts" in entry:
                 entry["elapsed_seconds"] = max(0.0, time.time() - entry["started_ts"])
                 if not request_abort:
-                    history = _read_entry(_history_path(directory, entry["workspace"], entry["kind"])) or {}
+                    entry_ctrl = entry.get("control_root") or ctrl_key
+                    history = _read_entry(
+                        _history_path(directory, entry_ctrl, entry["kind"], entry.get("command_key"))
+                    ) or {}
                     durations = history.get("success_seconds") or []
                     if durations:
                         median = statistics.median(durations)
@@ -391,11 +429,13 @@ class Verification:
     """One full check or baseline batch, with a timeout budget shared by its commands."""
 
     def __init__(self, control_root, workspace, kind, timeout_seconds, *, thread=None, dispatch_id=None,
-                 batch_id=None, priority="normal"):
+                 batch_id=None, priority="normal", command=None):
         self.control_root = control_root
         self.timeout_seconds = timeout_seconds
         self.priority = normalize_priority(priority)
-        self.identity = {"batch_id": batch_id or uuid.uuid4().hex, "workspace": _path_key(workspace), "kind": kind,
+        self.identity = {"batch_id": batch_id or uuid.uuid4().hex, "control_root": _path_key(control_root),
+                         "workspace": _path_key(workspace), "kind": kind,
+                         "command_key": command_key(command),
                          "thread": _path_key(thread) if thread else None, "dispatch_id": dispatch_id,
                          "priority": self.priority}
         self.status = None
@@ -451,7 +491,8 @@ class Verification:
             entry.pop("abort_check", None)
             _write_entry(self.slot_path, {**entry, "finished": True})
             if self.status == "passed":
-                path = _history_path(directory, self.identity["workspace"], self.identity["kind"])
+                ctrl_key = self.identity.get("control_root") or _path_key(self.control_root)
+                path = _history_path(directory, ctrl_key, self.identity["kind"], self.identity.get("command_key"))
                 history = _read_entry(path) or {}
                 durations = (history.get("success_seconds") or [])[-4:]
                 _write_entry(path, {"success_seconds": [*durations, self.run_seconds]})

@@ -637,7 +637,7 @@ def project_environment(env):
     """Keep the project runtime environment and withhold controller state from project code."""
     controller_keys = (RECORD_ENV, parties.LOCKED_ENV, MANIFEST_ENV, CONTROL_ENV, DISPATCH_ENV,
                        jobs.JOB_ENV, INTEGRATION_CHECK_ENV, checkqueue.INTEGRATION_CONTEXT_ENV,
-                       quota.PROBE_ENV, parties.NESTED_ENV, "AGORA_INTERNAL_CHECK_TOKEN")
+                       quota.PROBE_ENV, parties.NESTED_ENV)
     return {key: value for key, value in env.items() if key not in controller_keys}
 
 
