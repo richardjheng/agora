@@ -52,6 +52,7 @@ SANDBOX_PARTIES = ("codex",)
 CHECK_FRAMEWORK_OUTPUTS = ("unittest", "pytest")
 CHECK_FRAMEWORK_TARGET_FORMATS = ("path", "module")
 DEFAULT_CHECK_TIMEOUT_SECONDS = 7200
+DEFAULT_PREVENT_SLEEP_DURING_CHECK = True
 DEFAULT_DEPENDENCY_CACHE_HOURS = 24
 DEFAULT_SLOW_THRESHOLDS = {
     "multiplier": 1.5,
@@ -413,6 +414,14 @@ def check_concurrency(root: Path, data: Optional[dict] = None) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         return 1
     return raw
+
+
+def prevent_sleep_during_check(root: Path, data: Optional[dict] = None) -> bool:
+    """Only an explicit JSON false disables Windows idle sleep prevention."""
+    value = (load(root) if data is None else data).get(
+        "prevent_sleep_during_check", DEFAULT_PREVENT_SLEEP_DURING_CHECK
+    )
+    return value is not False
 
 
 def dependency_cache_hours(root: Path, data: Optional[dict] = None) -> float:
