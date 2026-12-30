@@ -6995,12 +6995,13 @@ def _main(argv):
     ap.add_argument("--json", action="store_true")
     ap.set_defaults(func=cmd_approval)
 
-    from agoralib import node
+    from agoralib import node, nodes
 
     node.register_cli(sub)
+    nodes.register_cli(sub)
     args = parser.parse_args(argv)
-    if args.command == "node":
-        node.run_cli(args)
+    if args.command in ("node", "nodes"):
+        (node if args.command == "node" else nodes).run_cli(args)
         if sys.stdout is not None:
             sys.stdout.flush()
         return
