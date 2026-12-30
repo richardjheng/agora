@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -484,6 +485,33 @@ class _WindowsCheckJob:
 
     def close(self):
         self.kernel.CloseHandle(self.handle)
+
+
+def _set_thread_execution_state(flags):
+    import ctypes
+    from ctypes import wintypes
+
+    set_state = ctypes.WinDLL("kernel32").SetThreadExecutionState
+    set_state.argtypes = (wintypes.DWORD,)
+    set_state.restype = wintypes.DWORD
+    return set_state(flags)
+
+
+@contextmanager
+def prevent_idle_sleep(enabled):
+    """Keep Windows awake on this thread for the duration of a verification command."""
+    if sys.platform != "win32" or not enabled:
+        yield
+        return
+    continuous = 0x80000000  # ES_CONTINUOUS
+    previous = _set_thread_execution_state(continuous | 0x1)  # ES_SYSTEM_REQUIRED
+    if not previous:
+        print("警告：無法啟用驗證期間防自動睡眠", file=sys.stderr)
+    try:
+        yield
+    finally:
+        if previous and not _set_thread_execution_state(previous | continuous):
+            print("警告：無法還原驗證前的電源執行狀態", file=sys.stderr)
 
 
 def run_verification_command(command, *, interrupted, **kwargs):

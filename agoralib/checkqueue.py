@@ -476,7 +476,8 @@ class Verification:
     def run(self, command, **kwargs):
         if self.interrupted():
             return subprocess.CompletedProcess(command, 1, "", "")
-        return jobs.run_verification_command(command, interrupted=self.interrupted, **kwargs)
+        with jobs.prevent_idle_sleep(config.prevent_sleep_during_check(self.control_root)):
+            return jobs.run_verification_command(command, interrupted=self.interrupted, **kwargs)
 
     def finish(self, *, passed=False):
         """Close the abort window once the process tree has exited."""

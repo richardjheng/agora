@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, mock_open, patch
 
-from agoralib import checkqueue, cli, config, trust, worktree
+from agoralib import checkqueue, cli, config, jobs, trust, worktree
 
 try:
     from ._tempdir import ResilientTemporaryDirectory
@@ -88,6 +88,51 @@ class TestCheckConcurrencyConfig(unittest.TestCase):
                 with self.subTest(value=invalid):
                     config.save(root, {"check_concurrency": invalid})
                     self.assertEqual(config.check_concurrency(root), 1)
+
+
+class TestVerificationIdleSleep(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.verification = checkqueue.Verification(self.root, self.root, "check", 60)
+        self.verification.interrupted = Mock(return_value=False)
+        power = patch.object(jobs, "_set_thread_execution_state", return_value=0x80000000)
+        self.set_state = power.start()
+        self.addCleanup(power.stop)
+
+    def test_default_requests_awake_state_only_while_command_runs(self):
+        result = object()
+
+        def run(command, *, interrupted, **kwargs):
+            self.assertEqual(self.set_state.call_args_list, [call(0x80000001)])
+            self.assertEqual(command, ["check"])
+            self.assertIs(interrupted, self.verification.interrupted)
+            self.assertEqual(kwargs, {"capture_output": True})
+            return result
+
+        with patch.object(sys, "platform", "win32"), patch.object(jobs, "run_verification_command", run):
+            self.assertIs(self.verification.run(["check"], capture_output=True), result)
+        self.assertEqual(self.set_state.call_args_list, [call(0x80000001), call(0x80000000)])
+
+    def test_exception_restores_preexisting_state(self):
+        self.set_state.return_value = 0x80000002
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(jobs, "run_verification_command", side_effect=RuntimeError("command failed")):
+            with self.assertRaisesRegex(RuntimeError, "command failed"):
+                self.verification.run(["check"])
+        self.assertEqual(self.set_state.call_args_list, [call(0x80000001), call(0x80000002)])
+
+    def test_explicit_false_skips_power_api_on_windows(self):
+        config.save(self.root, {"prevent_sleep_during_check": False})
+        with patch.object(sys, "platform", "win32"), patch.object(jobs, "run_verification_command") as run:
+            self.assertIs(self.verification.run(["check"]), run.return_value)
+        self.set_state.assert_not_called()
+
+    def test_non_windows_skips_power_api(self):
+        with patch.object(sys, "platform", "linux"), patch.object(jobs, "run_verification_command") as run:
+            self.assertIs(self.verification.run(["check"]), run.return_value)
+        self.set_state.assert_not_called()
 
 
 class TestQueueLock(unittest.TestCase):
