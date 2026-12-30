@@ -16,6 +16,11 @@ from unittest.mock import patch
 from agoralib import baseline, checkqueue, checksummary, cli, completions, config, consent, merge, report, trust, worktree
 
 try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
+try:
     from . import test_worktree as fixtures
     from . import waiting
 except ImportError:
@@ -346,7 +351,7 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
                      worktree.DISPATCH_ENV, worktree.MANIFEST_ENV, cli.LOCKED_ENV,
                      cli.NESTED_ENV, cli.failure_baseline.RECORD_ENV, cli.jobs.JOB_ENV):
             os.environ.pop(name, None)
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = ResilientTemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self._trust_tmp = tempfile.TemporaryDirectory()

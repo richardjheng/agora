@@ -12,6 +12,11 @@ from unittest.mock import patch
 
 from agoralib import cli, config, quota_hook, worktree
 
+try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
 
 def _init_git(root: Path):
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -46,7 +51,7 @@ class TestUnifiedRootResolution(unittest.TestCase):
             self.assertEqual(hook_root, proj)
 
     def test_agora_above_git_root_resolves_same_root_for_cli_and_hook(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             outer = Path(tmp).resolve() / "outer"
             repo = outer / "repo"
             src = repo / "src"
@@ -65,7 +70,7 @@ class TestUnifiedRootResolution(unittest.TestCase):
             self.assertEqual(hook_root, outer)
 
     def test_auto_search_keeps_dispatch_worktree_without_env(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             proj = Path(tmp).resolve() / "proj"
             wt = proj / ".agora" / "worktrees" / "task1"
             nested = wt / "src" / "pkg"
@@ -78,7 +83,7 @@ class TestUnifiedRootResolution(unittest.TestCase):
                         self.assertEqual(cli.resolve_workspace(None), wt)
 
     def test_auto_search_excludes_global_home_agora_but_explicit_allows_it(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with ResilientTemporaryDirectory() as tmp:
             fake_home = Path(tmp).resolve() / "home"
             (fake_home / ".agora").mkdir(parents=True)
             uninit_git = fake_home / "projects" / "app"

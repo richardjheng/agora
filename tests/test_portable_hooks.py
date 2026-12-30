@@ -17,6 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agoralib import cli, config, parties, quota, trust  # noqa: E402
 
+try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
 
 def _git(root: Path, *args: str) -> str:
     return subprocess.run(
@@ -257,7 +262,7 @@ class TestPortableHooks(unittest.TestCase):
 
     def test_install_warns_when_modifying_git_tracked_hooks_and_silent_when_unchanged(self):
         """install 修改受 git 追蹤的檔案時輸出明確警告；已是新格式不改檔時不輸出修改警告"""
-        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home_tmp:
+        with ResilientTemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home_tmp:
             root = _make_repo(tmp)
             home = Path(home_tmp)
             ws = cli.Workspace(root)

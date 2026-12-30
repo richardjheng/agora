@@ -101,6 +101,20 @@ class DocEditAndConfirmationTests(unittest.TestCase):
         self.assertNotIn("Agora-Doc-Edited-By:", body)
         self.assertNotIn("Agora-Doc-Confirmed:", body)
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows file sharing")
+    def test_dispatch_fixture_cleans_up_after_venv_cache_file_is_unlocked(self):
+        meta = self.task("locked_cache")
+        cache = Path(meta["worktree"]) / ".venv" / "Lib" / "site-packages" / "__pycache__"
+        cache.mkdir(parents=True)
+        bytecode = cache / "fixture.pyc"
+        bytecode.write_bytes(b"test cache")
+
+        with bytecode.open("rb") as held_file, patch("time.sleep", side_effect=lambda delay: held_file.close()) as sleep:
+            self.tmp.cleanup()
+
+        sleep.assert_called()
+        self.assertFalse(self.root.exists())
+
     def test_edited_without_doc_edited_by_is_rejected(self):
         meta = self._setup_dispatch("missing_author")
         self._edit_commit_message(meta)

@@ -14,6 +14,11 @@ from unittest.mock import patch
 
 from agoralib import cli, config, consent, ghapp, handoff, quota_hook, report, shares, trust, worktree
 
+try:
+    from ._tempdir import ResilientTemporaryDirectory
+except ImportError:
+    from _tempdir import ResilientTemporaryDirectory
+
 NAME = "sample/private-handoff"
 ORIGIN = "sample/main-project"
 TOKEN = "fake-handoff-token"
@@ -60,7 +65,7 @@ class HandoffAppTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("git"), "Git required for offline handoff tests")
 class HandoffTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="agora-handoff-test-")
+        self.temp = ResilientTemporaryDirectory(prefix="agora-handoff-test-")
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name).resolve()
         self.home = self.base / "home"
@@ -438,7 +443,7 @@ class HandoffTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("git"), "Git required for offline A7 handoff tests")
 class HandoffAutoPushTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="agora-a7-test-")
+        self.temp = ResilientTemporaryDirectory(prefix="agora-a7-test-")
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name).resolve()
         self.home = self.base / "home"
