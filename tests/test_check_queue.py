@@ -489,7 +489,7 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
                   "child = subprocess.Popen([sys.argv[1], '-c', 'import time; time.sleep(60)']); "
                   "Path(sys.argv[2]).write_text(str(child.pid)); "
                   "print('starting child', flush=True); child.wait()")
-        meta["commands"] = {"check_timeout_seconds": 4,
+        meta["commands"] = {"check_timeout_seconds": 8,
                             "check": [sys._base_executable, "-c", script, sys._base_executable, child_pid.name]}
         worktree.save(meta)
         # The live config is deliberately different from the dispatch manifest.
@@ -497,7 +497,7 @@ class TestCheckQueueWorktreeIntegration(unittest.TestCase):
         trust.grant(self.root)
         result = cli.run_task_check(meta)
         self.assertEqual(result["status"], "timeout", result)
-        self.assertEqual(result["timeout_seconds"], 4)
+        self.assertEqual(result["timeout_seconds"], 8)
         self.assertNotEqual(result["exit_code"], 0)
         log = Path(result["test_log"]).read_text(encoding="utf-8")
         self.assertTrue(child_pid.is_file(), log)

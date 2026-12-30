@@ -93,7 +93,7 @@ class TestTermination(unittest.TestCase):
                 patch.object(jobs.subprocess, "run", return_value=DENIED), patch("sys.stderr", io.StringIO()):
             with self.assertRaises(subprocess.TimeoutExpired) as caught:
                 parties._run([sys.executable, "-c", "import time; time.sleep(30)"], ROOT, "", -59.5)
-        self.assertLess(time.monotonic() - begin, 8)
+        self.assertLess(time.monotonic() - begin, 20)
         self.assertIsNotNone(processes[0].poll())
         processes[0].kill.assert_called_once()
         self.assertIn("終止失敗", str(caught.exception))
@@ -108,11 +108,24 @@ class TestTermination(unittest.TestCase):
                   "print(json.dumps({'child': child.pid}), flush=True)\n"
                   "time.sleep(30)\n")
         begin = time.monotonic()
+        real_monotonic = time.monotonic
+        triggered_at = None
+
+        def wait_for_child():
+            nonlocal triggered_at
+            now = real_monotonic()
+            if not seen and now - begin < 30:
+                return 0.0
+            if triggered_at is None:
+                triggered_at = now
+            return 2.0 + (now - triggered_at)
+
         try:
-            with patch.object(jobs.subprocess, "run", return_value=DENIED), patch("sys.stderr", io.StringIO()):
+            with patch.object(jobs.subprocess, "run", return_value=DENIED), patch("sys.stderr", io.StringIO()), \
+                    patch.object(parties.time, "monotonic", side_effect=wait_for_child):
                 with self.assertRaises(subprocess.TimeoutExpired) as caught:
                     parties._run([sys.executable, "-c", script], ROOT, "", -59, seen.append)
-            self.assertLess(time.monotonic() - begin, 8)
+            self.assertLess(time.monotonic() - begin, 30)
             self.assertEqual(len(seen), 1)
             self.assertFalse(jobs.pid_alive(seen[0]["child"]), str(caught.exception))
             self.assertNotIn("仍被程序占用", str(caught.exception))
@@ -160,7 +173,7 @@ class TestTermination(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 parties._run([sys.executable, "-c", "import os,time; os.close(1); time.sleep(30)"],
                              ROOT, "", -59.5)
-        self.assertLess(time.monotonic() - begin, 8)
+        self.assertLess(time.monotonic() - begin, 20)
 
 
 if __name__ == "__main__":

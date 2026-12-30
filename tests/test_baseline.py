@@ -6,6 +6,8 @@ import io
 import json
 import os
 import sys
+import tempfile
+import time
 import unittest
 import venv
 from pathlib import Path
@@ -201,19 +203,35 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(interrupted["commit_status"], "committed")
 
     def test_baseline_timeout_preserves_output_and_makes_comparison_unknown(self):
-        meta = self.prepare(
-            "from pathlib import Path\nimport time, unittest\n"
-            "class T(unittest.TestCase):\n"
-            "    def test_old(self):\n"
-            "        if Path.cwd().name.startswith('base-'):\n"
-            "            print('base rerun started', flush=True)\n"
-            "            time.sleep(60)\n"
-            "        self.fail('baseline failure')\n"
-        )
-        initial = self.check(meta)
-        self.assertEqual(initial["status"], "failed", initial)
-        meta["commands"]["check_timeout_seconds"] = 2
-        comparison = baseline.compare(meta, initial)
+        with tempfile.TemporaryDirectory() as flag_dir:
+            started = Path(flag_dir) / "base_rerun_started.flag"
+            meta = self.prepare(
+                "from pathlib import Path\nimport time, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_old(self):\n"
+                "        if Path.cwd().name.startswith('base-'):\n"
+                "            print('base rerun started', flush=True)\n"
+                f"            Path({repr(str(started))}).write_text('started', encoding='utf-8')\n"
+                "            time.sleep(60)\n"
+                "        self.fail('baseline failure')\n"
+            )
+            initial = self.check(meta)
+            self.assertEqual(initial["status"], "failed", initial)
+            meta["commands"]["check_timeout_seconds"] = 2
+            original_interrupted = checkqueue.Verification._interrupted
+
+            def wait_for_rerun_output(verif_self, entry):
+                if verif_self.timeout_seconds and not started.exists():
+                    # Don't let git worktree add + Python startup exhaust the 2s limit before child output.
+                    if time.monotonic() - verif_self.run_start < 60:
+                        return False
+                elif verif_self.timeout_seconds and not getattr(verif_self, "_marker_seen", False):
+                    verif_self._marker_seen = True
+                    verif_self.run_start = time.monotonic() - max(0.0, verif_self.timeout_seconds - 0.2)
+                return original_interrupted(verif_self, entry)
+
+            with patch.object(checkqueue.Verification, "_interrupted", wait_for_rerun_output):
+                comparison = baseline.compare(meta, initial)
         self.assertEqual(comparison["classifications"], {"test_demo.T.test_old": "unknown"}, comparison)
         self.assertEqual(comparison["verification"]["status"], "timeout")
         self.assertFalse(baseline.eligible(comparison))

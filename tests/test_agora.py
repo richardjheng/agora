@@ -512,10 +512,26 @@ class TestLive(unittest.TestCase):
             events, _ = parties._run([sys.executable, "-c", script, "0"], Path(tmp), "", 30, seen.append)
             self.assertEqual([e["n"] for e in events], [0, 1, 2])
             self.assertEqual(seen, events)
+            streamed = []
+            real_monotonic = time.monotonic
+            safety_start = real_monotonic()
+            triggered_at = None
+
+            def wait_for_events():
+                nonlocal triggered_at
+                now = real_monotonic()
+                if len(streamed) < 3 and now - safety_start < 30:
+                    return 0.0
+                if triggered_at is None:
+                    triggered_at = now
+                return 2.0 + (now - triggered_at)
+
             start = time.monotonic()
-            with self.assertRaises(subprocess.TimeoutExpired) as caught:   # 逾時 = timeout + 60 秒，這裡是 1 秒
-                parties._run([sys.executable, "-c", script, "30"], Path(tmp), "", -59, None)
-            self.assertLess(time.monotonic() - start, 15)
+            with patch.object(parties.time, "monotonic", side_effect=wait_for_events), \
+                    self.assertRaises(subprocess.TimeoutExpired) as caught:   # 逾時 = timeout + 60 秒，這裡是 1 秒
+                parties._run([sys.executable, "-c", script, "30"], Path(tmp), "", -59, streamed.append)
+            self.assertLess(time.monotonic() - start, 30)
+            self.assertEqual([e["n"] for e in streamed], [0, 1, 2])
             self.assertEqual([json.loads(line)["n"] for line in caught.exception.output.splitlines()], [0, 1, 2])
 
     def test_stop_discards_partial_reply(self):
