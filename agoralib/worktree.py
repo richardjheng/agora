@@ -605,11 +605,11 @@ def validate(meta, *, claim_head=None):
         raise WorktreeError("Git worktree 根目錄不符")
     if git(target, "symbolic-ref", "--quiet", "--short", "HEAD") != meta["branch"]:
         raise WorktreeError("worktree branch 不符")
-    if git(target, "rev-parse", "--git-common-dir") != git(root, "rev-parse", "--git-common-dir"):
+    target_common = git(target, "rev-parse", "--git-common-dir")
+    root_common = git(root, "rev-parse", "--git-common-dir")
+    if target_common != root_common:
         # --git-common-dir may be relative in the main checkout.
-        def common(p):
-            return (p / git(p, "rev-parse", "--git-common-dir")).resolve()
-        if common(target) != common(root):
+        if (target / target_common).resolve() != (root / root_common).resolve():
             raise WorktreeError("worktree repository 不符")
     expected = claim_head or meta.get("commit_sha") or meta["base_sha"]
     if git(target, "rev-parse", "HEAD") != expected:
@@ -1244,8 +1244,7 @@ def rebuildable_directory(name: str) -> bool:
     return name in ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache") or name.endswith(".egg-info")
 
 
-def checked_paths(meta, *, claim_head=None):
-    target = validate(meta, claim_head=claim_head)
+def _checked_paths(target, meta):
     paths = set(filter(None, git(target, "diff", "--name-only", "--no-renames", "-z", meta["base_sha"]).split("\0")))
     staged = git(target, "diff", "--cached", "--name-only", "--no-renames", "-z", meta["base_sha"])
     paths.update(filter(None, staged.split("\0")))
@@ -1269,15 +1268,24 @@ def checked_paths(meta, *, claim_head=None):
     return sorted(paths)
 
 
-def task_tree(meta, *, claim_head=None):
+def checked_paths(meta, *, claim_head=None):
     target = validate(meta, claim_head=claim_head)
-    paths = checked_paths(meta, claim_head=claim_head)
+    return _checked_paths(target, meta)
+
+
+def _task_tree(target, base_sha, paths):
     with tempfile.TemporaryDirectory(prefix="agora-task-index-") as tmp:
         env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
-        snapshot._git(target, "read-tree", meta["base_sha"], env=env)
+        snapshot._git(target, "read-tree", base_sha, env=env)
         if paths:
             snapshot._git(target, "add", "-A", "--", *[f":(literal){p}" for p in paths], env=env)
         return snapshot._git(target, "write-tree", env=env)
+
+
+def task_tree(meta, *, claim_head=None):
+    target = validate(meta, claim_head=claim_head)
+    paths = _checked_paths(target, meta)
+    return _task_tree(target, meta["base_sha"], paths)
 
 
 def recover_commit(meta):
@@ -1512,7 +1520,7 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         invalidate_acceptance(meta)
         save(meta)
     restore_context_files(meta)
-    paths = checked_paths(meta)
+    paths = _checked_paths(target, meta)
     message = _read_commit_message(meta)
     meta.pop("doc_exemption", None)
     if doc_exempt:
@@ -1525,7 +1533,7 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
         )
     if not message:
         raise WorktreeError("缺少提交說明：請交代任務目的與測試範圍")
-    tree = task_tree(meta)
+    tree = _task_tree(target, meta["base_sha"], paths)
     commit_env = _commit_identity_env(meta, target, retry_command="finalize")
     previous_tree = meta.get("checked_tree")
     previous_comparison = meta.get("baseline_comparison")
@@ -1579,8 +1587,8 @@ def finalize(meta, run_check, can_commit=lambda: True, *, accept_preexisting=Fal
             raise WorktreeError("凍結指令或失敗 ID 集合改變，核准失效；請審查新結果後再次核准\n" + baseline.describe(meta))
     if not can_commit():
         raise WorktreeError("已要求停止，成果保留但不提交")
-    checked_paths(meta)
-    if task_tree(meta) != tree:
+    post_paths = checked_paths(meta)
+    if _task_tree(target, meta["base_sha"], post_paths) != tree:
         meta.pop("preexisting_approval", None)
         meta["commit_status"] = "check_failed"
         save(meta)

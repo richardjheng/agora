@@ -52,9 +52,12 @@ def _resolve_candidate(candidate: Path, lexical_roots: Tuple[str, ...],
     if not candidate.is_absolute():
         return None
     try:
+        # Check cheap lexical exclusions and file existence before calling realpath() syscalls.
         if (_under_any(os.path.abspath(candidate), lexical_roots)
-                or _in_exact_dirs(candidate.parent, exact_lexical, exact_resolved)
+                or os.path.normcase(os.path.abspath(candidate.parent)) in exact_lexical
                 or not candidate.is_file()):
+            return None
+        if _in_exact_dirs(candidate.parent, exact_lexical, exact_resolved):
             return None
         resolved = candidate.resolve(strict=True)
         if (_under_any(os.fspath(resolved), resolved_roots + lexical_roots)
@@ -90,11 +93,16 @@ def resolve_trusted_executable(name: str, excluded_roots: Tuple[Path, ...],
         exact_dirs = exact_excluded_dirs()
     lexical_roots, resolved_roots = _excluded_paths(excluded_roots)
     exact_lexical, exact_resolved = _excluded_paths(exact_dirs)
+    seen_dirs = set()
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         directory = Path(entry)
-        if (not directory.is_absolute()
-                or _under_any(os.path.abspath(directory), lexical_roots)
-                or _in_exact_dirs(directory, exact_lexical, exact_resolved)):
+        if not directory.is_absolute():
+            continue
+        lexical_dir = os.path.normcase(os.path.abspath(directory))
+        if lexical_dir in seen_dirs:
+            continue
+        seen_dirs.add(lexical_dir)
+        if _under_any(lexical_dir, lexical_roots) or lexical_dir in exact_lexical:
             continue
         for extension in extensions:
             resolved = _resolve_candidate(

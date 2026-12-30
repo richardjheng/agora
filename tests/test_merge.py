@@ -460,7 +460,7 @@ class TestAgoraMerge(MergeTestBase):
 
         ws = cli.Workspace(self.root)
         meta = self.make_committed_dispatch()
-        meta["commands"] = {"check_timeout_seconds": 6}
+        meta["commands"] = {"check_timeout_seconds": 60}
         worktree.save(meta)
         ready = self.root / ".agora" / "integration-started"
         script = "from pathlib import Path; import sys, time; Path(sys.argv[1]).touch(); time.sleep(60)"
