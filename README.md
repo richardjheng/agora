@@ -808,6 +808,26 @@ pip 使用 UTF-8，遇到暫時性錯誤最多重試三次。重試間隔預設�
   - 省略 `target_format` 時：`agora test` 會明確提示未宣告 `target_format` 並以非 0 結束，接手方的工作說明亦不提及 `agora test`（收尾完整驗證與既有失敗比對仍照常運作）。
 - **凍結與驗證**：`check_framework` 納入受保護與凍結設定（`GUARDED_KEYS`、`LOCKED_KEYS`）並進入基準比對的快取鍵與核准綁定。設定不合法時，`agora assign` 會在建立 worktree 前直接拒絕並說明錯誤；比對階段若遇到無效設定則標為無法比對並附上原因。
 
+## 節點登錄
+
+`agora nodes` 是派工端的使用者層登錄。設定、版本和 JSONL 變更紀錄預設存於 `~/.agora/nodes/`，可用 `AGORA_NODES_HOME` 覆寫。請把目錄留在本機的使用者資料區。SSH 金鑰資訊只記錄檔案路徑和主機金鑰指紋。
+
+```text
+agora nodes import-ssh office-pc --id office --name "Office PC" --platform windows --mode manual --network lan
+agora nodes list
+agora nodes show office
+agora nodes policy company --types ssh --networks lan
+agora nodes route company --node office
+agora nodes test office --path ssh
+agora nodes history
+```
+
+- LAN 和 Tailscale 路徑都使用一般 OpenSSH。匯入讀取使用者 SSH 設定中的直接連線別名，支援宣告式 `Host` 區塊。含 `Match`、`Include`、跳板、動態主機金鑰指令或憑證設定的別名會被拒絕。匯入會透過 `ssh -G` 解析設定，以 `ssh-keygen -F` 查詢既有主機紀錄，並以已知指紋嚴格探活。遇到未知主機請先手動連線並比對指紋。若主機金鑰已確認且探活仍發生其他失敗，可用 `--allow-unverified` 登錄為未驗證。
+- `add <id> --name <名稱> --platform <windows|macos|linux> --mode <resident|manual>` 可手動新增節點。用 `set <id> --allow <專案...> --deny <專案...>` 更新清單。專案 ID 區分大小寫，空的允許清單表示不限專案，禁止清單優先。用 `set <id> --enabled no` 或 `set <id> --path-enabled <路徑id> no` 停用節點或路徑。用 `remove <id>` 移除節點。
+- `add` 可重複傳入 `--path-json`，`set` 每次可用它新增或替換一條路徑，例如 `{"id":"relay","type":"relay-repo","priority":200}`。SSH 路徑再填 `network`、`host`、`user`、`port`、`identity_files` 和 `fingerprint`。指紋格式為 OpenSSH 的 `SHA256:…`。手動登錄的 SSH 路徑預設標記為未驗證。
+- `route` 只判斷指定節點，輸出設定版本、候選路徑及每條排除路徑的原因。候選依 `priority` 由小到大排列，同分依路徑 ID 排列。沒有合規路徑時以結束碼 1 回報拒絕。用 `policy <專案> --clear` 清除專案限制。中繼路徑可登錄並套用規則，實際傳輸屬於後續批次。
+- `test` 預設探活一次。若同節點有多條已啟用的 SSH 路徑，請用 `--path` 選擇一條。用 `--attempts 2` 或 `3` 可在逾時或連線被拒時僅重試同一路徑。診斷輸出 JSON，失敗時傳回非零結束碼並標明發生步驟。
+
 ## 本機驗證節點
 
 節點使用 `~/.agora/node/` 儲存任務紀錄、日誌、工作目錄與鎖。可用 `AGORA_NODE_HOME` 指定其他目錄。
