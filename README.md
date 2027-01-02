@@ -810,6 +810,39 @@ pip 使用 UTF-8，遇到暫時性錯誤最多重試三次。重試間隔預設�
   - 省略 `target_format` 時：`agora test` 會明確提示未宣告 `target_format` 並以非 0 結束，接手方的工作說明亦不提及 `agora test`（收尾完整驗證與既有失敗比對仍照常運作）。
 - **凍結與驗證**：`check_framework` 納入受保護與凍結設定（`GUARDED_KEYS`、`LOCKED_KEYS`）並進入基準比對的快取鍵與核准綁定。設定不合法時，`agora assign` 會在建立 worktree 前直接拒絕並說明錯誤；比對階段若遇到無效設定則標為無法比對並附上原因。
 
+## 遠端完整驗證
+
+在驗證發起端建立使用者設定檔 ~/.agora/remote-check.json，填入已驗證的 SSH 別名、Windows 測試機專用根目錄和測試機 Python 的絕對路徑。
+
+```json
+{
+  "host": "arl-h-anx7416",
+  "root": "C:/Users/Richard/agora-verify",
+  "python": "C:/path/to/python.exe"
+}
+```
+
+主工作區、分派和整合驗證的 worktree 都要有工具腳本，且發起端的 PATH 要能找到 Python、Git、SSH 和採用 SFTP 的 SCP。遠端完整驗證不需要主工作區的 .venv。本機局部測試與既有失敗重跑依 Agora 的分派環境選擇 Python。使用者設定檔缺少時，完整驗證也改用當前 Python 在本機跑 unittest，因此該 Python 要能執行測試。
+
+工具進入 base 後，可把 .agora/config.json 的完整驗證接到遠端入口，並執行 agora trust 重新信任設定。既有分派依其凍結的指令執行。
+
+```json
+{
+  "check": ["python", "tools/remote_check.py"],
+  "check_framework": {
+    "output": "unittest",
+    "rerun": ["tools/run_unittest.py", "{ids}"],
+    "target_format": "module"
+  }
+}
+```
+
+- 測試機要能使用 Windows OpenSSH、PowerShell、Git 和 Python venv，並能以 pip install -e . 準備套件。驗證使用同一個專用根目錄排隊。每次建立獨立 checkout 和 .venv，結束後清理該次目錄，保留最近 5 份執行日誌。測試的 Git 身分取自專用根目錄下的 test.gitconfig。
+- 測試機需要 Richard 保持互動登入，螢幕可以鎖定。SSH 端以 Richard 的帳號註冊一次性互動排程，由同目錄的 pythonw.exe 啟動驗證，無需系統管理員權限。Windows 會拒絕 SSH 網路登入權杖使用 WMI，互動工作排程可讓 detach 測試使用 WMI 備援。
+- 快照取目前的工作樹內容，含非忽略的未追蹤檔，排除 .venv、venv 和 .agora。快照只包含本次驗證的檔案版本。傳送前請確定這些內容可交給測試機。
+- 遠端已設定時，連線、傳送、啟動與環境錯誤以 125 回報。遠端測試的輸出串流回發起端，並傳回 unittest 結束碼。SSH 偵測到斷線時會發出取消指令。若遠端監督程序遭強制終止，Windows 會釋放節點鎖，排程啟動器在 30 秒收不到租約心跳後會終止 Job 內的驗證程序並解除註冊。每次結束後會刪除該次工作。下次取得鎖時會嘗試清理殘留工作與目錄，清理舊資料失敗會記錄警告，本次清理失敗會回報 125。排隊時間計入發起端的完整驗證逾時。
+- 這是 #49 D2b 完成前的過渡入口。正式派工啟用後，由主持方切換驗證設定。
+
 ## 節點登錄
 
 `agora nodes` 是派工端的使用者層登錄。設定、版本和 JSONL 變更紀錄預設存於 `~/.agora/nodes/`，可用 `AGORA_NODES_HOME` 覆寫。請把目錄留在本機的使用者資料區。SSH 金鑰資訊只記錄檔案路徑和主機金鑰指紋。
