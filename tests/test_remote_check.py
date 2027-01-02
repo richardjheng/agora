@@ -165,7 +165,7 @@ class FakeSSH:
 
 
 class TransportTests(unittest.TestCase):
-    def run_fake_ssh(self, code, *, startup_ok=True, scp_code=0):
+    def run_fake_ssh(self, code, *, startup_ok=True, scp_code=0, ids=()):
         resources = ExitStack()
         self.addCleanup(resources.close)
         ssh = FakeSSH(code, startup_ok=startup_ok)
@@ -178,7 +178,7 @@ class TransportTests(unittest.TestCase):
         ))
 
         def call():
-            return check.run_remote(CONFIG, Path("snapshot.bundle"), RUN_ID)
+            return check.run_remote(CONFIG, Path("snapshot.bundle"), RUN_ID, ids)
 
         return call, ssh, output, popen, scp
 
@@ -205,6 +205,13 @@ class TransportTests(unittest.TestCase):
         with self.assertRaisesRegex(check.CheckError, "startup failed"):
             call()
         scp.assert_not_called()
+
+    def test_targeted_run_sends_ids_and_bounds_upload_time(self):
+        ids = ("test_example", "test_other.Case.test_failure")
+        execute, ssh, _, _, scp = self.run_fake_ssh(65, ids=ids)
+        self.assertEqual(execute(), 1)
+        self.assertEqual(json.loads(ssh.input[0])["ids"], list(ids))
+        self.assertEqual(scp.call_args.kwargs["timeout"], check.TARGET_UPLOAD_SECONDS)
 
     def test_scp_failure_closes_ssh_without_signaling_upload(self):
         call, ssh, _, _, _ = self.run_fake_ssh(64, scp_code=1)
@@ -265,10 +272,16 @@ class EntryPointTests(unittest.TestCase):
         with patch.object(check, "create_bundle", return_value=Path("snapshot.bundle")), \
                 patch.object(check, "run_remote", side_effect=OSError("ssh unavailable")), \
                 patch.object(check.subprocess, "run") as run:
-            self.assertEqual(check.main(self.config), check.INFRA_FAILURE)
+            self.assertEqual(check.main(self.config, ids=("test_example",)), check.INFRA_FAILURE)
         run.assert_not_called()
         self.assertIn("ssh unavailable", self.stderr.getvalue())
         self.assertEqual(self.stdout.getvalue(), "")
+
+    def test_targeted_run_without_configuration_never_runs_locally(self):
+        with patch.object(check.subprocess, "run") as run:
+            self.assertEqual(check.main(self.config, ids=("test_example",)), check.INFRA_FAILURE)
+        run.assert_not_called()
+        self.assertIn("requires ~/.agora/remote-check.json", self.stderr.getvalue())
 
     def test_invalid_configuration_never_runs_local_tests(self):
         self.config.write_text("{}", encoding="utf-8")
@@ -296,7 +309,7 @@ class EntryPointTests(unittest.TestCase):
         root = Path(check.__file__).resolve().parents[1]
         result = subprocess.run(
             [sys.executable, str(root / "tools" / "run_unittest.py"),
-             "test_remote_check.LeaseTests.test_heartbeat_expiry"],
+             "--", "test_remote_check.LeaseTests.test_heartbeat_expiry"],
             cwd=root, capture_output=True, timeout=15, **check.NO_WINDOW,
         )
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
@@ -342,6 +355,32 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(len(logs), 5)
         self.assertTrue(logs[0].name.startswith("12-"))
         self.assertEqual(logs[-1].read_bytes(), UNITTEST_OUTPUT)
+
+    def test_targeted_run_records_ids_and_maps_interactive_login_failure(self):
+        ids = ["test_example.Case.test_failure"]
+
+        def worker(run, lease, log):
+            self.assertEqual(json.loads((run / "ids.json").read_text(encoding="utf-8")), ids)
+            raise check.CheckError(check.LOGIN_REQUIRED)
+
+        with patch.object(check, "ClientLease", return_value=self.lease), \
+                patch.object(check, "node_lock", return_value=nullcontext()) as lock, \
+                patch.object(check, "run_worker", side_effect=worker):
+            self.assertEqual(check.remote_main(dict(self.job, ids=ids)), check.INFRA_FAILURE)
+        lock.assert_called_once_with(self.root, self.lease, timeout=check.TARGET_LOCK_SECONDS)
+        self.assertIn(check.LOGIN_REQUIRED, self.stderr.getvalue())
+        self.assertEqual(list((self.root / "runs").iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows byte-range lock")
+    def test_targeted_run_reports_busy_node_as_infrastructure_failure(self):
+        import msvcrt
+
+        with patch.object(check, "ClientLease", return_value=self.lease), \
+                patch.object(msvcrt, "locking", side_effect=PermissionError(check.errno.EACCES, "busy")), \
+                patch.object(check.time, "monotonic", side_effect=(0, check.TARGET_LOCK_SECONDS)):
+            self.assertEqual(check.remote_main(dict(self.job, ids=["test_example"])), check.INFRA_FAILURE)
+        self.assertIn("test machine busy", self.stderr.getvalue())
+        self.assertFalse((self.root / "runs").exists())
 
     def write_readonly_pack(self, run, filename):
         pack = run / "checkout" / ".git" / "objects" / "pack" / filename
@@ -425,6 +464,67 @@ class SupervisorTests(unittest.TestCase):
             finally:
                 if owner.poll() is None:
                     owner.kill()
+
+
+class RemoteWorkerTests(unittest.TestCase):
+    def test_worker_runs_only_requested_modules_and_failure_ids(self):
+        ids = ["test_example", "test_other.Case.test_failure"]
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory) / "runs" / RUN_ID
+            run.mkdir(parents=True)
+            (run / "ids.json").write_text(json.dumps(ids), encoding="utf-8")
+            python = run / "checkout" / ".venv" / "Scripts" / "python.exe"
+            stdin = Mock(buffer=io.BytesIO(b"\x01"))
+            with patch.object(sys, "stdin", stdin), patch.object(check, "git"), \
+                    patch.object(check, "prepare_venv", return_value=python), \
+                    patch.object(check.subprocess, "run", return_value=Mock(returncode=1)) as command, \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(check.remote_worker(run), 65)
+            argv = command.call_args.args[0]
+            self.assertEqual(argv, [str(python), "tools/run_unittest.py", "--", *ids])
+            self.assertEqual(command.call_args.kwargs["cwd"], run / "checkout")
+
+    def test_venv_seed_is_reused_invalidated_and_isolated_from_each_checkout(self):
+        def create_venv(argv, **kwargs):
+            packages = Path(argv[-1]) / "Lib" / "site-packages"
+            packages.mkdir(parents=True)
+            if "--without-pip" not in argv:
+                (packages / "pip-fixture").write_text("bootstrap", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(check.subprocess, "run", side_effect=create_venv) as command, \
+                redirect_stdout(io.StringIO()) as stdout:
+            root = Path(directory)
+            for index, manifest in enumerate(("original", "original", "changed")):
+                run = root / "runs" / str(index)
+                checkout = run / "checkout"
+                checkout.mkdir(parents=True)
+                (checkout / "pyproject.toml").write_text(manifest, encoding="utf-8")
+                check.prepare_venv(run, checkout, {})
+                packages = checkout / ".venv" / "Lib" / "site-packages"
+                fixture = packages / "pip-fixture"
+                self.assertEqual(fixture.read_text(encoding="utf-8"), "bootstrap")
+                self.assertFalse((packages / "prior-editable.pth").exists())
+                fixture.write_text("mutated by test", encoding="utf-8")
+                (packages / "prior-editable.pth").touch()
+            self.assertEqual(command.call_count, 5)  # Three private venvs, two seeds.
+            self.assertEqual(len(list((root / "venv-seeds").iterdir())), 2)
+            self.assertEqual(stdout.getvalue().count("cache hit"), 1)
+
+    def test_failed_venv_creation_does_not_publish_a_seed(self):
+        def fail_after_creating_packages(argv, **kwargs):
+            (Path(argv[-1]) / "Lib" / "site-packages").mkdir(parents=True)
+            raise subprocess.CalledProcessError(1, argv)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "runs" / RUN_ID
+            checkout = run / "checkout"
+            checkout.mkdir(parents=True)
+            with patch.object(check.subprocess, "run", side_effect=fail_after_creating_packages):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    check.prepare_venv(run, checkout, {})
+            self.assertEqual(list((root / "venv-seeds").iterdir()), [])
 
 
 class ScheduledWorkerTests(unittest.TestCase):
