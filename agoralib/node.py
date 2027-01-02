@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
-from agoralib import jobs
+from agoralib import executables, jobs, quota, trust
 from agoralib.atomicfile import atomic_write_text
 
 
@@ -26,6 +26,11 @@ _TASK_FIELDS = {"id", "project", "sha", "checks", "submitted_at", "submitter", "
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
 _CLEANUP_STATES = {"passed", "failed", "environment_insufficient"}
+_GIT_REPO_ENV = {
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+}
+DEFAULT_TIMEOUT_SECONDS = 3600
 
 
 class TaskRejected(ValueError):
@@ -91,13 +96,24 @@ def _normalize(task):
     return dict(normalized, content_hash=hashlib.sha256(content).hexdigest())
 
 
-def _owner_alive(record):
+def pid_status(record):
+    """Return 'alive', 'dead', or 'unknown' for a recorded task executor.
+
+    When process creation time cannot be read (or was not recorded), return
+    'unknown' and never treat the process as alive.
+    """
     pid = record.get("pid")
-    if not jobs.pid_alive(pid):
-        return False
+    if not pid or not jobs.pid_alive(pid):
+        return "dead"
     created = jobs.pid_started(pid)
     recorded = record.get("pid_started")
-    return created is None or recorded is None or created == recorded
+    if created is None or recorded is None:
+        return "unknown"
+    return "alive" if created == recorded else "dead"
+
+
+def _owner_alive(record):
+    return pid_status(record) == "alive"
 
 
 @contextmanager
@@ -139,9 +155,13 @@ class ExecutionResult:
     status: str
     exit_code: int | None = None
     actual_sha: str | None = None
+    error: str | None = None
+    recovery: str | None = None
+    node_trust: dict | None = None
+    node_project: dict | None = None
 
     def __post_init__(self):
-        if self.status not in _CLEANUP_STATES | {"interrupted", "rejected"}:
+        if self.status not in _CLEANUP_STATES | {"interrupted", "rejected", "timeout"}:
             raise ValueError(f"invalid execution status: {self.status}")
         if self.actual_sha is not None and not _matches(_SHA, self.actual_sha):
             raise ValueError("actual_sha must be a full 40-character hexadecimal commit SHA")
@@ -153,7 +173,7 @@ Executor = Callable[[dict, Path, Path], ExecutionResult]
 class LocalExecutor:
     """Run node-configured argv lists in the workspace supplied by the worker."""
 
-    def __init__(self, checks):
+    def __init__(self, checks, *, timeout_seconds=None):
         if not isinstance(checks, dict):
             raise ValueError("node config checks must be an object")
         for name, argv in checks.items():
@@ -162,29 +182,173 @@ class LocalExecutor:
             ) or not argv[0].strip():
                 raise ValueError(f"node config check {name!r} must have an executable and argv strings")
         self.checks = checks
+        self.timeout_seconds = timeout_seconds
 
     def __call__(self, task, work_dir, log_path):
         with log_path.open("a", encoding="utf-8") as log:
             missing = [name for name in task["checks"] if name not in self.checks]
             if missing:
                 print("Unapproved checks: " + ", ".join(missing), file=log)
-                return ExecutionResult("rejected")
+                return ExecutionResult("rejected", error="Unapproved checks: " + ", ".join(missing))
+            deadline = time.monotonic() + self.timeout_seconds if self.timeout_seconds else None
             for name in task["checks"]:
                 print(f"Running check {name}", file=log, flush=True)
+                timed_out = False
+
+                def is_interrupted():
+                    nonlocal timed_out
+                    if deadline is not None and time.monotonic() >= deadline:
+                        timed_out = True
+                        return True
+                    return False
+
                 try:
                     result = jobs.run_verification_command(
                         self.checks[name], cwd=work_dir, stdin=subprocess.DEVNULL,
                         capture_output=True, text=True, encoding="utf-8", errors="replace",
-                        shell=False, interrupted=lambda: False,
+                        shell=False, interrupted=is_interrupted,
                     )
                 except OSError as exc:
                     print(f"Could not run {name}: {exc}", file=log)
-                    return ExecutionResult("environment_insufficient")
+                    return ExecutionResult("environment_insufficient", error=f"Could not run {name}: {exc}")
                 print(result.stdout, end="", file=log)
                 print(result.stderr, end="", file=log)
+                if timed_out:
+                    msg = f"Verification timed out after {self.timeout_seconds}s on check {name}"
+                    print(msg, file=log)
+                    return ExecutionResult(
+                        "timeout",
+                        error=f"驗證逾時（上限 {self.timeout_seconds} 秒，項目 {name}）",
+                        recovery="檢查節點日誌後可調整逾時設定並以新任務 ID 重新派工",
+                    )
                 if result.returncode:
                     return ExecutionResult("failed", result.returncode)
         return ExecutionResult("passed", 0)
+
+
+def _retry_readonly_remove(operation, path, exc_info):
+    import stat
+
+    error = exc_info[1]
+    if (os.name != "nt" or not isinstance(error, PermissionError)
+            or operation not in (os.unlink, os.rmdir)):
+        raise error
+    entry = os.lstat(path)
+    if (entry.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or entry.st_mode & stat.S_IWRITE):
+        raise error
+    os.chmod(path, stat.S_IWRITE)
+    operation(path)
+
+
+def _node_git(args, cwd):
+    git_exe = executables.git(cwd)
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV}
+    result = subprocess.run(
+        [git_exe, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, **quota.NO_WINDOW,
+    )
+    if result.returncode:
+        reason = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git {args[0]} exited with {result.returncode}: {reason}")
+    return result.stdout.decode("utf-8", errors="replace").strip()
+
+
+class SnapshotExecutor:
+    """Verify snapshot SHA, node-project.json, and agora trust before running checks."""
+
+    def __init__(self, node_store, checks, *, timeout_seconds=None, trust_store_path=None):
+        self.node_store = node_store
+        self.local = LocalExecutor(checks, timeout_seconds=timeout_seconds)
+        self.trust_store_path = trust_store_path
+
+    def __call__(self, task, work_dir, log_path):
+        bundle = self.node_store.bundle_path(task["id"])
+        with log_path.open("a", encoding="utf-8") as log:
+            if not bundle.is_file():
+                msg = f"SHA 不符：找不到快照 bundle 檔 ({bundle})"
+                print(msg, file=log)
+                return ExecutionResult("rejected", error=msg)
+            try:
+                _node_git(["init", "--quiet"], work_dir)
+                _node_git(["config", "--local", "core.autocrlf", "false"], work_dir)
+                _node_git(["config", "--local", "core.longpaths", "true"], work_dir)
+                ref = "refs/agora-node-dispatch/snapshot"
+                _node_git(["fetch", "--quiet", str(bundle), ref], work_dir)
+                _node_git(["switch", "--quiet", "--detach", "FETCH_HEAD"], work_dir)
+                actual_sha = _node_git(["rev-parse", "HEAD"], work_dir)
+            except (OSError, RuntimeError) as exc:
+                msg = f"SHA 不符：解開快照失敗（{exc}）"
+                print(msg, file=log)
+                return ExecutionResult("rejected", error=msg)
+
+            valid_sha = actual_sha if _matches(_SHA, actual_sha) else None
+            if actual_sha.lower() != task["sha"].lower():
+                msg = f"SHA 不符：預期 {task['sha']}，實際 {actual_sha}"
+                print(msg, file=log)
+                return ExecutionResult("rejected", actual_sha=valid_sha, error=msg)
+
+            proj_path = self.node_store.project_config_path(task["project"])
+            proj_data = _read(proj_path)
+            if not isinstance(proj_data, dict):
+                msg = f"node-project.json 不符：找不到或無法讀取專案設定 ({proj_path})"
+                print(msg, file=log)
+                return ExecutionResult(
+                    "rejected", actual_sha=valid_sha, error=msg,
+                    node_project={"valid": False, "reason": "missing_or_invalid"},
+                )
+            if proj_data.get("project") != task["project"]:
+                msg = (f"node-project.json 不符：專案名稱預期 {task['project']!r}，"
+                       f"實際 {proj_data.get('project')!r}")
+                print(msg, file=log)
+                return ExecutionResult(
+                    "rejected", actual_sha=valid_sha, error=msg,
+                    node_project={"valid": False, "reason": "project_mismatch"},
+                )
+            workspace_str = proj_data.get("workspace")
+            if not isinstance(workspace_str, str) or not workspace_str.strip():
+                msg = "node-project.json 不符：缺少 workspace 路徑"
+                print(msg, file=log)
+                return ExecutionResult(
+                    "rejected", actual_sha=valid_sha, error=msg,
+                    node_project={"valid": False, "reason": "missing_workspace"},
+                )
+            if isinstance(proj_data.get("repo_id"), dict):
+                actual_repo = trust.repo_identity(workspace_str)
+                if actual_repo is not None and trust._repo_identity_conflict(proj_data["repo_id"], actual_repo):
+                    msg = "node-project.json 不符：Git 倉庫身分 (repo_id) 與專案工作區不相符"
+                    print(msg, file=log)
+                    return ExecutionResult(
+                        "rejected", actual_sha=valid_sha, error=msg,
+                        node_project={"valid": False, "reason": "repo_id_mismatch"},
+                    )
+            node_project_info = {"valid": True, "project": task["project"], "workspace": workspace_str}
+
+            info = trust.inspect_workspace(workspace_str, store_path=self.trust_store_path)
+            if not info.get("trusted"):
+                msg = f"agora trust 不符（{info.get('reason')}）：{info.get('message')}"
+                print(msg, file=log)
+                return ExecutionResult(
+                    "rejected", actual_sha=valid_sha, error=msg,
+                    node_project=node_project_info,
+                    node_trust={
+                        "trusted": False,
+                        "reason": info.get("reason"),
+                        "fingerprint": info.get("fingerprint"),
+                    },
+                )
+            node_trust_info = {"trusted": True, "fingerprint": info.get("fingerprint")}
+
+        result = self.local(task, work_dir, log_path)
+        return ExecutionResult(
+            status=result.status,
+            exit_code=result.exit_code,
+            actual_sha=valid_sha,
+            error=result.error,
+            recovery=result.recovery,
+            node_trust=node_trust_info,
+            node_project=node_project_info,
+        )
 
 
 class Node:
@@ -197,6 +361,32 @@ class Node:
         self.logs = self.home / "logs"
         self.work = self.home / "work"
         self.locks = self.home / "locks"
+        self.bundles = self.home / "bundles"
+        self.projects = self.home / "projects"
+
+    def bundle_path(self, task_id):
+        return self.bundles / f"{_key(task_id)}.bundle"
+
+    def project_config_path(self, project):
+        if not _matches(_NAME, project):
+            raise TaskRejected("project must be a valid identifier")
+        return self.projects / project / "node-project.json"
+
+    def register_project(self, project, workspace):
+        """Write node-project.json for a trusted project workspace on this node."""
+        if not _matches(_NAME, project):
+            raise ValueError("project must be a valid identifier")
+        root = Path(workspace).expanduser().resolve()
+        info = {
+            "version": 1,
+            "project": project,
+            "workspace": str(root),
+            "repo_id": trust.repo_identity(root),
+        }
+        path = self.project_config_path(project)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, _json(info) + "\n", fsync=True)
+        return info
 
     def _write(self, record):
         atomic_write_text(self.tasks / f"{_key(record['task']['id'])}.json", _json(record) + "\n", fsync=True)
@@ -248,6 +438,23 @@ class Node:
             self._write(record)
             return record
 
+    def accept_snapshot(self, task, bundle_bytes):
+        """Persist snapshot bundle and accept the task atomically."""
+        normalized = _normalize(task)
+        task_id = normalized["id"]
+        with self._queue_lock():
+            previous = self.get_task(task_id)
+            if previous is not None:
+                if previous["task"] != normalized:
+                    raise TaskRejected(f"task {task_id!r} already exists with different content")
+                return previous
+            bundle = self.bundle_path(task_id)
+            bundle.parent.mkdir(parents=True, exist_ok=True)
+            tmp = bundle.with_suffix(".bundle.tmp")
+            tmp.write_bytes(bundle_bytes)
+            tmp.replace(bundle)
+        return self.accept(task)
+
     def acknowledge_result(self, task_id):
         """Mark a completed result collected after the caller has received it."""
         with self._queue_lock():
@@ -271,6 +478,14 @@ class Node:
     def _finish(self, record, result):
         record.update(status=result.status, exit_code=result.exit_code, actual_sha=result.actual_sha,
                       finished_at=_now().isoformat())
+        if result.error is not None:
+            record["error"] = result.error
+        if result.recovery is not None:
+            record["recovery"] = result.recovery
+        if result.node_trust is not None:
+            record["node_trust"] = result.node_trust
+        if result.node_project is not None:
+            record["node_project"] = result.node_project
         self._write(record)
 
     def _execute(self, record, executor):
@@ -302,7 +517,17 @@ class Node:
             self._recover()
             retention = self._retention()
             if executor is None:
-                executor = LocalExecutor(self._config().get("checks", {}))
+                cfg = self._config()
+                timeout_seconds = cfg.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+                local_exec = LocalExecutor(cfg.get("checks", {}), timeout_seconds=timeout_seconds)
+                snapshot_exec = SnapshotExecutor(self, cfg.get("checks", {}), timeout_seconds=timeout_seconds)
+
+                def _default_executor(task, work_dir, log_path):
+                    if self.bundle_path(task["id"]).exists():
+                        return snapshot_exec(task, work_dir, log_path)
+                    return local_exec(task, work_dir, log_path)
+
+                executor = _default_executor
             queued = [record for record in self.list_queue() if record["status"] == "queued"]
             next_cleanup = 0.0
             while True:
@@ -344,7 +569,7 @@ class Node:
             else:
                 if yes:
                     try:
-                        shutil.rmtree(work_dir)
+                        shutil.rmtree(work_dir, onerror=_retry_readonly_remove)
                     except OSError as exc:
                         action.update(action="retry", error=str(exc))
                     else:
@@ -371,15 +596,52 @@ def register_cli(subparsers):
     commands.add_parser("serve", help="執行節點佇列").add_argument("--once", action="store_true")
     commands.add_parser("queue", help="顯示節點佇列與狀態")
     commands.add_parser("prune", help="預覽或刪除可清理的工作目錄").add_argument("--yes", action="store_true")
+    commands.add_parser("status", help="查詢單筆任務狀態").add_argument("id")
+    fetch_p = commands.add_parser("fetch", help="取回單筆任務紀錄與日誌")
+    fetch_p.add_argument("id")
+    fetch_p.add_argument("--ack", action="store_true", help="標記結果已取回")
+    reg_p = commands.add_parser("register-project", help="在節點登記專案身分 (node-project.json)")
+    reg_p.add_argument("project")
+    reg_p.add_argument("--workspace", required=True)
+    accept_p = commands.add_parser("accept", help="從標準輸入受理任務與快照")
+    accept_p.add_argument("--stdin", action="store_true", required=True)
 
 
 def run_cli(args):
+    import base64
+
     node = Node()
     try:
         if args.node_action == "serve":
             node.serve(once=args.once)
         elif args.node_action == "queue":
             print(json.dumps(node.list_queue(), ensure_ascii=False, indent=2))
+        elif args.node_action == "accept":
+            payload = json.loads(sys.stdin.read())
+            task_data = payload["task"]
+            bundle_b64 = payload.get("bundle_b64")
+            if bundle_b64 is not None:
+                record = node.accept_snapshot(task_data, base64.b64decode(bundle_b64.encode("ascii")))
+            else:
+                record = node.accept(task_data)
+            print(json.dumps(record, ensure_ascii=False, indent=2))
+        elif args.node_action == "status":
+            record = node.get_task(args.id)
+            if record is None:
+                sys.exit(f"task {args.id!r} not found")
+            print(json.dumps(record, ensure_ascii=False, indent=2))
+        elif args.node_action == "fetch":
+            record = node.acknowledge_result(args.id) if args.ack else node.get_task(args.id)
+            if record is None:
+                sys.exit(f"task {args.id!r} not found")
+            log_text = ""
+            log_path = Path(record["log_path"])
+            if log_path.is_file():
+                log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            print(json.dumps({"record": record, "log": log_text}, ensure_ascii=False, indent=2))
+        elif args.node_action == "register-project":
+            info = node.register_project(args.project, args.workspace)
+            print(json.dumps(info, ensure_ascii=False, indent=2))
         else:
             actions = node.prune(yes=args.yes)
             print(json.dumps(actions, ensure_ascii=False, indent=2))

@@ -457,22 +457,39 @@ def _lookup(path):
     return {key: value for key, value in keys.items() if key not in revoked}, None
 
 
+def ssh_command(path, pinned_known_hosts, remote_argv, *, connect_timeout=CONNECT_TIMEOUT):
+    """Build a strict, non-interactive OpenSSH command for a validated ssh path."""
+    command = [
+        "ssh", "-F", "none", "-T",
+        "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        "-o", f"ConnectTimeout={connect_timeout}", "-o", "ConnectionAttempts=1",
+        "-o", "UpdateHostKeys=no", "-o", "GlobalKnownHostsFile=none",
+        "-o", f'UserKnownHostsFile="{Path(pinned_known_hosts).as_posix()}"',
+        "-o", "ClearAllForwardings=yes", "-o", "AddKeysToAgent=no",
+        "-l", path["user"], "-p", str(path["port"]),
+    ]
+    if "host_key_alias" in path:
+        command += ["-o", f"HostKeyAlias={path['host_key_alias']}"]
+    for identity in path["identity_files"]:
+        command += ["-i", str(Path(identity).expanduser())]
+    command += ["--", path["host"], *remote_argv]
+    return command
+
+
+def lookup_host_key(path):
+    """Return (key_tuple, None) or (None, diagnosis_dict) for an ssh path."""
+    path = _route_path(path)
+    keys, failure = _lookup(path)
+    if failure:
+        return None, failure
+    return keys[path["fingerprint"]], None
+
+
 def _probe(path, key, attempts):
     with tempfile.TemporaryDirectory() as directory:
         pinned = Path(directory) / "known_hosts"
         _write(pinned, f"{_host_key_name(path)} {key[0]} {key[1]}\n")
-        command = ["ssh", "-F", "none", "-T",
-                   "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                   "-o", f"ConnectTimeout={CONNECT_TIMEOUT}", "-o", "ConnectionAttempts=1",
-                   "-o", "UpdateHostKeys=no", "-o", "GlobalKnownHostsFile=none",
-                   "-o", f'UserKnownHostsFile="{pinned.as_posix()}"',
-                   "-o", "ClearAllForwardings=yes", "-o", "AddKeysToAgent=no",
-                   "-l", path["user"], "-p", str(path["port"])]
-        if "host_key_alias" in path:
-            command += ["-o", f"HostKeyAlias={path['host_key_alias']}"]
-        for identity in path["identity_files"]:
-            command += ["-i", str(Path(identity).expanduser())]
-        command += ["--", path["host"], "exit"]
+        command = ssh_command(path, pinned, ["exit"])
         for _ in range(attempts):
             try:
                 response = _run(command, timeout=CONNECT_TIMEOUT + 5)
@@ -588,6 +605,27 @@ def register_cli(subparsers):
     policy.add_argument("--types", nargs="*", choices=TYPES)
     policy.add_argument("--networks", nargs="*", choices=NETWORKS)
     policy.add_argument("--clear", action="store_true")
+    disp = commands.add_parser("dispatch", help="發布快照並派工至個人節點 (resident)")
+    disp.add_argument("id")
+    disp.add_argument("--project", required=True)
+    disp.add_argument("--checks", nargs="+", required=True)
+    disp.add_argument("--task-id")
+    disp.add_argument("--path")
+    disp.add_argument("--workspace")
+    disp.add_argument("--wait", action="store_true")
+    disp.add_argument("--wait-timeout", type=int, default=300)
+    tstatus = commands.add_parser("task-status", help="查詢派工任務在節點上的狀態")
+    tstatus.add_argument("id")
+    tstatus.add_argument("task_id")
+    tstatus.add_argument("--project")
+    tstatus.add_argument("--path")
+    tfetch = commands.add_parser("fetch", help="取回派工任務結果與輸出並核對 SHA")
+    tfetch.add_argument("id")
+    tfetch.add_argument("task_id")
+    tfetch.add_argument("--project")
+    tfetch.add_argument("--path")
+    tfetch.add_argument("--sha")
+    tfetch.add_argument("--no-ack", action="store_true")
 
 
 def _required(value, label):
@@ -657,6 +695,29 @@ def _dispatch(registry, args):
     if action == "import-ssh":
         value = dict(_node_values(args), id=args.id)
         return import_ssh(registry, args.alias, value, args.network, allow_unverified=args.allow_unverified)
+    if action in ("dispatch", "task-status", "fetch"):
+        from agoralib import dispatchnode
+
+        if action == "dispatch":
+            workspace = Path(args.workspace) if args.workspace else Path.cwd()
+            submitted = dispatchnode.submit_dispatch(
+                workspace, args.project, args.id, args.checks,
+                task_id=args.task_id, path_id=args.path, registry=registry,
+            )
+            if args.wait:
+                return dispatchnode.wait_and_fetch(
+                    args.id, submitted["task_id"], wait_timeout=args.wait_timeout,
+                    project=args.project, path_id=args.path, registry=registry,
+                )
+            return submitted
+        if action == "task-status":
+            return dispatchnode.query_status(
+                args.id, args.task_id, project=args.project, path_id=args.path, registry=registry,
+            )
+        return dispatchnode.fetch_result(
+            args.id, args.task_id, expected_sha=args.sha, ack=not args.no_ack,
+            project=args.project, path_id=args.path, registry=registry,
+        )
     state = registry.snapshot()
     if action == "list":
         return {"version": state["version"], "nodes": [state["nodes"][key] for key in sorted(state["nodes"])]}
@@ -672,8 +733,13 @@ def _dispatch(registry, args):
 def run_cli(args):
     try:
         result = _dispatch(Registry(), args)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from exc
     print(json.dumps({"version": result} if type(result) is int else result, ensure_ascii=False, indent=2))
-    if isinstance(result, dict) and (result.get("status") == "denied" or result.get("code", "ok") != "ok"):
-        raise SystemExit(1)
+    if isinstance(result, dict):
+        if result.get("status") in ("denied", "rejected", "timeout", "interrupted", "environment_insufficient"):
+            raise SystemExit(1)
+        if result.get("status") == "failed":
+            raise SystemExit(result.get("exit_code") or 1)
+        if result.get("code", "ok") != "ok":
+            raise SystemExit(1)

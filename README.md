@@ -877,6 +877,15 @@ agora nodes history
 - `add` 可重複傳入 `--path-json`，`set` 每次可用它新增或替換一條路徑，例如 `{"id":"relay","type":"relay-repo","priority":200}`。SSH 路徑再填 `network`、`host`、`user`、`port`、`identity_files` 和 `fingerprint`。指紋格式為 OpenSSH 的 `SHA256:…`。手動登錄的 SSH 路徑預設標記為未驗證。
 - `route` 只判斷指定節點，輸出設定版本、候選路徑及每條排除路徑的原因。候選依 `priority` 由小到大排列，同分依路徑 ID 排列。沒有合規路徑時以結束碼 1 回報拒絕。用 `policy <專案> --clear` 清除專案限制。中繼路徑可登錄並套用規則，實際傳輸屬於後續批次。
 - `test` 預設探活一次。若同節點有多條已啟用的 SSH 路徑，請用 `--path` 選擇一條。用 `--attempts 2` 或 `3` 可在逾時或連線被拒時僅重試同一路徑。診斷輸出 JSON，失敗時傳回非零結束碼並標明發生步驟。
+- **個人節點派工（D2b，僅支援 `mode: resident` 與 `ssh` 路徑）**：
+  ```text
+  agora nodes dispatch <節點id> --project <專案> --checks unit [--wait] [--wait-timeout 300]
+  agora nodes task-status <節點id> <任務id>
+  agora nodes fetch <節點id> <任務id> [--no-ack]
+  ```
+  - **驗證前發佈**：打包派工當下的工作樹快照（含未追蹤、非忽略檔，排除 `.venv`、`venv`、`.agora`）並計算 SHA，經 D2a 路由守門選出最高優先序的 `ssh` 路徑送出。路由拒絕或 SSH 連線失敗時明確報錯，不自動改派至其他節點或路徑。
+  - **斷線重送去重與派工紀錄**：派工紀錄存於 `~/.agora/node-dispatches/`（可用 `AGORA_NODE_DISPATCHES_HOME` 覆寫），記錄 D2a 設定版本號、路徑 ID、SHA 與節點回報的 `node-project.json`／`agora trust` 狀態（絕不記錄金鑰內容或權杖）。送出後若 SSH 回覆遺失，以同一任務 ID 與內容重送時會取回原受理紀錄，不重複執行。
+  - **取回核對與逾時**：`fetch` 取回 unittest 輸出與結束碼時會核對同一 SHA。遠端執行逾時（節點 `config.json` 的 `timeout_seconds`）會記錄為 `timeout` 並附恢復說明；等待逾時則回傳恢復查詢指令，保留遠端任務繼續執行。
 
 ## 本機驗證節點
 
@@ -896,8 +905,7 @@ agora nodes history
 - `agora node serve` 持續輪詢，`agora node serve --once` 處理啟動時已排隊的任務後退出。
 - `agora node queue` 依受理順序顯示狀態與結果。上次執行者已結束的任務會在重啟後標成 `interrupted`，工作目錄保留給維護者處理。
 - `agora node prune` 預覽可清理的工作目錄，`agora node prune --yes` 執行清理。常駐程式也會定期清理結案工作目錄，條件是結果已確認收取或已超過保留天數。讀取佇列或單筆紀錄是唯讀操作，結果收取端須另行確認。任務紀錄與日誌持續保留。
-
-D1 的本機執行器在各任務的工作目錄執行設定中的 argv。專案來源準備、實際 SHA 核對與派工端收取結果由後續工作接上。目前本機執行器的 `actual_sha` 為 `null`，可注入的執行器能回報實際驗證的 SHA。
+- `agora node register-project <專案> --workspace <路徑>` 在節點端建立 `projects/<專案>/node-project.json`（含 `repo_id`）。節點執行快照任務前，會依序核對 **SHA**、**`node-project.json`**（專案與 `repo_id`）及節點上該專案的 **`agora trust`** 狀態，任一項不符即拒絕並明確指出哪一項不符。執行中任務若讀不到程序建立時間，判定為未知（不判定為存活）並在重啟復原時標為 `interrupted`。
 
 ## 專案結構
 
@@ -905,6 +913,9 @@ D1 的本機執行器在各任務的工作目錄執行設定中的 argv。專案
 agora.py               進入點
 pyproject.toml         pip 套件設定（agora 指令）
 agoralib/cli.py        討論、分派、狀態、驗證
+agoralib/node.py       本機驗證節點佇列、中斷復原、快照與 trust 核對
+agoralib/nodes.py      派工端節點登錄、路由守門與 SSH 診斷
+agoralib/dispatchnode.py 個人節點驗證前發佈、SSH 派工、查狀態與取回
 agoralib/approval.py   A5 第一批：核准請求登錄、去敏感摘要、唯讀核對與單次消耗帳本
 agoralib/checksummary.py 收尾驗證失敗摘要抽取與顯示（僅供顯示，不參與基準比對）
 agoralib/targeted.py   隔離分派的局部相關測試（agora test）
