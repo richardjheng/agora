@@ -63,13 +63,29 @@ def _win_process(pid: int):
 
 
 def pid_started(pid: Optional[int]) -> Optional[float]:
-    """程序的建立時間（用來分辨 PID 被重複使用）；取不到時為 None（目前只支援 Windows 與 Linux）"""
+    """程序的建立時間（用來分辨 PID 被重複使用）；取不到時為 None"""
     if not pid:
         return None
     if sys.platform.startswith("win"):
         try:
             return _win_process(pid)[1]
         except (OSError, AttributeError):
+            return None
+    if sys.platform == "darwin":
+        try:
+            from datetime import timezone
+            out = subprocess.run(
+                ["/bin/ps", "-p", str(pid), "-o", "lstart="],
+                capture_output=True, text=True, timeout=5,
+                env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            )
+            if out.returncode:
+                return None
+            _, month, day, clock, year = out.stdout.split()
+            month_number = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split().index(month) + 1
+            hour, minute, second = map(int, clock.split(":"))
+            return datetime(int(year), month_number, int(day), hour, minute, second, tzinfo=timezone.utc).timestamp()
+        except (OSError, ValueError, subprocess.SubprocessError):
             return None
     try:
         return os.stat(f"/proc/{pid}").st_ctime
@@ -135,11 +151,10 @@ def pid_alive(pid: Optional[int], started: Optional[float] = None) -> bool:
     if started is not None:
         if created is not None:
             return abs(created - started) < 2
-        boot = _boot_time()
-        if boot is not None and started < boot - BOOT_TIME_TOLERANCE:
-            return False
         if win_no_created:
             return False
+        boot = _boot_time()
+        return boot is None or started + BOOT_TIME_TOLERANCE >= boot
     return True
 
 

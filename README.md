@@ -99,7 +99,7 @@ $A assign <id> --from human --from-summary --allow "src/**" [--yes]  # 用總結
 $A status <id> [--wait 540] [--json]                # 分派狀態與最新進度（見下方 exit code）
 $A changes <id> [--json]                            # 分派期間的變更（相對於分派當下的工作區快照）
 $A finalize <id> [--dispatch-id <分派ID>] [--priority urgent --priority-reason "急件理由"]  # 完整驗證，依提交政策提交或等待核准
-$A merge <id> [--dispatch-id <分派ID>] [--keep | --delete-branch] [--force-recheck] [--priority urgent --priority-reason "急件理由"]  # 使用者同意後合併並整合驗證
+$A merge <id> [--dispatch-id <分派ID>] [--keep | --delete-branch] [--force-recheck] [--priority urgent --priority-reason "急件理由"] [--background]  # 使用者同意後由背景 worker 合併並整合驗證（預設等待，--background 接手後即回 0）
 $A check-priority <id> [--dispatch-id <分派ID>] {normal|urgent} --priority-reason "<理由>"  # 主持方原地調整排隊中驗證與分派紀錄的優先序
 $A recall <id> [--wait [秒數]]                       # 請接手方停止；--wait 等到真的停止（預設最多 600 秒）
 $A recall <id> --abort-check [--wait [秒數]]         # 主持方要求中止該討論串的驗證（狀態為 check_aborted，成果保留）
@@ -277,7 +277,7 @@ manifest 保存兩份診斷結果、時間、log 及核准理由；commit 記錄
 1. **主要機制**：對話 AI 在發起分派或討論後，由自身主動掛載 `run_in_background agora watch`，由 CLI 自身的背景回呼或完成喚醒來觸發對話輸出。
 2. **保險機制**：若未能及時透過背景喚醒，則在使用者下一輪輸入或下一個工具調用（`UserPromptSubmit` / `PostToolUse` / `PreInvocation`）時，透過 hook 自動注入已結束任務的摘要，提醒 AI 主動回報。
 
-`watch` 與 hook 共用工作區的已回報紀錄，避免重複輸出。紀錄在輸出成功後更新，表示結果已交給呼叫端；對話 AI 仍須讀取結果並向使用者回報，這份紀錄不代表使用者已讀。
+`watch` 與 hook 共用工作區的已回報紀錄，避免重複輸出。紀錄在輸出成功後更新，表示結果已交給呼叫端；對話 AI 仍須讀取結果並向使用者回報，這份紀錄不代表使用者已讀。`agora watch`、`activity`、`status` 與 hook 補報同時追蹤進行中的 `merge` 背景 worker 與整合驗證（以作業 ID 去重，結束時只回報一次）。
 
 ## 總結與依總結分派
 
@@ -488,7 +488,11 @@ Agora 在建立訊息、背景 job 或派工 worktree 前立即回報 sandbox �
 - **由 Agora 代為 Commit，並以 `agora merge` 受控合併與清理**：
   - 接手方的書面界線：只改工作單範圍、不自行 commit/push/merge、不碰 `.env`、不做影響外部系統的動作。
   - 隔離分派的接手方在成果可交付時先寫好 `commit-message.md`（任務目的、測試範圍），再宣告完成。Agora 核對分派、branch、檔案範圍後執行完整的 `agora check`，附上真實結果後代為 commit。接手方非必要不手動跑完整驗證。非隔離分派由接手方在宣告完成前執行 `agora check`，若設定了建置指令也要執行 `agora build`。
-  - 分派與收尾不自動 push / merge；僅在使用者明確要求時，由主持方於主工作區執行 `agora merge <討論串> [--dispatch-id <ID>] [--keep | --delete-branch]`：檢查程序已停止、`commit_status=committed` 且分支 SHA 吻合、主工作區位於 `source_branch`、無未提交的已追蹤變更與進行中 Git 操作；以 `git merge --no-ff` 合併（衝突即 `merge --abort` 並回報，不清理）並在主工作區執行一次 `agora check` 整合驗證（失敗不回滾合併且不清理）；驗證通過後預設只移除 worktree、保留分支（`--keep` 兩者都保留、`--delete-branch` 才於移除 worktree 後以 `git branch -d` 刪分支），僅自動刪除可重建產物，遇未知檔阻擋、遇 Windows 鎖定（EPERM）記為待重試可重試，控制紀錄含 SHA 完整保留。
+  - 分派與收尾不自動 push / merge；僅在使用者明確要求時，由主持方於主工作區執行 `agora merge <討論串> [--dispatch-id <ID>] [--keep | --delete-branch] [--background]`：
+    - **背景 worker 執行模型**：呼叫端先做快速前置檢查（程序已停止、`commit_status=committed` 且分支 SHA 吻合、主工作區位於 `source_branch`、無未提交的已追蹤變更與進行中 Git 操作，以及依賴／pytest 預檢），把合併請求（作業 ID、分派 ID、目標分支與 SHA、來源 commit、優先序與選項）寫進 `merge_record.job` 後，透過 `agoralib.detach.launch` 啟動脫鉤背景 worker。worker 在呼叫 `agoralib.detach.accept()` 確認接手並重驗後，才取得鎖執行 `git merge --no-ff`（衝突即 `merge --abort` 並回報，不清理）、排隊執行一次 `agora check` 整合驗證、清理前重核目標分支與 Git 狀態、再清理 worktree／分支並寫回結果。
+    - **預設等待與 `--background`**：命令列預設等待 worker 結束並沿用既有結束碼與輸出；加上 `--background` 則在 worker 確認接手後印出作業 ID、PID 與查詢方式並立即回傳 `0`。兩種模式下，即使呼叫端在中途被終止，worker 仍會繼續跑完並寫回結果，由 `agora watch`／hook 補報（以作業 ID 去重，結束時只回報一次）。
+    - **啟動競態、中斷與恢復**：請求寫入後若超過 60 秒啟動寬限仍無存活 worker，即判定為 `interrupted`，遲到接手的 worker 會被拒絕且不動 Git。worker 存活判定一律比對 PID 與程序建立時間（讀不到建立時間或跨主機時判定為未知或已死，絕不判定為存活）；worker 中途中斷、逾時（`check_timeout`）或遭中止（`check_aborted`）時保留成果並寫入恢復指令 `agora merge "<討論串>" --dispatch-id <分派ID>`，不自動續跑。重跑恢復時會先比對 Git 與驗證紀錄：已合併則略過建立合併節點、只補跑未完成的驗證；已通過驗證則只補做清理。
+    - **清理前重核**：整合驗證結束後清理前，worker 會重新核對目標分支 SHA、HEAD 與驗證批次；若排隊或驗證期間目標分支被移動，不執行清理也不回報成功，保留成果並明確提示重跑。驗證通過後預設只移除 worktree、保留分支（`--keep` 兩者都保留、`--delete-branch` 才於移除 worktree 後以 `git branch -d` 刪分支），僅自動刪除可重建產物，遇未知檔阻擋、遇 Windows 鎖定（EPERM）記為待重試可重試，控制紀錄含 SHA 完整保留。
   - 合併前會依主工作區的驗證指令檢查環境：除了驗證指令與 pytest，也會透過 `git merge-tree --write-tree` 預覽合併後的 `requirements.txt`、`requirements-dev.txt`、`requirements-test.txt` 與 `pyproject.toml`（`[project].dependencies` 及 `dev`／`test`／`tests` extras），以整合檢查實際使用的 Python 離線執行 `pip --isolated install --dry-run --no-index --no-deps --report -` 預檢專案依賴。若缺少依賴或 pytest，先依提示準備環境再合併；純標準庫 unittest 專案可直接使用 Agora 的 Python。若無法預檢（例如沒有 pip、pip 版本低於 22.2、報告解析失敗、git 不支援 `merge-tree --write-tree` 或自訂 `check` 未直接指定 Python 直譯器），會印出「未預檢依賴：原因」並照常合併。
   - 重複執行 merge 時，若該分派的整合驗證仍在排隊或執行，指令會回報批次與 PID，以 exit code `2` 結束。用 `agora status <討論串>` 查看進度。驗證已失敗、已中止，或確認本機登記的程序已退出後，再執行 merge 會重跑驗證。驗證已通過時，預設沿用結果。
   - 其他主機留下的批次，或程序身分無法確認時，merge 也會以 exit code `2` 結束。主持方可用 `agora merge <討論串> --force-recheck` 登記新批次並重跑。若舊批次可能仍在本機執行，可先用 `agora recall <討論串> --abort-check` 中止它。被接手的舊程序若在之後返回，會忽略自己的結果並以 exit code `2` 結束。

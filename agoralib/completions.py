@@ -17,6 +17,7 @@ from agoralib import checkqueue, jobs
 from agoralib.atomicfile import atomic_write_text
 
 RELAY_ACTIVE = ("starting", "running", "waiting", "checking")
+MERGE_ACTIVE = ("starting", "running", "merging", "checking", "cleaning")
 TERMINAL = {"done", "failed", "stopped", "interrupted", "blocked", "needs_upgrade", "max_rounds",
             "check_aborted", "check_timeout"}
 
@@ -48,7 +49,9 @@ def event(thread, kind, record, topic=""):
     key = hashlib.sha256(json.dumps([thread.name, kind, identity], ensure_ascii=False).encode()).hexdigest()
     item = {"id": key, "thread": thread.name, "topic": topic, "type": kind,
             **{k: record.get(k) for k in ("dispatch_id", "job_id", "worker", "kind", "status", "branch",
-                                         "commit_sha", "commit_status", "error", "blocked_reason",
+                                         "target_branch", "commit_sha", "commit_status", "merge_sha",
+                                         "already_merged", "batch_id", "check_passed", "target_moved",
+                                         "error", "blocked_reason",
                                          "check_result", "check_failure_summary", "baseline_comparison",
                                          "baseline_classification", "report_draft",
                                          "finalize_id", "finalize_passed",
@@ -120,6 +123,73 @@ def snapshot(root):
             item = event(thread, kind, record, state.get("topic", ""))
             if item:
                 completed[item["id"]] = item
+        from agoralib import merge
+        seen_merge_dispatches = set()
+        for did, meta, _ in merge._thread_dispatches(thread, state):
+            if did in seen_merge_dispatches:
+                continue
+            seen_merge_dispatches.add(did)
+            merge_rec = meta.get("merge_record")
+            if not isinstance(merge_rec, dict) or not merge_rec:
+                continue
+            merge_job = merge_rec.get("job")
+            progress = merge_rec.get("check_in_progress")
+            if isinstance(merge_job, dict) and merge_job.get("job_id"):
+                mstatus = merge_job.get("status")
+                if mstatus in MERGE_ACTIVE:
+                    alive, reason_code = merge.merge_job_liveness_status(merge_job)
+                    if alive is True:
+                        active = True
+                        continue
+                    if alive is False:
+                        err = (
+                            "合併 worker 啟動寬限逾時（60 秒內未接手）"
+                            if reason_code == "start_timeout"
+                            else "合併背景 worker 程序已中斷（未完成）"
+                        )
+                        rec = merge.merge_completion_record(
+                            thread, meta, merge_job, status_override="interrupted", error_override=err,
+                        )
+                    else:
+                        same_host = (merge_job.get("host") or "").casefold() == merge.socket.gethostname().casefold()
+                        if not same_host:
+                            continue
+                        rec = merge.merge_completion_record(
+                            thread, meta, merge_job, status_override="interrupted",
+                            error_override="合併背景 worker 程序身分不明（無法確認建立時間）",
+                        )
+                elif mstatus in TERMINAL:
+                    rec = merge.merge_completion_record(thread, meta, merge_job)
+                else:
+                    continue
+                item = event(thread, "merge", rec, state.get("topic", ""))
+                if item:
+                    completed[item["id"]] = item
+            elif isinstance(progress, dict) and progress:
+                liveness = merge.integration_check_liveness(progress)
+                if liveness is True:
+                    active = True
+                    continue
+                if liveness is False:
+                    batch_id = progress.get("batch_id") or "unknown"
+                    rec = {
+                        "job_id": f"check-{batch_id}",
+                        "dispatch_id": did,
+                        "batch_id": batch_id,
+                        "status": "interrupted",
+                        "branch": meta.get("branch"),
+                        "target_branch": meta.get("source_branch"),
+                        "commit_sha": meta.get("commit_sha"),
+                        "merge_sha": merge_rec.get("merge_sha"),
+                        "error": "整合驗證程序已中斷（未完成）",
+                        "merge_record": merge_rec,
+                        "cleanup_record": meta.get("cleanup_record"),
+                        "recovery_command": merge._default_merge_recovery_command(thread, did),
+                        "check_priority": meta.get("check_priority") or merge_rec.get("check_priority"),
+                    }
+                    item = event(thread, "merge", rec, state.get("topic", ""))
+                    if item:
+                        completed[item["id"]] = item
     return list(completed.values()), active
 
 
@@ -187,6 +257,45 @@ def one_line(value):
 
 def describe(item):
     from agoralib import baseline, checksummary, handoff, merge
+    if item["type"] == "merge":
+        identity = item.get("dispatch_id") or item.get("job_id") or item["id"][:12]
+        status = item["status"]
+        merge_rec = item.get("merge_record") or {}
+        cleanup_rec = item.get("cleanup_record") or {}
+        cr = item.get("check_result") or merge_rec.get("check_result") or {}
+        branch = item.get("branch") or merge_rec.get("branch") or "無"
+        target_branch = item.get("target_branch") or merge_rec.get("source_branch") or "main"
+        merge_sha = item.get("merge_sha") or merge_rec.get("merge_sha") or ""
+        thread_arg = f'"{item["thread"]}" --dispatch-id {identity}'
+        recovery = item.get("recovery_command") or merge_rec.get("recovery_command") or f"agora merge {thread_arg}"
+        sha_part = f"（merge={merge_sha[:12]}）" if merge_sha else ""
+        if status == "done":
+            c_desc = merge.describe_cleanup(cleanup_rec) or cleanup_rec.get("status") or "完成"
+            status_display = "done（整合驗證通過）"
+            next_step = c_desc
+        elif status in ("check_aborted", "check_timeout"):
+            interrupted_label = checkqueue.interruption_summary(cr) or status
+            status_display = f"{status}：{interrupted_label}"
+            next_step = f"重新執行 {recovery}"
+        elif status == "interrupted":
+            status_display = "interrupted（合併作業已中斷）"
+            next_step = f"重新執行 {recovery}"
+        else:
+            status_display = status
+            next_step = f"重新執行 {recovery}"
+        details = f"branch={branch} → {target_branch}{sha_part}"
+        error = item.get("error")
+        report_draft = item.get("report_draft") if isinstance(item.get("report_draft"), dict) else None
+        draft_note = (
+            f"已起草問題回報 {report_draft['id']}：agora report show {report_draft['id']}"
+            if report_draft and report_draft.get("id") else ""
+        )
+        return one_line(
+            f"合併 {item['thread']} / {identity}｜{item.get('topic') or ''}｜{status_display}｜{details}"
+            + (f"｜{error}" if error else "")
+            + (f"｜{draft_note}" if draft_note else "")
+            + f"｜下一步：{next_step}"
+        )
     kind = "分派" if item["type"] == "relay" else "討論"
     identity = item.get("dispatch_id") or item.get("job_id") or item["id"][:12]
     status = item["status"]
