@@ -98,7 +98,7 @@ $A summarize <id> --by claude                       # 用新對話讀完整逐�
 $A assign <id> --from human --from-summary --allow "src/**" [--yes]  # 用總結的工作單分派；總結過期時要 --yes 確認
 $A status <id> [--wait 540] [--json]                # 分派狀態與最新進度（見下方 exit code）
 $A changes <id> [--json]                            # 分派期間的變更（相對於分派當下的工作區快照）
-$A finalize <id> [--dispatch-id <分派ID>] [--priority urgent --priority-reason "急件理由"]  # 完整驗證，依提交政策提交或等待核准
+$A finalize <id> [--dispatch-id <分派ID>] [--priority urgent --priority-reason "急件理由"] [--background]  # 背景完整驗證，預設等待結果
 $A merge <id> [--dispatch-id <分派ID>] [--keep | --delete-branch] [--force-recheck] [--priority urgent --priority-reason "急件理由"] [--background]  # 使用者同意後由背景 worker 合併並整合驗證（預設等待，--background 接手後即回 0）
 $A check-priority <id> [--dispatch-id <分派ID>] {normal|urgent} --priority-reason "<理由>"  # 主持方原地調整排隊中驗證與分派紀錄的優先序
 $A recall <id> [--wait [秒數]]                       # 請接手方停止；--wait 等到真的停止（預設最多 600 秒）
@@ -173,6 +173,12 @@ VSCode 面板分派狀態與終端皆會顯示獨立 branch、worktree 位置與
 不提供跳過驗證；範圍不符、新失敗或新停止要求都不提交，也不刪除或搬移成果。
 舊停止要求會在確認程序結束後解除並記入 manifest；執行中仍可用 `recall` 再次停止。
 已提交的分派再次 finalize 只回報既有 SHA。這是主持方的收尾指令，不加入接手方的指令白名單。
+
+手動 finalize 先預檢並記錄請求，再由背景 worker 重做預檢、驗證及依政策提交。預設等待並回傳原有結果；
+`--background` 在確認接手後印出作業 ID 及查詢方式，立即回傳 `0`。呼叫端中途退出時，worker 會繼續執行。
+可用 `agora status <討論串>` 或 `agora activity` 查看，`agora watch` 與 hook 共用回報紀錄，每個作業只回報一次。
+60 秒內未接手會標記中斷，遲到的 worker 會被拒絕。worker 中斷時保留成果，請手動重跑
+`agora finalize <討論串> --dispatch-id <分派ID>`；收尾會先核對既有 Git 與驗證紀錄。
 
 `.agora/config.json` 的 `commit_doc` 支援 `mode`（預設 `enforce`，亦可選 `warn` 或 `off`）、
 `lang`（預設 `zh`，也接受 `en`）、`docs_paths`、`behavior_doc_paths` 與 `extra_evidence`。

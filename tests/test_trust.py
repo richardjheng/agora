@@ -16,6 +16,11 @@ import venv
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__:
+    from .test_finalize_worker import use_fake_finalize_launcher
+else:
+    from test_finalize_worker import use_fake_finalize_launcher
+
 from agoralib import (
     checkqueue,
     cli,
@@ -622,7 +627,9 @@ class TestWorktreeControlRootTrust(unittest.TestCase):
                 cli.cmd_check(ws, argparse.Namespace(task="t-wt"))
             self.assertEqual(ok_task.exception.code, 0, out.getvalue())
 
-            cli.cmd_finalize(ws, argparse.Namespace(thread="t-wt", dispatch_id=meta["dispatch_id"]))
+            use_fake_finalize_launcher(cli.cmd_finalize)(
+                ws, argparse.Namespace(thread="t-wt", dispatch_id=meta["dispatch_id"])
+            )
 
         saved = json.loads(Path(meta["manifest"]).read_text(encoding="utf-8"))
         self.assertEqual(saved["commit_status"], "committed")

@@ -22,6 +22,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__:
+    from .test_finalize_worker import use_fake_finalize_launcher
+else:
+    from test_finalize_worker import use_fake_finalize_launcher
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agoralib import (  # noqa: E402
@@ -461,6 +466,7 @@ class TestDispatchDraftingAndNotificationsE1E2E3(unittest.TestCase):
         self.message(meta)
         return meta
 
+    @use_fake_finalize_launcher
     def test_e1_flaky_only_and_pending_baseline_classification(self):
         # Flaky test: fails on first run, passes on second run
         flaky_source = (
@@ -542,6 +548,7 @@ class TestDispatchDraftingAndNotificationsE1E2E3(unittest.TestCase):
         # Project test failure did NOT draft an Agora bug report
         self.assertEqual(report.list_drafts(self.root), [])
 
+    @use_fake_finalize_launcher
     def test_e2_finalize_success_emits_new_completion_report_for_watch_and_hook(self):
         # First check fails, second check (via finalize) passes!
         source = (
@@ -706,6 +713,7 @@ class TestDispatchDraftingAndNotificationsE1E2E3(unittest.TestCase):
             self.assertEqual(len(merge_live), 1)
             self.assertFalse(merge_live[0]["check_interrupted"])
 
+    @use_fake_finalize_launcher
     def test_check_framework_parse_crash_and_dispatch_report_draft_propagation(self):
         source = (
             "import unittest\n"

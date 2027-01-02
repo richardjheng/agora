@@ -11,6 +11,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__:
+    from .test_finalize_worker import use_fake_finalize_launcher
+else:
+    from test_finalize_worker import use_fake_finalize_launcher
+
 from agoralib import cli, completions, config, parties, shares, snapshot, targeted, trust, worktree
 try:
     from . import test_worktree as fixtures
@@ -485,6 +490,7 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(sum(1 for x in results if x.startswith("exit:")), 1)
         self.assertEqual(cli.load_state(self.thread)["relay"]["resume_count"], 1)
 
+    @use_fake_finalize_launcher
     def test_concurrent_resume_and_finalize_mutually_exclusive(self):
         # Direction 1: finalize running -> resume refused.
         ws, paused, meta = self.pause_initial()

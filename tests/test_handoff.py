@@ -16,8 +16,10 @@ from agoralib import cli, config, consent, ghapp, handoff, quota_hook, report, s
 
 try:
     from ._tempdir import ResilientTemporaryDirectory
+    from .test_finalize_worker import use_fake_finalize_launcher
 except ImportError:
     from _tempdir import ResilientTemporaryDirectory
+    from test_finalize_worker import use_fake_finalize_launcher
 
 NAME = "sample/private-handoff"
 ORIGIN = "sample/main-project"
@@ -604,6 +606,7 @@ class HandoffAutoPushTests(unittest.TestCase):
         cli.archive_relay(self.thread, relay)
         return meta
 
+    @use_fake_finalize_launcher
     def test_finalize_committed_pushes_idempotently_and_conflicts_without_force(self):
         self.configure_handoff(via_cli_authorize=True)
         meta = self.prepare_dispatch()
@@ -648,6 +651,7 @@ class HandoffAutoPushTests(unittest.TestCase):
         self.assertIn(f"{different} {expected_ref}", self.refs(self.remote))
         self.assertEqual(self.refs(self.origin), [f"{self.base_sha} refs/heads/main"])
 
+    @use_fake_finalize_launcher
     def test_accept_preexisting_and_uncommitted_not_pushed(self):
         self.configure_handoff()
         meta = self.prepare_dispatch(dispatch_id="preex1234567890")
@@ -688,6 +692,7 @@ class HandoffAutoPushTests(unittest.TestCase):
         self.assertEqual(saved_nochg["commit_status"], "no_changes")
         self.assertNotIn("handoff_push", saved_nochg)
 
+    @use_fake_finalize_launcher
     def test_skipped_expired_and_drift_pause(self):
         meta = self.prepare_dispatch(dispatch_id="skip1234567890")
         with patch.object(cli, "run_task_check", return_value={"exit_code": 0, "status": "ok"}), \
@@ -726,6 +731,7 @@ class HandoffAutoPushTests(unittest.TestCase):
         auth_records = json.loads((self.home / ".agora" / "handoff-auth.json").read_text(encoding="utf-8"))
         self.assertIn("paused", auth_records[os.path.normcase(str(self.root))])
 
+    @use_fake_finalize_launcher
     def test_push_failure_redacts_token_and_displays_status_and_hook(self):
         self.configure_handoff()
         meta = self.prepare_dispatch(dispatch_id="failpush123456")
@@ -769,6 +775,7 @@ class HandoffAutoPushTests(unittest.TestCase):
         self.assertIn("handoff：推送失敗", hook_text)
         self.assertNotIn(TOKEN, hook_text)
 
+    @use_fake_finalize_launcher
     def test_transient_retries_c4_and_deadline_do_not_pause_auth(self):
         self.configure_handoff()
         meta = self.prepare_dispatch(dispatch_id="retry123456789")
@@ -810,6 +817,7 @@ class HandoffAutoPushTests(unittest.TestCase):
         self.assertEqual(res["status"], "pushed")
         self.assertEqual(api_sleep.call_args_list, [((2,),), ((4,),)])
 
+    @use_fake_finalize_launcher
     def test_manual_handoff_push_and_dispatch_guard_and_accept_locks(self):
         self.configure_handoff()
         meta = self.prepare_dispatch(dispatch_id="manpush1234567")

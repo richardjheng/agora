@@ -14,6 +14,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__:
+    from .test_finalize_worker import use_fake_finalize_launcher
+else:
+    from test_finalize_worker import use_fake_finalize_launcher
+
 from agoralib import cli, completions, config, detach, jobs, merge, prune, trust, worktree
 
 try:
@@ -828,6 +833,7 @@ class TestCleanupAndPruneMerged(MergeTestBase):
         # Thread itself is STILL preserved after merge cleanup
         self.assertTrue(self.thread.is_dir())
 
+    @use_fake_finalize_launcher
     def test_legacy_agora_branch_supports_resume_finalize_and_merge(self):
         self.configure_parties()
         ws = cli.Workspace(self.root)

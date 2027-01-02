@@ -24,6 +24,24 @@ class ActivityMergeCheckTests(unittest.TestCase):
     message = fixtures.WorktreeTests.message
     modify = fixtures.WorktreeTests.modify
 
+    def test_finalize_job_visible_in_activity_and_status(self):
+        ws = cli.Workspace(self.root)
+        state = cli.load_state(self.thread)
+        state["finalizer"] = {"dispatch_id": "retained", "job_id": "manual", "finalize_id": "manual",
+                              "finalize_job": True, "worker": "codex", "status": "starting",
+                              "host": socket.gethostname(), "requested_ts": time.time()}
+        cli.save_state(self.thread, state)
+        active = [item for item in cli.activity(ws) if item.get("job_id") == "manual"]
+        self.assertEqual([item["status"] for item in active], ["starting"])
+        with patch("sys.stdout", io.StringIO()) as output:
+            cli.cmd_status(ws, argparse.Namespace(thread=self.thread.name, wait=None, json=True))
+        self.assertEqual(json.loads(output.getvalue())["finalize_job"]["job_id"], "manual")
+        state["finalizer"]["requested_ts"] -= 61
+        cli.save_state(self.thread, state)
+        interrupted = [item for item in cli.activity(ws) if item.get("job_id") == "manual"]
+        self.assertEqual([item["type"] for item in interrupted], ["check_interrupted"])
+        self.assertIn("--dispatch-id retained", interrupted[0]["recovery_command"])
+
     def _prepare_merge_in_progress(self, batch_id="batch-merge-001", dispatch_id="d001"):
         pid = os.getpid()
         pid_started = jobs.pid_started(pid)

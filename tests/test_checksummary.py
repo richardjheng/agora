@@ -13,6 +13,11 @@ import venv
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__:
+    from .test_finalize_worker import use_fake_finalize_launcher
+else:
+    from test_finalize_worker import use_fake_finalize_launcher
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agoralib import baseline, checkqueue, checksummary, cli, completions, config, trust, worktree  # noqa: E402
@@ -487,6 +492,7 @@ class TestIsolationFinalizeTranscriptAndResume(unittest.TestCase):
         with patch.object(cli, "AGORA_ROOT_DIR", Path(cli.__file__).resolve().parents[1]):
             return cli.run_task_check(meta)
 
+    @use_fake_finalize_launcher
     def test_field_isolation_record_sha256_and_finish_finalize_transcript(self):
         meta = self._prepare_failing_repo()
         cli.update_relay(

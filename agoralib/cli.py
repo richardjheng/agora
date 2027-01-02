@@ -17,12 +17,14 @@ live/discussion.md、live/work.md（回覆進行中的內容，完成後刪除�
 import argparse
 import errno
 import hashlib
+import io
 import json
 import os
 import posixpath
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -30,7 +32,7 @@ import tempfile
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -42,7 +44,7 @@ except ImportError:  # Python 3.9 and 3.10
 
 from agoralib import __version__, approval, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, timeline, trust, worktree
 from agoralib import baseline as failure_baseline
-from agoralib import executables
+from agoralib import detach, executables
 from agoralib.atomicfile import atomic_write_text
 from agoralib.parties import (AGORA_ROOT as AGORA_ROOT_DIR, AI_PARTIES, CALLERS, HUMAN, NAMES,
                               LOCKED_ENV, NESTED_ENV, CallError, Live, agora_cmd, canonical, find_agora, redact,
@@ -1322,6 +1324,8 @@ def relay_started_ts(relay: dict) -> float:
 def relay_alive(relay: dict) -> bool:
     """分派的背景程序是否仍在進行。assign 先寫入 starting、啟動背景程序後才記下 PID，
     這段空檔（starting 未滿 START_GRACE 秒）一律視為進行中，避免同時執行的其他指令把它判成 interrupted"""
+    if relay.get("finalize_job") and relay.get("status") in RELAY_ACTIVE:
+        return merge.merge_job_liveness_status(relay)[0] is True
     if relay.get("status") not in RELAY_ACTIVE:
         return jobs.alive(relay)
     if relay["status"] == "starting" and time.time() - relay_started_ts(relay) < START_GRACE:
@@ -1333,7 +1337,12 @@ def current_relay(thread: Path) -> Optional[dict]:
     """分派紀錄；狀態仍是進行中、背景程序卻已不在（被強制終止）的改記為 interrupted"""
     state = load_state(thread)
     finalizer = state.get("finalizer") or {}
-    if jobs.pid_alive(finalizer.get("pid"), finalizer.get("pid_started")):
+    if finalizer.get("finalize_job"):
+        view = completions.finalize_view(thread, finalizer)
+        relay = state.get("relay") or {}
+        if view["status"] in RELAY_ACTIVE or not relay_alive(relay) or relay.get("job_id") == view["job_id"]:
+            return view
+    elif jobs.pid_alive(finalizer.get("pid"), finalizer.get("pid_started")):
         return finalizer
     relay = state.get("relay")
     if relay and relay.get("status") in RELAY_ACTIVE and not relay_alive(relay):
@@ -1553,7 +1562,7 @@ def load_recovery_target(ws: Workspace, thread: Path, state: dict, key: Optional
     return key, meta, relay, latest
 
 
-def verify_recovery_inactive(state: dict, relay: dict, latest: dict, meta: dict):
+def verify_recovery_inactive(state: dict, relay: dict, latest: dict, meta: dict, *, recover=True):
     """確認原接手程序與任何收尾程序已結束、worktree 存在，並恢復尚未寫入 manifest 的已提交 ref。"""
     if not relay or not relay.get("pid"):
         raise worktree.WorktreeError("缺少原 relay 的 PID 紀錄，無法確認接手程序已結束；請先查明程序狀態")
@@ -1564,7 +1573,7 @@ def verify_recovery_inactive(state: dict, relay: dict, latest: dict, meta: dict)
             raise worktree.WorktreeError("程序正在啟動、PID 尚未確認，請稍後再試")
     if not Path(meta["worktree"]).is_dir():
         raise worktree.WorktreeError("worktree 不存在，請先查明保留成果的位置")
-    worktree.recover_commit(meta)
+    worktree.recover_commit(meta, persist=recover)
 
 
 def read_control_for_recovery(thread: Path) -> dict:
@@ -1767,7 +1776,8 @@ def _cmd_resume_locked(ws: Workspace, args):
                 "session_continued": bool(resumed_session_id),
             }
             resumed_relay = {**relay}
-            for stale_key in ("finalize_id", "finalize_passed", "finalize_previous_pid", "finalize_previous_pid_started"):
+            for stale_key in ("finalize_id", "finalize_passed", "finalize_previous_pid", "finalize_previous_pid_started",
+                              "finalize_job", "job_id", "host", "log"):
                 resumed_relay.pop(stale_key, None)
             resumed_relay.update({
                 "from": owner,
@@ -1892,7 +1902,8 @@ def _cmd_assign_locked(ws: Workspace, args):
     owner = canonical(args.sender)
     state = load_state(thread)
     finalizer = state.get("finalizer") or {}
-    if jobs.pid_alive(finalizer.get("pid"), finalizer.get("pid_started")):
+    if (jobs.pid_alive(finalizer.get("pid"), finalizer.get("pid_started"))
+            or finalizer.get("finalize_job") and merge.merge_job_is_starting_grace(finalizer)):
         sys.exit("此討論串正在 finalize，請等待收尾完成後再分派。")
     if args.from_summary:
         if args.message is not None or args.file is not None:
@@ -2213,7 +2224,8 @@ def _start_doc_confirmation_resume(ws: Workspace, thread: Path, meta: dict, rela
         resume_count = int(relay.get("resume_count") or 0) + 1
         resume_id = uuid.uuid4().hex
         resumed_relay = {**relay}
-        for stale_key in ("finalize_id", "finalize_passed", "finalize_previous_pid", "finalize_previous_pid_started"):
+        for stale_key in ("finalize_id", "finalize_passed", "finalize_previous_pid", "finalize_previous_pid_started",
+                          "finalize_job", "job_id", "host", "log"):
             resumed_relay.pop(stale_key, None)
         resumed_relay.update({
             "from": owner,
@@ -2247,12 +2259,14 @@ def _start_doc_confirmation_resume(ws: Workspace, thread: Path, meta: dict, rela
     return update_relay(thread, pid=pid, pid_started=jobs.pid_started(pid), dispatch_created=True)
 
 
-def cmd_finalize(ws: Workspace, args):
-    """Host-only recovery of retained work, always through the checked commit path."""
+FINALIZE_OPTIONS = ("accept_preexisting", "doc_exempt", "doc_edited_by", "doc_adopt",
+                    "reason", "priority", "priority_reason", "sender")
+
+
+def _finalize_options(ws: Workspace, args):
     guard_nested()
     accept = getattr(args, "accept_preexisting", False)
     doc_exempt = getattr(args, "doc_exempt", False)
-    doc_edited_by = getattr(args, "doc_edited_by", None)
     doc_adopt = getattr(args, "doc_adopt", False)
     reason = getattr(args, "reason", None)
     if doc_exempt:
@@ -2277,8 +2291,178 @@ def cmd_finalize(ws: Workspace, args):
         sys.exit("--accept-preexisting 必須提供非空的 --reason")
     if reason and not (accept or doc_exempt or doc_adopt):
         sys.exit("--reason 必須搭配 --accept-preexisting、--doc-exempt 或 --doc-adopt")
+    return priority_level, priority_reason
+
+
+def _finalize_target(ws, thread, state, dispatch_id, *, recover):
+    key, meta, relay, latest = load_recovery_target(ws, thread, state, dispatch_id)
+    if meta.get("commit_status") == "committed" and meta.get("commit_sha"):
+        return key, meta, relay, latest
+    try:
+        verify_recovery_inactive(state, relay, latest, meta, recover=recover)
+    except worktree.WorktreeError as exc:
+        pids = dict.fromkeys(str(record["pid"]) for record in (relay, latest, state.get("finalizer") or {})
+                             if record.get("pid"))
+        pid_note = f"（紀錄中的 PID：{', '.join(pids)}）" if pids else ""
+        raise worktree.WorktreeError(
+            f"{exc}{pid_note}。若程序仍在執行，請等待：`{agora_cmd()} watch`，"
+            f"或用 `{agora_cmd()} recall {thread.name} --wait 540` 請它停止並等待"
+        ) from exc
+    if not meta.get("commit_sha"):
+        worktree.validate(meta)
+        require_workspace_trust(ws, frozen_commands=meta.get("commands"), allow_interactive=not recover)
+        message = Path(meta["commit_message"])
+        if ("commit_doc" not in meta and
+                (not message.is_file() or not message.read_text(encoding="utf-8").strip())):
+            raise worktree.WorktreeError(
+                f"缺少非空的提交說明：{message}。主持方可補寫任務目的與測試範圍後重跑 finalize"
+            )
+    return key, meta, relay, latest
+
+
+def _finalize_result_path(thread, job):
+    return thread / "dispatches" / job["dispatch_id"] / f"finalize-{job['job_id']}.json"
+
+
+def _interrupt_finalize(thread, state, job, view):
+    """Called under the thread lock when the worker is definitively gone."""
+    completions.archive(thread, "relay", view, state.get("topic", ""))
+    if (state.get("relay") or {}).get("job_id") == job["job_id"]:
+        result = {**view, "pid": job.get("finalize_previous_pid"),
+                  "pid_started": job.get("finalize_previous_pid_started")}
+        state["relay"] = result
+        archive_relay(thread, result)
+    state.pop("finalizer", None)
+    save_state(thread, state)
+
+
+def cmd_finalize(ws: Workspace, args):
+    """Preflight and launch the manual finalize worker, waiting by default."""
+    _finalize_options(ws, args)
     thread = ws.resolve_thread(args.thread)
     require_workspace_trust(ws)
+    try:
+        with shares.dispatch_lock(ws.control_root), thread_lock(thread, wait=WORKER_LOCK_WAIT):
+            state = load_state(thread)
+            previous = state.get("finalizer") or {}
+            if previous.get("finalize_job"):
+                alive, _ = merge.merge_job_liveness_status(previous)
+                if alive is not False:
+                    raise worktree.WorktreeError("收尾程序仍在執行或身分不明，請先查明程序狀態")
+                _interrupt_finalize(thread, state, previous, completions.finalize_view(thread, previous))
+            elif jobs.alive(previous):
+                raise worktree.WorktreeError("收尾程序仍在執行")
+            key, meta, relay, _ = _finalize_target(
+                ws, thread, state, getattr(args, "dispatch_id", None), recover=False,
+            )
+            job_id = uuid.uuid4().hex
+            log = Path(meta["manifest"]).parent / f"finalize-worker-{job_id[:8]}.log"
+            job = {**relay, "dispatch_id": key, "job_id": job_id, "finalize_id": job_id,
+                   "finalize_job": True, "status": "starting", "host": socket.gethostname(),
+                   "requested_ts": time.time(), "pid": None, "pid_started": None, "error": None,
+                   "updated": now_str(), "waiting_until": None,
+                   "log": str(log)}
+            result_path = _finalize_result_path(thread, job)
+            completions.atomic_write(result_path, {
+                "options": {name: getattr(args, name, None) for name in FINALIZE_OPTIONS},
+                "control_at_request": read_control_for_recovery(thread),
+            })
+            state["finalizer"] = job
+            save_state(thread, state)
+        argv = [sys.executable, str(AGORA_ROOT_DIR / "agora.py"), "--workspace", str(ws.root),
+                "_finalize-worker", thread.name, "--dispatch-id", key, "--job-id", job_id]
+        try:
+            takeover = detach.launch(argv, ws.root, log, log, append=True,
+                                     env={"AGORA_WORKSPACE": str(ws.root)}, timeout=merge.MERGE_START_GRACE)
+        except (detach.DetachError, OSError, ValueError) as exc:
+            with thread_lock(thread, wait=WORKER_LOCK_WAIT):
+                state = load_state(thread)
+                current = state.get("finalizer") or {}
+                if current.get("job_id") == job_id and current.get("status") == "starting":
+                    view = completions.finalize_view(thread, {**current, "requested_ts": 0, "started_ts": 0})
+                    _interrupt_finalize(thread, state, current, {**view, "error": str(exc)})
+            raise worktree.WorktreeError(f"無法啟動背景 finalize worker：{exc}") from exc
+        if getattr(args, "background", False):
+            print(f"finalize 背景作業 {job_id} 已接手（PID {takeover.pid}）。")
+            print(f'查詢：{agora_cmd()} status "{thread.name}" 或 {agora_cmd()} watch')
+            return
+        while True:
+            result = completions.read_object(result_path)
+            if "exit_code" in result:
+                print(result["stdout"], end="")
+                if result["exit_code"]:
+                    sys.exit(result["error"] or result["exit_code"])
+                return
+            current = load_state(thread).get("finalizer") or {}
+            if current.get("job_id") != job_id:
+                current = {**job, "status": "checking", "pid": takeover.pid,
+                           "pid_started": takeover.pid_started}
+            view = completions.finalize_view(thread, current)
+            if view["status"] == "interrupted":
+                with thread_lock(thread, wait=WORKER_LOCK_WAIT):
+                    if "exit_code" in completions.read_object(result_path):
+                        continue
+                    state = load_state(thread)
+                    owned = state.get("finalizer") or {}
+                    if owned.get("job_id") == job_id:
+                        alive, _ = merge.merge_job_liveness_status(owned)
+                        if alive is True:
+                            continue
+                        if alive is False:
+                            _interrupt_finalize(thread, state, owned, view)
+                sys.exit(f"{view['error']}。成果保留；恢復：{view['recovery_command']}")
+            time.sleep(0.1)
+    except (worktree.WorktreeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        sys.exit(f"finalize 未提交：{exc}")
+
+
+def cmd_finalize_worker(ws, args):
+    try:
+        detach.accept()
+    except detach.DetachError as exc:
+        sys.exit(f"finalize worker 接手失敗：{exc}")
+    thread = ws.resolve_thread(args.thread)
+    output = io.StringIO()
+    exit_code, error = 0, None
+    job = {"dispatch_id": args.dispatch_id, "job_id": args.job_id}
+    if not re.fullmatch(r"[a-f0-9]{32}", args.job_id) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args.dispatch_id):
+        sys.exit("finalize worker 作業識別碼無效。")
+    with shares.dispatch_lock(ws.control_root), thread_lock(thread, wait=WORKER_LOCK_WAIT):
+        state = load_state(thread)
+        request = state.get("finalizer") or {}
+        if any(request.get(key) != value for key, value in job.items()) or request.get("status") != "starting":
+            sys.exit("finalize worker 作業已接手或被取代，拒絕執行。")
+        if not merge.merge_job_is_starting_grace(request):
+            _interrupt_finalize(thread, state, request, completions.finalize_view(thread, request))
+            sys.exit("finalize worker 啟動寬限逾時，拒絕執行。")
+        pid, pid_started = os.getpid(), jobs.pid_started(os.getpid())
+        if pid_started is None:
+            sys.exit("finalize worker 無法確認程序建立時間。")
+        request.update(status="checking", pid=pid, pid_started=pid_started)
+        save_state(thread, state)
+    try:
+        with redirect_stdout(output):
+            _execute_finalize(ws, thread, job)
+    except SystemExit as exc:
+        exit_code = exc.code if isinstance(exc.code, int) else 1
+        error = exc.code if isinstance(exc.code, str) else None
+    with thread_lock(thread, wait=WORKER_LOCK_WAIT):
+        state = load_state(thread)
+        current = state.get("finalizer") or {}
+        if current.get("job_id") == args.job_id:
+            if exit_code:
+                completions.archive(thread, "relay", {**current, "status": "failed", "error": error},
+                                    state.get("topic", ""))
+            state.pop("finalizer", None)
+            save_state(thread, state)
+        path = _finalize_result_path(thread, job)
+        completions.atomic_write(path, {**completions.read_object(path),
+                                       "exit_code": exit_code, "error": error, "stdout": output.getvalue()})
+    if exit_code:
+        sys.exit(error or exit_code)
+
+
+def _execute_finalize(ws, thread, job):
     started = False
     recovered_commit = False
     relay = None
@@ -2289,7 +2473,21 @@ def cmd_finalize(ws: Workspace, args):
         # recall can then write a NEW stop request while checks run or queue.
         with shares.dispatch_lock(ws.control_root), thread_lock(thread, wait=WORKER_LOCK_WAIT):
             state = load_state(thread)
-            key, meta, relay, latest = load_recovery_target(ws, thread, state, getattr(args, "dispatch_id", None))
+            request = state.get("finalizer") or {}
+            if any(request.get(key) != value for key, value in job.items()) or request.get("pid") != os.getpid():
+                sys.exit("finalize worker 作業已被取代，拒絕執行。")
+            options = completions.read_object(_finalize_result_path(thread, job))
+            args = argparse.Namespace(**options["options"])
+            priority_level, priority_reason = _finalize_options(ws, args)
+            require_workspace_trust(ws, allow_interactive=False)
+            control = read_control_for_recovery(thread)
+            if control.get("stop_requested") and options["control_at_request"] != control:
+                sys.exit("finalize 未提交：啟動期間已要求停止，成果保留。")
+            key, meta, relay, latest = _finalize_target(
+                ws, thread, {**state, "finalizer": None}, job["dispatch_id"], recover=True,
+            )
+            accept, reason = args.accept_preexisting, args.reason
+            doc_exempt, doc_edited_by, doc_adopt = args.doc_exempt, args.doc_edited_by, args.doc_adopt
             # A recorded commit is already complete; do not rerun checks or Git.
             if meta.get("commit_status") == "committed" and meta.get("commit_sha"):
                 was_non_done = relay.get("status") != "done"
@@ -2300,25 +2498,6 @@ def cmd_finalize(ws: Workspace, args):
                 else:
                     relay.setdefault("finalize_id", "committed-" + meta["commit_sha"])
             else:
-                try:
-                    verify_recovery_inactive(state, relay, latest, meta)
-                except worktree.WorktreeError as exc:
-                    pids = dict.fromkeys(str(record["pid"]) for record in (relay, latest, state.get("finalizer") or {})
-                                         if record.get("pid"))
-                    pid_note = f"（紀錄中的 PID：{', '.join(pids)}）" if pids else ""
-                    raise worktree.WorktreeError(
-                        f"{exc}{pid_note}。若程序仍在執行，請等待：`{agora_cmd()} watch`，"
-                        f"或用 `{agora_cmd()} recall {thread.name} --wait 540` 請它停止並等待"
-                    ) from exc
-                if not meta.get("commit_sha"):
-                    worktree.validate(meta)
-                    require_workspace_trust(ws, frozen_commands=meta.get("commands"))
-                    message = Path(meta["commit_message"])
-                    if ("commit_doc" not in meta and
-                            (not message.is_file() or not message.read_text(encoding="utf-8").strip())):
-                        raise worktree.WorktreeError(
-                            f"缺少非空的提交說明：{message}。主持方可補寫任務目的與測試範圍後重跑 finalize"
-                        )
                 clear_stop_for_recovery(thread, meta, "finalize")
                 if priority_level is not None:
                     by = canonical(args.sender) if getattr(args, "sender", None) else ((relay or {}).get("from") or HUMAN)
@@ -2326,11 +2505,12 @@ def cmd_finalize(ws: Workspace, args):
                     meta["check_priority"] = cp
                     worktree.save(meta)
                     priority_note = format_priority_progress_line(key, cp, source="finalize")
-                relay = {**relay, "finalize_id": uuid.uuid4().hex, "status": "checking",
+                relay = {**relay, **job, "finalize_id": job["job_id"], "finalize_job": True,
+                         "host": request["host"], "log": request["log"], "status": "checking",
                          **({"check_priority": meta["check_priority"]} if meta.get("check_priority") else {}),
                          "finalize_previous_pid": relay.get("pid"),
                          "finalize_previous_pid_started": relay.get("pid_started"),
-                         "pid": os.getpid(), "pid_started": jobs.pid_started(os.getpid()),
+                         "pid": request["pid"], "pid_started": request["pid_started"],
                          "updated": now_str(), "error": None}
                 relay.pop("finalize_passed", None)
                 relay.pop("recovery_command", None)
@@ -3495,14 +3675,22 @@ def cmd_status(ws: Workspace, args):
             status_payload["recovery_command"] = _default_recovery_command(thread, relay)
         if live_baseline_classification is not None:
             status_payload["baseline_classification"] = live_baseline_classification
+        if relay.get("finalize_job"):
+            status_payload["finalize_job"] = {
+                k: relay.get(k) for k in ("job_id", "dispatch_id", "status", "host", "pid", "log", "recovery_command")
+            }
         print(json.dumps(status_payload, ensure_ascii=False, indent=2))
     else:
         if timeout_message:
             print(timeout_message)
         waiting = f"，等到 {quota.fmt_time(relay['waiting_until'])}" if relay.get("waiting_until") else ""
         resumed = f"｜續跑第 {relay['resume_count']} 次" if relay.get("resume_count") else ""
-        print(f"接手方：{NAMES[relay['worker']]}｜狀態：{relay['status']}{waiting}｜已跑 {relay.get('rounds', 0)} 輪{resumed}｜"
+        print(f"接手方：{NAMES.get(relay.get('worker'), '未記錄')}｜狀態：{relay['status']}{waiting}｜已跑 {relay.get('rounds', 0)} 輪{resumed}｜"
               f"背景程序：{'執行中' if alive else '已結束'}｜更新：{relay.get('updated')}")
+        if relay.get("finalize_job"):
+            print(f"finalize 作業：{relay['job_id']}｜分派：{relay['dispatch_id']}")
+            if relay.get("status") == "interrupted" and relay.get("recovery_command"):
+                print(f"恢復：{relay['recovery_command']}")
         print(relay_model_line(relay))
         cp = relay.get("check_priority")
         if isinstance(cp, dict) and cp.get("level") == "urgent":
@@ -5575,7 +5763,13 @@ def activity(ws: Workspace) -> List[dict]:
         except (OSError, TimeoutError):
             verifications = []
         finalizer = state.get("finalizer") or {}
-        relay = finalizer if jobs.alive(finalizer) else state.get("relay") or {}
+        if finalizer.get("finalize_job"):
+            relay = completions.finalize_view(thread, finalizer)
+            latest = state.get("relay") or {}
+            if relay["status"] not in RELAY_ACTIVE and latest.get("job_id") != relay["job_id"] and relay_alive(latest):
+                relay = latest
+        else:
+            relay = finalizer if jobs.alive(finalizer) else state.get("relay") or {}
         if relay.get("status") in RELAY_ACTIVE:
             if relay_alive(relay):
                 live = live_path(thread, "work")
@@ -5585,21 +5779,24 @@ def activity(ws: Workspace) -> List[dict]:
                     else checkqueue.record_priority(relay)
                 )
                 items.append({"thread": thread.name, "topic": state["topic"], "type": "relay",
-                              "worker": relay["worker"], "status": relay["status"], "rounds": relay.get("rounds", 0),
+                              "worker": relay.get("worker"), "status": relay["status"], "rounds": relay.get("rounds", 0),
                               "waiting_until": relay.get("waiting_until"), "started": relay.get("started"),
                               "pid": relay.get("pid"), "live": str(live) if live.exists() else None,
                               "denied": len(relay.get("denied") or []), "denied_summary": denial_summary(relay),
                               "priority": live_priority,
                               "active_verifications": relay_verifications,
+                              **({"job_id": relay["job_id"], "finalize": True} if relay.get("finalize_job") else {}),
                               **relay_model_fields(relay)})
-            else:
+            elif not relay.get("finalize_job"):
                 update_relay(thread, status="interrupted")
-        elif relay.get("status") in checkqueue.RELAY_INTERRUPTED_STATUSES:
+        elif (relay.get("status") in checkqueue.RELAY_INTERRUPTED_STATUSES
+                or relay.get("finalize_job") and relay.get("status") == "interrupted"):
             rec_cmd = relay.get("recovery_command") or _default_recovery_command(thread, relay)
             items.append({"thread": thread.name, "topic": state["topic"], "type": "check_interrupted",
                           "worker": relay.get("worker"), "status": relay["status"],
                           "rounds": relay.get("rounds", 0), "updated": relay.get("updated"),
                           "error": relay.get("error"), "recovery_command": rec_cmd,
+                          **({"job_id": relay["job_id"], "finalize": True} if relay.get("finalize_job") else {}),
                           **relay_model_fields(relay)})
         integration_checks = merge.integration_checks_in_progress(thread, state.get("relay") or {})
         merge_jobs = merge.merge_jobs_in_thread(thread, state.get("relay") or {})
@@ -5746,7 +5943,7 @@ def cmd_activity(ws: Workspace, args):
                 if it.get("current") and it.get("since") else "啟動中"
             print(f"💬 {it['thread']}｜{it['topic']}｜{it['kind']}｜{who}")
         elif it["type"] == "check_interrupted":
-            label = checkqueue.relay_interruption_label(it) or it["status"]
+            label = checkqueue.relay_interruption_label(it) or it.get("error") or it["status"]
             worker_name = NAMES.get(it.get("worker"), it.get("worker") or "")
             rec_cmd = it.get("recovery_command")
             print(f"⏸ {it['thread']}｜{it['topic']}｜{worker_name}｜{label}"
@@ -5800,7 +5997,8 @@ def cmd_activity(ws: Workspace, args):
             urgent = "【急件】" if (it.get("priority") == "urgent" or checkqueue.record_priority(it) == "urgent") else ""
             verif_parts = [checkqueue.activity_summary(v) for v in (it.get("active_verifications") or [])]
             verif_str = f"｜{'、'.join(verif_parts)}" if verif_parts else ""
-            print(f"🛠 {urgent}{it['thread']}｜{it['topic']}｜{NAMES[it['worker']]} 接手 {it['status']}{wait}｜已跑 {it['rounds']} 輪"
+            label = f"finalize {it['job_id']}" if it.get("finalize") else f"{NAMES[it['worker']]} 接手"
+            print(f"🛠 {urgent}{it['thread']}｜{it['topic']}｜{label} {it['status']}{wait}｜已跑 {it['rounds']} 輪"
                   + verif_str
                   + (f"｜⚠️ {it['denied_summary']}" if it.get("denied_summary") else ""))
 
@@ -6884,6 +7082,7 @@ def _main(argv):
     p = sub.add_parser("finalize", help="接手程序結束後完整驗證，依提交政策提交或等待核准")
     p.add_argument("thread")
     p.add_argument("--dispatch-id", help="收尾指定的隔離分派；預設最近一次")
+    p.add_argument("--background", action="store_true", help="背景 finalize worker 確認接手後立即返回（exit 0）")
     p.add_argument("--accept-preexisting", action="store_true", help="主持方明確核准所有已證實的既有失敗；仍須完整驗證")
     p.add_argument("--doc-exempt", action="store_true", help="主持方具名核准提交說明例外")
     p.add_argument("--doc-edited-by", choices=("claude", "codex", "agy", "user"),
@@ -7055,6 +7254,12 @@ def _main(argv):
     p.add_argument("--dispatch-id", required=True)
     p.add_argument("--job-id", required=True)
     p.set_defaults(func=merge.cmd_merge_worker)
+
+    p = sub.add_parser("_finalize-worker", help=argparse.SUPPRESS)
+    p.add_argument("thread")
+    p.add_argument("--dispatch-id", required=True)
+    p.add_argument("--job-id", required=True)
+    p.set_defaults(func=cmd_finalize_worker)
 
     p = sub.add_parser("list", help="列出討論串")
     p.set_defaults(func=cmd_list)
