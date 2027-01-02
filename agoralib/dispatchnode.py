@@ -37,6 +37,10 @@ class DispatchError(RuntimeError):
     """Raised when routing, snapshot publishing, SSH transport, or verification fails."""
 
 
+class SSHTimeout(DispatchError):
+    """A timeout on the selected SSH connection."""
+
+
 class DispatchTimeout(DispatchError):
     """Raised when waiting for a node task times out, preserving recovery info."""
 
@@ -77,7 +81,7 @@ def _git(args, cwd, env=None, *, input_data=None, hooks_path=None):
     return result.stdout.rstrip(b"\r\n")
 
 
-def create_snapshot(workspace, scratch, task_id):
+def create_snapshot(workspace, scratch, task_id, *, timestamp=None):
     """Create a Git bundle of the working tree (tracked + untracked non-ignored, excluding .venv/venv/.agora)."""
     workspace = Path(workspace).resolve()
     scratch = Path(scratch).resolve()
@@ -106,6 +110,8 @@ def create_snapshot(workspace, scratch, task_id):
         GIT_COMMITTER_NAME="Agora Node Dispatch",
         GIT_COMMITTER_EMAIL="agora-dispatch@example.invalid",
     )
+    if timestamp is not None:
+        env.update(GIT_AUTHOR_DATE=timestamp, GIT_COMMITTER_DATE=timestamp)
 
     def snapshot_git(args, cwd=workspace, **kwargs):
         return _git(args, cwd, env, hooks_path=scratch / "disabled-hooks", **kwargs)
@@ -149,13 +155,11 @@ def create_snapshot(workspace, scratch, task_id):
 
 
 def select_ssh_path(registry, project, node_id, *, path_id=None):
-    """Select an approved SSH path for one resident node using D2a routing; never reroute."""
+    """Select an approved SSH path using D2a routing; never reroute."""
     state = registry.snapshot()
     node = state["nodes"].get(node_id)
     if node is None:
         raise DispatchError(f"找不到節點：{node_id}")
-    if node["mode"] != "resident":
-        raise DispatchError(f"節點 {node_id} 模式為 {node['mode']}，D2b 僅支援 resident 個人節點")
     decision = nodes.route(project, node, state["projects"].get(project))
     if decision["status"] != "allowed":
         details = "; ".join(
@@ -164,6 +168,10 @@ def select_ssh_path(registry, project, node_id, *, path_id=None):
         )
         raise DispatchError(f"路由拒絕派工至節點 {node_id}（不自動改派）：{details}")
     ssh_candidates = [item for item in decision["candidates"] if item["type"] == "ssh"]
+    if node["mode"] == "manual":
+        ssh_candidates = [item for item in ssh_candidates if item["network"] == "lan"]
+        if not ssh_candidates:
+            raise DispatchError(f"手動節點 {node_id} 需要合規的 LAN SSH 路徑")
     if not ssh_candidates:
         raise DispatchError(f"節點 {node_id} 沒有可用的 ssh 路徑（D2b 只支援 ssh 類型，不自動改派）")
     if path_id is not None:
@@ -198,12 +206,13 @@ def run_ssh_json(path, remote_argv, *, stdin_data=None, timeout=30):
             )
         except subprocess.TimeoutExpired as exc:
             diag = nodes.classify_probe(255, "timed out")
-            raise DispatchError(f"SSH 連線逾時（不自動改派）：{nodes._failure_text(diag)}") from exc
+            raise SSHTimeout(f"SSH 連線逾時（不自動改派）：{nodes._failure_text(diag)}") from exc
         except OSError as exc:
             raise DispatchError(f"SSH 執行失敗（不自動改派）：{exc}") from exc
     if response.returncode == 255:
         diag = nodes.classify_probe(response.returncode, response.stderr or response.stdout)
-        raise DispatchError(f"SSH 連線失敗（不自動改派）：{nodes._failure_text(diag)}")
+        error = SSHTimeout if diag["code"] == "timeout" else DispatchError
+        raise error(f"SSH 連線失敗（不自動改派）：{nodes._failure_text(diag)}")
     if response.returncode:
         detail = (response.stderr or response.stdout).strip()
         raise DispatchError(f"節點端指令失敗（結束碼 {response.returncode}）：{detail}")
@@ -211,6 +220,30 @@ def run_ssh_json(path, remote_argv, *, stdin_data=None, timeout=30):
         return json.loads(response.stdout)
     except ValueError as exc:
         raise DispatchError(f"節點端回傳無效 JSON：{exc}") from exc
+
+
+def _request(node, path, argv, *, timeout, stdin_data=None):
+    request = dict(timeout=timeout, stdin_data=stdin_data)
+    if node["mode"] == "manual":
+        try:
+            return run_ssh_json(path, argv, **request)
+        except SSHTimeout:
+            pass
+        try:
+            return run_ssh_json(path, argv, **request)
+        except SSHTimeout:
+            raise DispatchError("同一 LAN SSH 路徑重試後仍逾時，可能受公司 VPN 阻擋本地網路") from None
+    return run_ssh_json(path, argv, **request)
+
+
+def _submit(node, path, remote_agora, task, bundle, token, timeout):
+    argv = [remote_agora, "node", "accept", "--stdin"]
+    payload = {"task": task, "bundle_b64": bundle}
+    if node["mode"] == "manual":
+        argv.append("--manual")
+        if token is not None:
+            payload["token"] = token
+    return _request(node, path, argv, stdin_data=json.dumps(payload, ensure_ascii=False), timeout=timeout)
 
 
 def _assert_no_secrets(record):
@@ -284,8 +317,9 @@ def submit_dispatch(
     store=None,
     remote_agora="agora",
     timeout=60,
+    token=None,
 ):
-    """Publish a snapshot and submit a validation task to a resident SSH node."""
+    """Publish a snapshot and submit a validation task to an SSH node."""
     registry = registry or nodes.Registry()
     store = store or DispatchStore()
     task_id = task_id or f"dispatch-{uuid.uuid4().hex[:12]}"
@@ -293,6 +327,11 @@ def submit_dispatch(
 
     existing = store.get(task_id)
     if existing is not None:
+        if (existing.get("node_mode") == "manual"
+                and (existing["node_id"] != node_id or existing["project"] != project
+                     or existing["checks"] != list(checks) or existing["submitter"] != submitter
+                     or (path_id is not None and existing["path_id"] != path_id))):
+            raise DispatchError("重送須使用原節點、路徑、專案、檢查項目與送件者")
         return resubmit_dispatch(
             task_id,
             workspace,
@@ -300,19 +339,24 @@ def submit_dispatch(
             store=store,
             remote_agora=remote_agora,
             timeout=timeout,
+            token=token,
         )
 
-    reg_version, _node, selected_path = select_ssh_path(registry, project, node_id, path_id=path_id)
+    reg_version, node, selected_path = select_ssh_path(registry, project, node_id, path_id=path_id)
+    if node["mode"] == "manual" and token is None:
+        raise DispatchError("首次手動派工需要公司端一次性權杖")
     submitted_at = _now_iso()
 
     with tempfile.TemporaryDirectory(prefix="agora-node-snap-") as scratch:
-        snap = create_snapshot(workspace, Path(scratch), task_id)
+        snapshot_options = {"timestamp": submitted_at} if node["mode"] == "manual" else {}
+        snap = create_snapshot(workspace, Path(scratch), task_id, **snapshot_options)
         bundle_b64 = base64.b64encode(snap.bundle_path.read_bytes()).decode("ascii")
 
     record = {
         "task_id": task_id,
         "registry_version": reg_version,
         "node_id": node_id,
+        "node_mode": node["mode"],
         "path_id": selected_path["id"],
         "project": project,
         "sha": snap.commit_sha,
@@ -332,13 +376,7 @@ def submit_dispatch(
     store.save(record)
 
     task_payload = _make_task_payload(task_id, project, snap.commit_sha, checks, submitted_at, submitter)
-    stdin_payload = json.dumps({"task": task_payload, "bundle_b64": bundle_b64}, ensure_ascii=False)
-    remote_record = run_ssh_json(
-        selected_path,
-        [remote_agora, "node", "accept", "--stdin"],
-        stdin_data=stdin_payload,
-        timeout=timeout,
-    )
+    remote_record = _submit(node, selected_path, remote_agora, task_payload, bundle_b64, token, timeout)
     updated = _update_from_remote(record, remote_record)
     store.save(updated)
     return updated
@@ -352,6 +390,7 @@ def resubmit_dispatch(
     store=None,
     remote_agora="agora",
     timeout=60,
+    token=None,
 ):
     """Retry submitting an existing dispatch with identical ID and content (idempotent)."""
     registry = registry or nodes.Registry()
@@ -359,24 +398,23 @@ def resubmit_dispatch(
     record = store.get(task_id)
     if record is None:
         raise DispatchError(f"找不到派工紀錄：{task_id}")
-    _reg_version, _node, selected_path = select_ssh_path(
+    _reg_version, node, selected_path = select_ssh_path(
         registry, record["project"], record["node_id"], path_id=record["path_id"],
     )
+    if node["mode"] != record.get("node_mode", "resident"):
+        raise DispatchError("節點模式已變更，不能重送原派工")
     with tempfile.TemporaryDirectory(prefix="agora-node-resnap-") as scratch:
-        snap = create_snapshot(workspace, Path(scratch), task_id)
+        snapshot_options = {"timestamp": record["submitted_at"]} if node["mode"] == "manual" else {}
+        snap = create_snapshot(workspace, Path(scratch), task_id, **snapshot_options)
+        if node["mode"] == "manual" and snap.commit_sha != record["sha"]:
+            raise DispatchError("工作區內容已變更，請還原至原派工快照再重送")
         bundle_b64 = base64.b64encode(snap.bundle_path.read_bytes()).decode("ascii")
 
     task_payload = _make_task_payload(
         task_id, record["project"], record["sha"], record["checks"],
         record["submitted_at"], record["submitter"],
     )
-    stdin_payload = json.dumps({"task": task_payload, "bundle_b64": bundle_b64}, ensure_ascii=False)
-    remote_record = run_ssh_json(
-        selected_path,
-        [remote_agora, "node", "accept", "--stdin"],
-        stdin_data=stdin_payload,
-        timeout=timeout,
-    )
+    remote_record = _submit(node, selected_path, remote_agora, task_payload, bundle_b64, token, timeout)
     updated = _update_from_remote(record, remote_record)
     store.save(updated)
     return updated
@@ -402,8 +440,8 @@ def query_status(
         path_id = path_id or record["path_id"]
     if not project:
         raise DispatchError(f"查詢狀態需要專案名稱或既有的派工紀錄（{task_id}）")
-    _reg_version, _node, selected_path = select_ssh_path(registry, project, node_id, path_id=path_id)
-    remote_record = run_ssh_json(selected_path, [remote_agora, "node", "status", task_id], timeout=timeout)
+    _reg_version, node, selected_path = select_ssh_path(registry, project, node_id, path_id=path_id)
+    remote_record = _request(node, selected_path, [remote_agora, "node", "status", task_id], timeout=timeout)
     if record is not None:
         updated = _update_from_remote(record, remote_record)
         store.save(updated)
@@ -434,11 +472,11 @@ def fetch_result(
         expected_sha = expected_sha or record["sha"]
     if not project or not expected_sha:
         raise DispatchError(f"取回結果需要專案名稱與預期 SHA（或既有的派工紀錄 {task_id}）")
-    _reg_version, _node, selected_path = select_ssh_path(registry, project, node_id, path_id=path_id)
+    _reg_version, node, selected_path = select_ssh_path(registry, project, node_id, path_id=path_id)
     argv = [remote_agora, "node", "fetch", task_id]
     if ack:
         argv.append("--ack")
-    payload = run_ssh_json(selected_path, argv, timeout=timeout)
+    payload = _request(node, selected_path, argv, timeout=timeout)
     remote_record = payload["record"]
     log_text = payload.get("log", "")
 

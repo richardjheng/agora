@@ -7,11 +7,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from threading import Event
+from unittest.mock import Mock, patch
 
-from agoralib import cli, dispatchnode, node, nodes, trust
+from agoralib import cli, dispatchnode, manualnode, node, nodes, trust
 
 
 KEY = base64.b64encode(b"fixture public host key").decode()
@@ -124,12 +126,15 @@ class NodeDispatchTest(unittest.TestCase):
                 return self.ssh_override(command, **kwargs)
             idx = command.index("--")
             remote_argv = command[idx + 2:]
-            if remote_argv == ["agora", "node", "accept", "--stdin"]:
+            if remote_argv[:4] == ["agora", "node", "accept", "--stdin"]:
                 payload = json.loads(kwargs["input"])
-                rec = self.node.accept_snapshot(
-                    payload["task"],
-                    base64.b64decode(payload["bundle_b64"].encode("ascii")),
-                )
+                try:
+                    rec = self.node.accept_snapshot(
+                        payload["task"], base64.b64decode(payload["bundle_b64"]),
+                        manual="--manual" in remote_argv, token=payload.get("token"),
+                    )
+                except node.TaskRejected as exc:
+                    return subprocess.CompletedProcess(command, 1, "", str(exc))
                 if self.drop_next_accept_reply:
                     self.drop_next_accept_reply = False
                     return subprocess.CompletedProcess(command, 255, "", "Connection timed out")
@@ -279,6 +284,73 @@ class NodeDispatchTest(unittest.TestCase):
             self.store.save({"task_id": "bad", "token": "ghp_1234567890123456789012345"})
         with self.assertRaises(ValueError):
             self.store.save({"task_id": "bad2", "key": "-----BEGIN OPENSSH PRIVATE KEY-----"})
+
+    def _manual_dispatch(self, task_id, token=None):
+        return dispatchnode.submit_dispatch(
+            self.workspace, "Agora", "pc-b", ["unit"], task_id=task_id,
+            registry=self.registry, store=self.store, token=token,
+        )
+
+    def test_manual_disconnect_and_resubmit_after_worker_finishes(self):
+        self.registry.change("nodes", "pc-b", "set", lambda before: dict(before, mode="manual"))
+        (self.node_home / "config.json").write_text('{"mode":"manual"}', encoding="utf-8")
+        task_id = "company-once"
+        with patch.object(manualnode, "require_console"):
+            grant = manualnode.open_once(self.node, "Agora", task_id, 60)
+            later = manualnode.open_once(self.node, "Agora", "other-task", 60)
+        token = grant["token"]
+        argv_calls = []
+        running = Event()
+        disconnected = Event()
+        executor = node.SnapshotExecutor(self.node, self.node_checks, trust_store_path=self.trust_store)
+
+        def execute_after_disconnect(*args):
+            running.set()
+            if not disconnected.wait(10):
+                raise RuntimeError("fake SSH did not disconnect")
+            return executor(*args)
+
+        execute = Mock(side_effect=execute_after_disconnect)
+
+        def disconnect(cmd, **kwargs):
+            argv_calls.append(cmd[-4:])
+            payload = json.loads(kwargs["input"])
+            if len(argv_calls) == 1:
+                self.node.accept_snapshot(payload["task"], base64.b64decode(payload["bundle_b64"]),
+                                          manual=True, token=payload["token"])
+                self.assertTrue(running.wait(10))
+            return subprocess.CompletedProcess(cmd, 255, "", "Connection timed out")
+
+        self.ssh_override = disconnect
+        real_run = subprocess.run
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(
+            dispatchnode.subprocess, "run", side_effect=lambda cmd, **kw: (
+            self._fake_ssh_run(cmd, **kw) if cmd and cmd[0] == "ssh" else real_run(cmd, **kw)
+        )):
+            digest = manualnode._digest(token)
+            worker = pool.submit(manualnode.serve_once, self.node, task_id, digest,
+                                 grant["expires_at"], executor=execute)
+            try:
+                with self.assertRaisesRegex(dispatchnode.DispatchError, "可能受公司 VPN 阻擋本地網路"):
+                    self._manual_dispatch(task_id, token)
+            finally:
+                disconnected.set()
+            self.assertEqual(len(self.ssh_calls), 2)
+            self.assertEqual(argv_calls[0], argv_calls[1])
+            self.assertNotIn(token, str(self.ssh_calls))
+
+            worker.result(timeout=20)
+            manualnode.serve_once(self.node, task_id, digest, grant["expires_at"], executor=execute)
+            self.assertEqual(execute.call_count, 1)
+            self.ssh_override = None
+            retried = self._manual_dispatch(task_id)
+            self.assertEqual((retried["status"], retried["sequence"]), ("passed", 1))
+            fetched = dispatchnode.fetch_result("pc-b", task_id, registry=self.registry, store=self.store)
+            self.assertIn("Ran 1 test", fetched["output"])
+            self.assertEqual(self._manual_dispatch("other-task", later["token"])["sequence"], 2)
+        for path in [*self.node_home.rglob("*.json"), *self.node_home.rglob("*.log"),
+                     *self.dispatch_home.rglob("*.json")]:
+            self.assertNotIn(token, path.read_text(encoding="utf-8"))
 
     def test_cli_nodes_dispatch_status_fetch(self):
         real_run = subprocess.run

@@ -420,6 +420,8 @@ class Node:
 
     def accept(self, task):
         """Persist a validated task before returning its acceptance record."""
+        if self._config().get("mode") == "manual":
+            raise TaskRejected("手動節點只受理帶快照的一次性任務")
         normalized = _normalize(task)
         task_id = normalized["id"]
         with self._queue_lock():
@@ -428,32 +430,50 @@ class Node:
                 if previous["task"] != normalized:
                     raise TaskRejected(f"task {task_id!r} already exists with different content")
                 return previous
-            self.tasks.mkdir(parents=True, exist_ok=True)
-            sequence = max((entry["sequence"] for entry in self.list_queue()), default=0) + 1
-            record = {
-                "task": normalized, "sequence": sequence, "status": "queued", "exit_code": None,
-                "started_at": None, "finished_at": None, "actual_sha": None, "result_read_at": None,
-                "log_path": str(self.logs / f"{_key(task_id)}.log"),
-            }
-            self._write(record)
-            return record
+            return self._enqueue(normalized)
 
-    def accept_snapshot(self, task, bundle_bytes):
+    def _enqueue(self, normalized, **metadata):
+        self.tasks.mkdir(parents=True, exist_ok=True)
+        task_id = normalized["id"]
+        sequence = max((entry["sequence"] for entry in self.list_queue()), default=0) + 1
+        record = {
+            "task": normalized, "sequence": sequence, "status": "queued", "exit_code": None,
+            "started_at": None, "finished_at": None, "actual_sha": None, "result_read_at": None,
+            "log_path": str(self.logs / f"{_key(task_id)}.log"),
+            **metadata,
+        }
+        self._write(record)
+        return record
+
+    def accept_snapshot(self, task, bundle_bytes, *, manual=False, token=None):
         """Persist snapshot bundle and accept the task atomically."""
+        from agoralib import manualnode
+
+        manual_node = self._config().get("mode") == "manual"
+        if manual != manual_node:
+            raise TaskRejected("派工模式與節點設定不符，請核對 mode: manual")
         normalized = _normalize(task)
         task_id = normalized["id"]
         with self._queue_lock():
             previous = self.get_task(task_id)
             if previous is not None:
-                if previous["task"] != normalized:
+                if previous["task"] != normalized or ("manual_grant" in previous) != manual:
                     raise TaskRejected(f"task {task_id!r} already exists with different content")
                 return previous
+            metadata = {}
+            if manual:
+                metadata["manual_grant"] = manualnode.authorize(self, normalized, token)
+                if token in _json(normalized):
+                    raise TaskRejected("任務內容不可包含一次性權杖")
             bundle = self.bundle_path(task_id)
             bundle.parent.mkdir(parents=True, exist_ok=True)
             tmp = bundle.with_suffix(".bundle.tmp")
-            tmp.write_bytes(bundle_bytes)
+            with tmp.open("wb") as stream:
+                stream.write(bundle_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
             tmp.replace(bundle)
-        return self.accept(task)
+            return self._enqueue(normalized, **metadata)
 
     def acknowledge_result(self, task_id):
         """Mark a completed result collected after the caller has received it."""
@@ -509,8 +529,11 @@ class Node:
         with self._queue_lock():
             self._finish(record, result)
 
-    def serve(self, *, once=False, executor: Executor | None = None):
+    def serve(self, *, once=False, executor: Executor | None = None, task_id=None):
         """Own the node until exit. In once mode, drain the startup queue snapshot."""
+        manual = self._config().get("mode") == "manual"
+        if manual != (once and task_id is not None):
+            raise TaskRejected("手動節點只允許為指定任務執行 serve --once")
         pid = os.getpid()
         owner = {"pid": pid, "pid_started": jobs.pid_started(pid)}
         with _lock(self.locks / "serve.lock", wait=False, owner=owner):
@@ -528,7 +551,10 @@ class Node:
                     return local_exec(task, work_dir, log_path)
 
                 executor = _default_executor
-            queued = [record for record in self.list_queue() if record["status"] == "queued"]
+            queued = [record for record in self.list_queue()
+                      if record["status"] == "queued"
+                      and ("manual_grant" in record) == manual
+                      and (task_id is None or record["task"]["id"] == task_id)]
             next_cleanup = 0.0
             while True:
                 if time.monotonic() >= next_cleanup:
@@ -544,7 +570,8 @@ class Node:
                         self._prune(retention, yes=True)
                     return
                 time.sleep(0.5)
-                queued = [record for record in self.list_queue() if record["status"] == "queued"]
+                queued = [record for record in self.list_queue()
+                          if record["status"] == "queued" and "manual_grant" not in record]
 
     def prune(self, *, yes=False):
         """Preview or remove eligible work directories, preserving their records and logs."""
@@ -593,7 +620,11 @@ def register_cli(subparsers):
     """Register node commands without initializing a project workspace."""
     parser = subparsers.add_parser("node", help="管理本機驗證節點")
     commands = parser.add_subparsers(dest="node_action", required=True)
-    commands.add_parser("serve", help="執行節點佇列").add_argument("--once", action="store_true")
+    serve_p = commands.add_parser("serve", help="執行節點佇列")
+    serve_p.add_argument("--once", action="store_true")
+    serve_p.add_argument("--task-id", help="手動節點的單次任務 ID")
+    audit_p = commands.add_parser("audit-lan", help="唯讀查核公司端網路設定")
+    audit_p.add_argument("--ssh-port", type=int, default=22)
     commands.add_parser("queue", help="顯示節點佇列與狀態")
     commands.add_parser("prune", help="預覽或刪除可清理的工作目錄").add_argument("--yes", action="store_true")
     commands.add_parser("status", help="查詢單筆任務狀態").add_argument("id")
@@ -604,24 +635,49 @@ def register_cli(subparsers):
     reg_p.add_argument("project")
     reg_p.add_argument("--workspace", required=True)
     accept_p = commands.add_parser("accept", help="從標準輸入受理任務與快照")
-    accept_p.add_argument("--stdin", action="store_true", required=True)
+    source = accept_p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--stdin", action="store_true")
+    source.add_argument("--once", action="store_true")
+    accept_p.add_argument("--manual", action="store_true", help="從 stdin 收件時要求一次性受理")
+    accept_p.add_argument("--project")
+    accept_p.add_argument("--task-id")
+    accept_p.add_argument("--ttl", type=int, default=600)
 
 
 def run_cli(args):
     import base64
+    from agoralib import detach, manualnode
 
     node = Node()
     try:
         if args.node_action == "serve":
-            node.serve(once=args.once)
+            if args.task_id is not None:
+                if not args.once or node._config().get("mode") != "manual":
+                    raise TaskRejected("--task-id 只適用於手動節點的 serve --once")
+                worker = manualnode.launch_once(node, args.task_id)
+                print(json.dumps({"task_id": args.task_id, "pid": worker.pid}))
+            else:
+                node.serve(once=args.once)
+        elif args.node_action == "audit-lan":
+            print(json.dumps(manualnode.audit_windows(args.ssh_port), indent=2))
         elif args.node_action == "queue":
             print(json.dumps(node.list_queue(), ensure_ascii=False, indent=2))
         elif args.node_action == "accept":
+            if args.once:
+                if args.manual or not args.project or not args.task_id:
+                    raise TaskRejected("accept --once 需要 --project 與 --task-id")
+                print(json.dumps(manualnode.open_once(node, args.project, args.task_id, args.ttl)))
+                return
             payload = json.loads(sys.stdin.read())
+            if not isinstance(payload, dict) or "task" not in payload:
+                raise TaskRejected("缺少任務內容")
             task_data = payload["task"]
             bundle_b64 = payload.get("bundle_b64")
-            if bundle_b64 is not None:
-                record = node.accept_snapshot(task_data, base64.b64decode(bundle_b64.encode("ascii")))
+            if isinstance(bundle_b64, str):
+                record = node.accept_snapshot(task_data, base64.b64decode(bundle_b64, validate=True),
+                                              manual=args.manual, token=payload.get("token"))
+            elif args.manual or bundle_b64 is not None:
+                raise TaskRejected("缺少有效的任務快照")
             else:
                 record = node.accept(task_data)
             print(json.dumps(record, ensure_ascii=False, indent=2))
@@ -647,5 +703,5 @@ def run_cli(args):
             print(json.dumps(actions, ensure_ascii=False, indent=2))
             if any(action["action"] == "retry" for action in actions):
                 sys.exit(1)
-    except (NodeBusy, ValueError, OSError) as exc:
+    except (NodeBusy, ValueError, OSError, detach.DetachError) as exc:
         sys.exit(str(exc))
