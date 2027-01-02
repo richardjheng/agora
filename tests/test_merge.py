@@ -8,12 +8,13 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import cli, completions, config, merge, prune, trust, worktree
+from agoralib import cli, completions, config, detach, jobs, merge, prune, trust, worktree
 
 try:
     from . import test_worktree as fixtures
@@ -30,6 +31,24 @@ class MergeTestBase(unittest.TestCase):
     def setUp(self):
         fixtures.WorktreeTests.setUp(self)
         os.environ.pop(cli.NESTED_ENV, None)
+
+    def fake_merge_launch(self, ws):
+        """Run `_merge-worker` in an in-process thread so unit-test mocks apply."""
+        def _launch(argv, cwd, stdout, stderr, append=False, env=None, *, timeout=60):
+            thread_arg = argv[argv.index("_merge-worker") + 1]
+            did = argv[argv.index("--dispatch-id") + 1]
+            jid = argv[argv.index("--job-id") + 1]
+            started = jobs.pid_started(os.getpid()) or time.time()
+            t = threading.Thread(
+                target=lambda: merge.run_merge_worker(
+                    ws, ws.resolve_thread(thread_arg), dispatch_id=did, job_id=jid, accept_takeover=False,
+                ),
+                daemon=True,
+            )
+            t.start()
+            self.addCleanup(t.join, 10)
+            return detach.Takeover(pid=os.getpid(), pid_started=started, method="fake")
+        return _launch
 
     def configure_parties(self):
         config.save(self.root, {
@@ -558,7 +577,9 @@ class TestAgoraMerge(MergeTestBase):
         self.assertTrue(merge.ref_exists(self.root, f"refs/heads/{meta['branch']}"))
         self.assertIn("不回滾", (self.thread / "transcript.md").read_text(encoding="utf-8"))
         out = io.StringIO()
-        with patch.object(merge, "merge_dispatch", return_value=result), patch("sys.stdout", out):
+        with patch.object(merge, "merge_dispatch", return_value=result), \
+                patch.object(merge.detach, "launch", side_effect=self.fake_merge_launch(ws)), \
+                patch("sys.stdout", out):
             with self.assertRaises(SystemExit):
                 merge.cmd_merge(ws, argparse.Namespace(thread=self.thread.name, json=False))
         first = out.getvalue().splitlines()[0]
@@ -1161,7 +1182,9 @@ class TestMergeDependencyPreflight(MergeTestBase):
 
         # cmd_merge prints preflight warnings to stdout
         out = io.StringIO()
-        with patch.object(merge, "merge_dispatch", return_value=result), patch("sys.stdout", out):
+        with patch.object(merge, "merge_dispatch", return_value=result), \
+                patch.object(merge.detach, "launch", side_effect=self.fake_merge_launch(ws)), \
+                patch("sys.stdout", out):
             merge.cmd_merge(ws, argparse.Namespace(thread=self.thread.name, dispatch_id=did, keep=True, delete_branch=False, json=False))
         self.assertIn("未預檢依賴", out.getvalue())
 
@@ -1266,7 +1289,9 @@ class TestIntegrationCheckEvidence(MergeTestBase):
 
         # cmd_merge output lists failed IDs and log path
         out = io.StringIO()
-        with patch.object(merge, "merge_dispatch", return_value=res1), patch("sys.stdout", out):
+        with patch.object(merge, "merge_dispatch", return_value=res1), \
+                patch.object(merge.detach, "launch", side_effect=self.fake_merge_launch(ws)), \
+                patch("sys.stdout", out):
             with self.assertRaises(SystemExit):
                 merge.cmd_merge(ws, argparse.Namespace(thread=self.thread.name, json=False))
         rendered = out.getvalue()
@@ -1383,6 +1408,7 @@ class TestIntegrationCheckEvidence(MergeTestBase):
         out1 = io.StringIO()
         with patch.dict(os.environ, {cli.NESTED_ENV: ""}), \
                 patch.object(merge, "run_main_check", return_value=fake_check) as mock_check, \
+                patch.object(merge.detach, "launch", side_effect=self.fake_merge_launch(ws)), \
                 patch("sys.stdout", out1):
             merge.cmd_merge(ws, argparse.Namespace(
                 thread=self.thread.name, dispatch_id=None, keep=True, delete_branch=False, json=False,
@@ -1399,6 +1425,7 @@ class TestIntegrationCheckEvidence(MergeTestBase):
         out2 = io.StringIO()
         with patch.dict(os.environ, {cli.NESTED_ENV: ""}), \
                 patch.object(merge, "run_main_check", side_effect=AssertionError("should not re-run")), \
+                patch.object(merge.detach, "launch", side_effect=self.fake_merge_launch(ws)), \
                 patch("sys.stdout", out2):
             merge.cmd_merge(ws, argparse.Namespace(
                 thread=self.thread.name, dispatch_id=None, keep=True, delete_branch=False, json=False,

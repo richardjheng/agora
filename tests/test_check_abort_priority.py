@@ -7,13 +7,14 @@ import multiprocessing
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import venv
 from pathlib import Path
 from unittest.mock import patch
 
-from agoralib import baseline, checkqueue, checksummary, cli, completions, config, consent, merge, report, trust, worktree
+from agoralib import baseline, checkqueue, checksummary, cli, completions, config, consent, detach, jobs, merge, report, trust, worktree
 
 try:
     from ._tempdir import ResilientTemporaryDirectory
@@ -318,8 +319,25 @@ class TestCheckAbortAndTimeoutStates(unittest.TestCase):
         self._seed_relay(meta, status="done")
         ws = cli.Workspace(self.root)
         aborted_res = {"exit_code": 1, "status": "aborted", "timeout_seconds": 0, "output_tail": "aborted"}
+
+        def fake_launch(argv, cwd, stdout, stderr, append=False, env=None, *, timeout=60):
+            thread_arg = argv[argv.index("_merge-worker") + 1]
+            did = argv[argv.index("--dispatch-id") + 1]
+            jid = argv[argv.index("--job-id") + 1]
+            started = jobs.pid_started(os.getpid()) or time.time()
+            t = threading.Thread(
+                target=lambda: merge.run_merge_worker(
+                    ws, ws.resolve_thread(thread_arg), dispatch_id=did, job_id=jid, accept_takeover=False,
+                ),
+                daemon=True,
+            )
+            t.start()
+            self.addCleanup(t.join, 10)
+            return detach.Takeover(pid=os.getpid(), pid_started=started, method="fake")
+
         out = io.StringIO()
         with patch.dict(os.environ, {cli.NESTED_ENV: ""}), \
+                patch.object(merge.detach, "launch", side_effect=fake_launch), \
                 patch.object(merge, "run_main_check", return_value=aborted_res), \
                 patch("sys.stdout", out), \
                 self.assertRaises(SystemExit) as caught:

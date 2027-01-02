@@ -154,7 +154,9 @@ class TestMergeIntegrationOwnership(fixtures.MergeTestBase):
                     duplicate.assert_not_called()
 
             with patch.object(merge.socket, "gethostname", return_value="second-host"), \
+                    patch.object(merge.jobs, "pid_started", return_value=real_pid_started), \
                     patch.object(merge, "run_main_check", return_value={"exit_code": 0, "output_tail": "replacement"}) as check, \
+                    patch.object(merge.detach, "launch", side_effect=self.fake_merge_launch(ws)), \
                     patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 cli.cmd_merge(ws, argparse.Namespace(**vars(args), force_recheck=True))
             batch_id = check.call_args.kwargs["batch_id"]
@@ -162,6 +164,7 @@ class TestMergeIntegrationOwnership(fixtures.MergeTestBase):
             self.assertEqual(json.loads(stdout.getvalue())["check_result"]["batch_id"], batch_id)
             return {"exit_code": 0, "output_tail": "original"}
 
+        real_pid_started = merge.jobs.pid_started(os.getpid())
         with patch.object(merge.socket, "gethostname", return_value="first-host"), \
                 patch.object(merge.jobs, "pid_started", return_value=None):
             with self.assertRaisesRegex(merge.MergeCheckBusy, "已被接手，結果已忽略"):

@@ -3398,7 +3398,46 @@ def cmd_status(ws: Workspace, args):
             sender = relay.get("from") or HUMAN
             environment_hint = f"{agora_cmd()} assign {thread.name} --resume {relay['dispatch_id']} --from {sender}"
     integration_checks = merge.integration_checks_in_progress(thread, relay)
+    merge_jobs = merge.merge_jobs_in_thread(thread, relay)
     merge_in_progress = integration_checks.get(relay.get("dispatch_id"))
+    queue_by_batch = {entry["batch_id"]: entry for entry in verifications if entry.get("kind") == "merge"}
+    merge_jobs_payload = {}
+    for did, mjob in merge_jobs.items():
+        mstatus = mjob.get("status")
+        alive_m, reason_code = (
+            merge.merge_job_liveness_status(mjob)
+            if mstatus in merge.MERGE_ACTIVE
+            else (False, "terminal")
+        )
+        batch_id = mjob.get("batch_id") or (integration_checks.get(did) or {}).get("batch_id")
+        verif = queue_by_batch.get(batch_id) if batch_id else None
+        needs_recovery = (
+            (mstatus in merge.MERGE_ACTIVE and alive_m is False)
+            or mstatus in ("interrupted", "check_aborted", "check_timeout", "failed")
+        )
+        merge_jobs_payload[did] = {
+            "job_id": mjob.get("job_id"),
+            "dispatch_id": did,
+            "status": "interrupted" if (mstatus in merge.MERGE_ACTIVE and alive_m is False) else mstatus,
+            "alive": alive_m is True,
+            "liveness": alive_m,
+            "liveness_reason": reason_code,
+            "pid": mjob.get("pid"),
+            "pid_started": mjob.get("pid_started"),
+            "detach_method": mjob.get("detach_method"),
+            "host": mjob.get("host"),
+            "batch_id": batch_id,
+            "priority": (verif or {}).get("priority") or mjob.get("priority") or "normal",
+            "queue_position": (verif or {}).get("queue_position"),
+            "requested_at": mjob.get("requested_at"),
+            "accepted_at": mjob.get("accepted_at"),
+            "finished_at": mjob.get("finished_at"),
+            "error": mjob.get("error"),
+            "recovery_command": mjob.get("recovery_command") or (
+                merge._default_merge_recovery_command(thread, did, mjob) if needs_recovery else None
+            ),
+            **({"verification": verif} if verif is not None else {}),
+        }
     live_baseline_classification = relay.get("baseline_classification")
     if live_baseline_classification is None and relay.get("baseline_comparison"):
         live_baseline_classification = failure_baseline.classification_summary(relay["baseline_comparison"])
@@ -3447,6 +3486,7 @@ def cmd_status(ws: Workspace, args):
                           "baseline_comparison": relay.get("baseline_comparison"),
                           "active_verifications": verifications, "verification_results": check_results,
                           "integration_checks_in_progress": integration_checks,
+                          "merge_jobs": merge_jobs_payload,
                           "targeted_test": targeted_test,
                           "failure_summary": failure_baseline.describe(relay_view),
                           **relay_model_fields(relay), "exit_code": code}
@@ -3473,11 +3513,46 @@ def cmd_status(ws: Workspace, args):
             rec_cmd = relay.get("recovery_command") or _default_recovery_command(thread, relay)
             print(interrupted_label + (f"｜恢復：{rec_cmd}" if rec_cmd else ""))
         merge_batches = {progress["batch_id"] for progress in integration_checks.values()}
-        queue_by_batch = {entry["batch_id"]: entry for entry in verifications if entry.get("kind") == "merge"}
         for verification in verifications:
             if verification.get("batch_id") not in merge_batches:
                 print(checkqueue.activity_summary(verification))
+        active_job_dispatches = set()
+        for dispatch_id, mjob in merge_jobs.items():
+            raw_status = mjob.get("status")
+            info = merge_jobs_payload[dispatch_id]
+            if raw_status in merge.MERGE_ACTIVE:
+                active_job_dispatches.add(dispatch_id)
+                if info["liveness"] is False:
+                    print(f"合併背景 worker 已中斷（分派 {dispatch_id}、PID {info.get('pid') or '未知'}），請重跑：{info['recovery_command']}")
+                elif info["liveness"] is None:
+                    print(f"合併背景 worker 身分未知（分派 {dispatch_id}、PID {info.get('pid') or '未知'}，不判定存活），"
+                          f'可用 agora merge "{thread.name}" --dispatch-id {dispatch_id} --force-recheck')
+                else:
+                    phase_label = {
+                        "starting": "合併 worker 啟動中",
+                        "merging": "合併作業進行中",
+                        "checking": "整合驗證進行中",
+                        "cleaning": "合併後清理中",
+                    }.get(raw_status, "合併作業進行中")
+                    details = checkqueue.integration_progress_details(
+                        {
+                            "batch_id": info.get("batch_id") or info["job_id"],
+                            "pid": info.get("pid"),
+                            "started_at": info.get("accepted_at") or info.get("requested_at") or "",
+                            "priority": info.get("priority") or "normal",
+                        },
+                        info.get("verification"),
+                    )
+                    print(f"{phase_label}（分派 {dispatch_id}、{details}）")
+            elif raw_status in ("interrupted", "check_aborted", "check_timeout") or (
+                raw_status == "failed" and mjob.get("target_moved")
+            ):
+                err = info.get("error") or raw_status
+                rec_cmd = info.get("recovery_command")
+                print(f"合併未完成（分派 {dispatch_id}｜{raw_status}）：{err}" + (f"｜恢復：{rec_cmd}" if rec_cmd else ""))
         for dispatch_id, progress in integration_checks.items():
+            if dispatch_id in active_job_dispatches:
+                continue
             if merge.integration_check_liveness(progress) is False:
                 print(f"整合驗證程序已中斷（未完成），請重跑：agora merge {thread.name} --dispatch-id {dispatch_id}")
             else:
@@ -3636,9 +3711,13 @@ def cmd_check_priority(ws: Workspace, args):
         if isinstance(meta, dict):
             meta["check_priority"] = cp
             merge_rec = meta.get("merge_record")
-            if isinstance(merge_rec, dict) and isinstance(merge_rec.get("check_in_progress"), dict):
-                merge_rec["check_priority"] = cp
-                merge_rec["check_in_progress"]["priority"] = level
+            if isinstance(merge_rec, dict):
+                if isinstance(merge_rec.get("check_in_progress"), dict):
+                    merge_rec["check_priority"] = cp
+                    merge_rec["check_in_progress"]["priority"] = level
+                if isinstance(merge_rec.get("job"), dict) and merge_rec["job"].get("status") in merge.MERGE_ACTIVE:
+                    merge_rec["check_priority"] = cp
+                    merge_rec["job"]["priority"] = level
             worktree.save(meta)
         if isinstance(latest, dict) and (not key or latest.get("dispatch_id") == key):
             latest["check_priority"] = cp
@@ -5523,8 +5602,70 @@ def activity(ws: Workspace) -> List[dict]:
                           "error": relay.get("error"), "recovery_command": rec_cmd,
                           **relay_model_fields(relay)})
         integration_checks = merge.integration_checks_in_progress(thread, state.get("relay") or {})
+        merge_jobs = merge.merge_jobs_in_thread(thread, state.get("relay") or {})
         merge_queue_by_batch = {v.get("batch_id"): v for v in verifications if v.get("kind") == "merge"}
+        handled_merge_dispatches = set()
+        for dispatch_id, mjob in merge_jobs.items():
+            raw_status = mjob.get("status")
+            if raw_status not in merge.MERGE_ACTIVE:
+                continue
+            handled_merge_dispatches.add(dispatch_id)
+            alive_m, reason_code = merge.merge_job_liveness_status(mjob)
+            progress = integration_checks.get(dispatch_id) or {}
+            batch_id = mjob.get("batch_id") or progress.get("batch_id")
+            queued_entry = merge_queue_by_batch.get(batch_id) if batch_id else None
+            merge_priority = (
+                (queued_entry or {}).get("priority")
+                or mjob.get("priority")
+                or progress.get("priority")
+                or "normal"
+            )
+            started_at = mjob.get("accepted_at") or mjob.get("requested_at") or progress.get("started_at")
+            if alive_m is False:
+                merge_status = "interrupted"
+                interrupted = True
+                queue_position = None
+            elif alive_m is None:
+                merge_status = "unknown"
+                interrupted = False
+                queue_position = None
+            elif reason_code == "starting_grace":
+                merge_status = "starting"
+                interrupted = False
+                queue_position = None
+            elif queued_entry is not None and "elapsed_seconds" not in queued_entry:
+                merge_status = "queued"
+                interrupted = False
+                queue_position = queued_entry.get("queue_position")
+            else:
+                merge_status = raw_status
+                interrupted = False
+                queue_position = None
+            item = {
+                "thread": thread.name,
+                "topic": state["topic"],
+                "type": "merge_worker",
+                "dispatch_id": dispatch_id,
+                "job_id": mjob.get("job_id"),
+                "batch_id": batch_id,
+                "host": mjob.get("host"),
+                "pid": mjob.get("pid"),
+                "pid_started": mjob.get("pid_started"),
+                "detach_method": mjob.get("detach_method"),
+                "started_at": started_at,
+                "priority": merge_priority,
+                "status": merge_status,
+                "phase": raw_status,
+                "check_interrupted": interrupted,
+                "queue_position": queue_position,
+                "recovery_command": merge._default_merge_recovery_command(thread, dispatch_id, mjob) if interrupted else None,
+            }
+            if queued_entry is not None:
+                item["verification"] = queued_entry
+            items.append(item)
         for dispatch_id, progress in integration_checks.items():
+            if dispatch_id in handled_merge_dispatches:
+                continue
             interrupted = merge.integration_check_liveness(progress) is False
             queued_entry = merge_queue_by_batch.get(progress.get("batch_id"))
             merge_priority = (
@@ -5610,6 +5751,37 @@ def cmd_activity(ws: Workspace, args):
             rec_cmd = it.get("recovery_command")
             print(f"⏸ {it['thread']}｜{it['topic']}｜{worker_name}｜{label}"
                   + (f"｜恢復：{rec_cmd}" if rec_cmd else ""))
+        elif it["type"] == "merge_worker":
+            if it.get("check_interrupted"):
+                rec_cmd = it.get("recovery_command") or f'agora merge "{it["thread"]}" --dispatch-id {it["dispatch_id"]}'
+                print(f"⚠️ {it['thread']}｜{it['topic']}｜合併背景 worker 已中斷（未完成），請重跑：{rec_cmd}")
+            elif it.get("status") == "unknown":
+                print(f"❓ {it['thread']}｜{it['topic']}｜合併背景 worker 身分未知（分派 {it['dispatch_id']}、PID {it.get('pid') or '未知'}），"
+                      f'請用 agora status "{it["thread"]}" 查看')
+            elif it.get("status") == "queued":
+                details = checkqueue.integration_progress_details(
+                    {"batch_id": it.get("batch_id") or it["job_id"], "pid": it.get("pid"),
+                     "started_at": it.get("started_at") or "", "priority": it.get("priority") or "normal"},
+                    it.get("verification"),
+                )
+                urgent = "【急件】" if it.get("priority") == "urgent" else ""
+                pos = it.get("queue_position")
+                pos_str = f"（第 {pos} 位）" if isinstance(pos, int) and pos > 0 else ""
+                print(f"⏳ {urgent}{it['thread']}｜{it['topic']}｜整合驗證排隊中{pos_str}（分派 {it['dispatch_id']}、{details}）")
+            else:
+                phase_label = {
+                    "starting": "合併 worker 啟動中",
+                    "merging": "合併作業進行中",
+                    "checking": "整合驗證進行中",
+                    "cleaning": "合併後清理中",
+                }.get(it.get("status"), "合併作業進行中")
+                details = checkqueue.integration_progress_details(
+                    {"batch_id": it.get("batch_id") or it["job_id"], "pid": it.get("pid"),
+                     "started_at": it.get("started_at") or "", "priority": it.get("priority") or "normal"},
+                    it.get("verification"),
+                )
+                urgent = "【急件】" if it.get("priority") == "urgent" else ""
+                print(f"🔀 {urgent}{it['thread']}｜{it['topic']}｜{phase_label}（分派 {it['dispatch_id']}、{details}）")
         elif it["type"] == "merge_check":
             if it.get("check_interrupted"):
                 print(f"⚠️ {it['thread']}｜{it['topic']}｜整合驗證程序已中斷（未完成），請重跑：agora merge {it['thread']} --dispatch-id {it['dispatch_id']}")
@@ -6741,6 +6913,7 @@ def _main(argv):
     p.add_argument("--priority", choices=checkqueue.PRIORITIES, help="整合驗證排隊優先序：normal 或 urgent（預設繼承分派優先序，主持方限定）")
     p.add_argument("--priority-reason", help="覆寫整合驗證優先序的理由（--priority urgent 必填）")
     p.add_argument("--from", dest="sender", choices=who, help="記錄操作主持方；預設分派發起方")
+    p.add_argument("--background", action="store_true", help="啟動背景 merge worker 確認接手後立即返回（exit 0）")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_merge)
 
@@ -6876,6 +7049,12 @@ def _main(argv):
     p.add_argument("--dispatch-id")
     p.add_argument("--run-id")
     p.set_defaults(func=cmd_work)
+
+    p = sub.add_parser("_merge-worker", help=argparse.SUPPRESS)
+    p.add_argument("thread")
+    p.add_argument("--dispatch-id", required=True)
+    p.add_argument("--job-id", required=True)
+    p.set_defaults(func=merge.cmd_merge_worker)
 
     p = sub.add_parser("list", help="列出討論串")
     p.set_defaults(func=cmd_list)
