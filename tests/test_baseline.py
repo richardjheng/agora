@@ -13,6 +13,11 @@ import venv
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__:
+    from .test_finalize_worker import use_fake_finalize_launcher
+else:
+    from test_finalize_worker import use_fake_finalize_launcher
+
 from agoralib import baseline, checkqueue, cli, completions, config, trust, worktree
 
 # Optional existing dependency directory for offline integration testing.
@@ -385,6 +390,7 @@ class BaselineTests(unittest.TestCase):
             altered = {**meta, "preexisting_approval": {**approval, field: value}}
             self.assertFalse(baseline.approval_valid(altered, "tree"))
 
+    @use_fake_finalize_launcher
     def test_cli_host_approval_status_and_completion(self):
         meta = self.prepare()
         cli.update_relay(self.thread, **{k: v for k, v in meta.items() if k != "thread"},

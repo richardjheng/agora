@@ -5,6 +5,7 @@ import io
 import json
 import multiprocessing
 import os
+import socket
 import tempfile
 import time
 import unittest
@@ -63,6 +64,23 @@ class WatchFixture(unittest.TestCase):
 
 
 class TestWatch(WatchFixture):
+    def test_finalize_grace_expiry_keeps_original_completion_and_reports_once(self):
+        thread = self.done()
+        state = cli.load_state(thread)
+        finalizer = {**state["relay"], "status": "starting", "finalize_job": True,
+                     "job_id": "manual", "finalize_id": "manual", "host": socket.gethostname(),
+                     "requested_ts": time.time()}
+        state["finalizer"] = finalizer
+        cli.save_state(thread, state)
+        self.assertEqual(completions.deliver(self.root, lambda _: None), (1, True))
+        finalizer["requested_ts"] -= 61
+        cli.save_state(thread, state)
+        reported = []
+        self.assertEqual(completions.deliver(self.root, reported.extend), (1, False))
+        self.assertEqual(reported[0]["job_id"], "manual")
+        self.assertIn("--dispatch-id t1", reported[0]["recovery_command"])
+        self.assertEqual(completions.deliver(self.root, reported.extend), (0, False))
+
     def test_idle_returns_immediately_without_creating_home(self):
         code, out = self.watch()
         self.assertEqual(code, 0)

@@ -4,6 +4,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+if __package__:
+    from .test_finalize_worker import use_fake_finalize_launcher
+else:
+    from test_finalize_worker import use_fake_finalize_launcher
+
 from agoralib import cli, config, merge, trust, worktree
 
 try:
@@ -110,6 +115,7 @@ class CommitPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "awaiting_acceptance"):
             self.accept(meta)
 
+    @use_fake_finalize_launcher
     def test_host_only_guards_and_doc_exemption(self):
         meta = self.pending()
         for env in (

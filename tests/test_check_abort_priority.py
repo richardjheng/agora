@@ -14,6 +14,11 @@ import venv
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__:
+    from .test_finalize_worker import use_fake_finalize_launcher
+else:
+    from test_finalize_worker import use_fake_finalize_launcher
+
 from agoralib import baseline, checkqueue, checksummary, cli, completions, config, consent, detach, jobs, merge, report, trust, worktree
 
 try:
@@ -148,6 +153,7 @@ class TestCheckAbortAndTimeoutStates(unittest.TestCase):
             cli.cmd_work(ws, argparse.Namespace(thread=self.thread.name, dispatch_id=meta["dispatch_id"], run_id=None))
         return cli.load_state(self.thread)["relay"]
 
+    @use_fake_finalize_launcher
     def _run_cmd_finalize_with_check(self, meta, fake_check):
         self._seed_relay(meta, status="stopped")
         ws = cli.Workspace(self.root)
@@ -718,7 +724,7 @@ class TestCheckPriorityQueueAndCLI(unittest.TestCase):
         (Path(meta["worktree"]) / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
         with patch("sys.stdout", io.StringIO()), \
                 patch.object(cli, "run_task_check", return_value={"exit_code": 0, "output_tail": "OK"}):
-            cli.main([
+            use_fake_finalize_launcher(cli.main)([
                 "--workspace", str(self.root), "finalize", "t1", "--dispatch-id", "prio1",
                 "--priority", "normal", "--priority-reason", "改為一般件", "--from", "claude",
             ])

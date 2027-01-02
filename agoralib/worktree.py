@@ -1288,7 +1288,7 @@ def task_tree(meta, *, claim_head=None):
     return _task_tree(target, meta["base_sha"], paths)
 
 
-def recover_commit(meta):
+def recover_commit(meta, *, persist=True):
     """Recover the small interval between updating a ref and saving its SHA."""
     from agoralib import baseline
 
@@ -1327,7 +1327,8 @@ def recover_commit(meta):
     if modern and intent.get("acceptance"):
         meta["acceptance"] = intent["acceptance"]
     meta.pop("commit_intent", None)
-    save(meta)
+    if persist:
+        save(meta)
 
 
 def rules_digest(meta):

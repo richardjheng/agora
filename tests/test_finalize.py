@@ -6,9 +6,15 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+if __package__:
+    from .test_finalize_worker import run_fake_finalize_worker, use_fake_finalize_launcher
+else:
+    from test_finalize_worker import run_fake_finalize_worker, use_fake_finalize_launcher
 
 from agoralib import checkqueue, cli, completions, worktree
 try:
@@ -42,6 +48,7 @@ class FinalizeTests(unittest.TestCase):
     def read_meta(self, meta):
         return json.loads(Path(meta["manifest"]).read_text(encoding="utf-8"))
 
+    @use_fake_finalize_launcher
     def finalize(self, key=None, check=None):
         with patch.dict(os.environ, {cli.NESTED_ENV: ""}), patch("sys.stdout", new_callable=io.StringIO) as output:
             with patch.object(cli, "run_task_check", side_effect=check or (lambda m: {"exit_code": 0})) as run:
@@ -53,6 +60,137 @@ class FinalizeTests(unittest.TestCase):
             self.finalize(key, check)
         self.assertIn(text, str(caught.exception))
         self.assertNotEqual(caught.exception.code, 0)
+
+    def test_background_returns_after_takeover_and_reports_job_id(self):
+        meta = self.retained()
+        args = argparse.Namespace(thread=self.thread.name, background=True)
+        real_launch = run_fake_finalize_worker
+
+        def launch(*args, **kwargs):
+            self.assertEqual(cli.current_relay(self.thread)["status"], "starting")
+            self.assertIsNone(self.read_meta(meta)["commit_sha"])
+            return real_launch(*args, **kwargs)
+
+        with patch.dict(os.environ, {cli.NESTED_ENV: ""}), \
+                patch.object(cli.detach, "launch", side_effect=launch), \
+                patch.object(cli, "run_task_check", return_value={"exit_code": 0}), \
+                patch("sys.stdout", io.StringIO()) as output:
+            self.assertIsNone(cli.cmd_finalize(cli.Workspace(self.root), args))
+        job = cli.load_state(self.thread)["relay"]
+        self.assertIn(job["job_id"], output.getvalue())
+        self.assertIn("watch", output.getvalue())
+
+    def test_caller_interrupted_during_check_worker_finishes_and_watch_reports_once(self):
+        meta = self.retained(status="failed")
+        completions.deliver(self.root, lambda _: None)
+        ws = cli.Workspace(self.root)
+        checking, release = threading.Event(), threading.Event()
+        threads = []
+
+        def check(task):
+            checking.set()
+            if not release.wait(10):
+                raise AssertionError("caller did not release fake check")
+            return {"exit_code": 0}
+
+        def launch(*args, **kwargs):
+            worker = threading.Thread(target=run_fake_finalize_worker, args=args, kwargs=kwargs)
+            threads.append(worker)
+            worker.start()
+            self.assertTrue(checking.wait(10))
+            pid = os.getpid()
+            return cli.detach.Takeover(pid=pid, pid_started=cli.jobs.pid_started(pid), method="fake")
+
+        with patch.dict(os.environ, {cli.NESTED_ENV: ""}), \
+                patch.object(cli.detach, "launch", side_effect=launch), \
+                patch.object(cli, "run_task_check", side_effect=check):
+            try:
+                with patch.object(cli.time, "sleep", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    cli.cmd_finalize(ws, argparse.Namespace(thread=self.thread.name))
+                self.assertEqual(cli.current_relay(self.thread)["status"], "checking")
+                self.assertTrue(completions.snapshot(self.root)[1])
+                self.assertIsNone(self.read_meta(meta)["commit_sha"])
+            finally:
+                release.set()
+                for worker in threads:
+                    worker.join(15)
+                    self.assertFalse(worker.is_alive())
+
+        self.assertIsNotNone(self.read_meta(meta)["commit_sha"])
+        with patch("sys.stdout", io.StringIO()) as output:
+            cli.cmd_watch(ws, argparse.Namespace(timeout=0))
+            self.assertIn("已提交（finalize 重驗通過）", output.getvalue())
+        self.assertEqual(completions.deliver(self.root, lambda _: None), (0, False))
+        items, _ = completions.snapshot(self.root)
+        self.assertEqual({item["status"] for item in items}, {"failed", "done"})
+
+    def test_late_worker_refused_without_git_and_expired_request_reported(self):
+        self.retained()
+        ws = cli.Workspace(self.root)
+        with patch.dict(os.environ, {cli.NESTED_ENV: ""}), \
+                patch.object(cli.detach, "launch", return_value=cli.detach.Takeover(123, 456, "fake")):
+            cli.cmd_finalize(ws, argparse.Namespace(thread=self.thread.name, background=True))
+        state = cli.load_state(self.thread)
+        job = state["finalizer"]
+        job["requested_ts"] -= 61
+        cli.save_state(self.thread, state)
+        self.assertEqual(cli.current_relay(self.thread)["status"], "interrupted")
+        with patch.object(cli.detach, "accept"), patch.object(worktree, "git") as git:
+            with self.assertRaisesRegex(SystemExit, "啟動寬限逾時"):
+                cli.cmd_finalize_worker(ws, argparse.Namespace(thread=self.thread.name,
+                                        dispatch_id=job["dispatch_id"], job_id=job["job_id"]))
+            git.assert_not_called()
+        items, active = completions.snapshot(self.root)
+        self.assertFalse(active)
+        self.assertTrue(any(item.get("job_id") == job["job_id"] and item["status"] == "interrupted"
+                            for item in items))
+
+    def test_finalize_worker_without_creation_time_is_not_reported_alive(self):
+        self.retained()
+        with patch.dict(os.environ, {cli.NESTED_ENV: ""}), \
+                patch.object(cli.detach, "launch", return_value=cli.detach.Takeover(123, 456, "fake")):
+            cli.cmd_finalize(cli.Workspace(self.root), argparse.Namespace(thread=self.thread.name, background=True))
+        state = cli.load_state(self.thread)
+        state["finalizer"].update(status="checking", pid=123, pid_started=456)
+        cli.save_state(self.thread, state)
+        with patch.object(cli.jobs, "pid_alive", side_effect=lambda pid, started=None: pid == 123), \
+                patch.object(cli.jobs, "pid_started", return_value=None):
+            view = cli.current_relay(self.thread)
+            self.assertEqual(view["status"], "interrupted")
+            self.assertIn("建立時間", view["error"])
+            self.assertFalse(completions.snapshot(self.root)[1])
+
+    def test_worker_dies_before_or_after_ref_update_and_recovery_commits_once(self):
+        class WorkerKilled(BaseException):
+            pass
+
+        for after_ref in (False, True):
+            with self.subTest(after_ref=after_ref):
+                meta = self.retained(key=f"death-{after_ref}")
+                real_git = worktree.git
+
+                def git(cwd, command, *args, **kwargs):
+                    if command == "update-ref":
+                        if after_ref:
+                            real_git(cwd, command, *args, **kwargs)
+                        raise WorkerKilled
+                    return real_git(cwd, command, *args, **kwargs)
+
+                with patch.object(worktree, "git", side_effect=git), self.assertRaises(WorkerKilled):
+                    self.finalize(meta["dispatch_id"])
+                state = cli.load_state(self.thread)
+                for key in ("relay", "finalizer"):
+                    state[key].update(pid=99999999, pid_started=123.0)
+                cli.save_state(self.thread, state)
+                self.assertEqual(cli.current_relay(self.thread)["status"], "interrupted")
+                target = Path(meta["worktree"])
+                previous_head = worktree.git(target, "rev-parse", "HEAD")
+                _, run = self.finalize(meta["dispatch_id"])
+                self.assertEqual(run.call_count, 0 if after_ref else 1)
+                sha = self.read_meta(meta)["commit_sha"]
+                if after_ref:
+                    self.assertEqual(sha, previous_head)
+                self.assertEqual(worktree.git(target, "rev-list", "--count", f"{meta['base_sha']}..HEAD"), "1")
 
     def test_paused_dispatch_commits_rechecks_and_updates_relay(self):
         meta = self.retained()
@@ -370,6 +508,7 @@ class FinalizeTests(unittest.TestCase):
         worktree.save(meta)
         self.refused("討論串不符")
 
+    @use_fake_finalize_launcher
     def test_real_frozen_check_runs_in_task_environment(self):
         meta = self.retained()
         self.venv(meta)

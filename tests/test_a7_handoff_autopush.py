@@ -14,8 +14,10 @@ from agoralib import cli, completions, consent, handoff, report, trust, worktree
 
 try:
     from ._tempdir import ResilientTemporaryDirectory
+    from .test_finalize_worker import use_fake_finalize_launcher
 except ImportError:
     from _tempdir import ResilientTemporaryDirectory
+    from test_finalize_worker import use_fake_finalize_launcher
 
 
 class HandoffFormattingTests(unittest.TestCase):
@@ -93,6 +95,7 @@ class HandoffMissingOriginTests(unittest.TestCase):
         )
         return result.stdout.strip()
 
+    @use_fake_finalize_launcher
     def test_missing_origin_skips_without_handoff_and_fails_with_handoff(self):
         with ResilientTemporaryDirectory(prefix="agora-a7-noorigin-") as folder:
             base = Path(folder).resolve()

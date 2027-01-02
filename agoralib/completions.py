@@ -87,6 +87,27 @@ def archive(thread, kind, record, topic=""):
         atomic_write(thread.parent.parent / "completions" / f"{item['id']}.json", item)
 
 
+def finalize_view(thread, record):
+    """Project detached finalize liveness without changing the dispatch records."""
+    import socket
+    from agoralib import merge
+
+    if record.get("status") not in RELAY_ACTIVE:
+        return record
+    alive, reason = merge.merge_job_liveness_status(record)
+    if alive is True:
+        return record
+    if alive is None and (record.get("host") or "").casefold() != socket.gethostname().casefold():
+        return {**record, "status": "unknown"}
+    error = {
+        "start_timeout": "finalize worker 啟動寬限逾時（60 秒內未接手）",
+        "unknown": "finalize 背景 worker 程序身分不明（無法確認建立時間）",
+        "dead": "finalize 背景 worker 程序已中斷（未完成）",
+    }[reason]
+    return {**record, "status": "interrupted", "error": error,
+            "recovery_command": f'agora finalize "{thread.name}" --dispatch-id {record["dispatch_id"]}'}
+
+
 def snapshot(root):
     """Read current and archived results, detecting dead workers without editing them."""
     home = root / ".agora"
@@ -107,6 +128,11 @@ def snapshot(root):
                              ("relay", state.get("finalizer") or {}), ("discussion", job)):
             if not isinstance(record, dict):
                 continue
+            if record.get("finalize_job"):
+                record = finalize_view(thread, record)
+                if record["status"] in RELAY_ACTIVE:
+                    active = True
+                    continue
             running = RELAY_ACTIVE if kind == "relay" else jobs.RUNNING
             if record.get("status") in running:
                 started = record.get("started_ts") or 0
@@ -327,7 +353,7 @@ def describe(item):
         merge_summary = checkqueue.interruption_summary(merge_rec.get("check_result"))
     thread_arg = f'"{item["thread"]}" --dispatch-id {identity}'
     recovery = item.get("recovery_command")
-    if status in checkqueue.RELAY_INTERRUPTED_STATUSES:
+    if status in checkqueue.RELAY_INTERRUPTED_STATUSES or (status == "interrupted" and item.get("finalize_id")):
         next_step = f"重新執行 {recovery or f'agora finalize {thread_arg}'}"
     elif check_summary or checkqueue.interruption_summary(baseline_result):
         next_step = f"重新執行 {recovery or f'agora finalize {thread_arg}'}"

@@ -8,6 +8,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__:
+    from .test_finalize_worker import use_fake_finalize_launcher
+else:
+    from test_finalize_worker import use_fake_finalize_launcher
+
 from agoralib import cli, config, merge, trust, worktree
 
 try:
@@ -74,6 +79,7 @@ class DocEditAndConfirmationTests(unittest.TestCase):
     def _read_meta(self, meta):
         return json.loads(Path(meta["manifest"]).read_text(encoding="utf-8"))
 
+    @use_fake_finalize_launcher
     def _finalize_cli(self, key="doc1", **kwargs):
         ns = argparse.Namespace(
             thread=self.thread.name,
