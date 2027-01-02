@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from agoralib import config, jobs
+from agoralib import config, jobs, machine
 from agoralib.atomicfile import atomic_write_text
 
 SLOTS_DIRNAME = "check-slots"
@@ -37,7 +37,8 @@ PRIORITY_RANK = {"normal": 0, "urgent": 1}
 DEFAULT_OUTPUT_TAIL_CHARS = 3000
 _QUEUE_LINE_PATTERNS = (
     re.compile(r"^等待驗證中（(?:急件，)?第 \d+ 位，前面：.+）$"),
-    re.compile(r"^(?:已取得驗證槽位，)?開始驗證（(?:急件；)?[^；]+；槽位 \d+/\d+）$"),
+    re.compile(r"^等待機器准入中（第 \d+ 位，目前持有者：.+）$"),
+    re.compile(r"^(?:已取得驗證槽位，|已取得機器准入，)?開始驗證（(?:急件；)?[^；]+；槽位 \d+/\d+）$"),
 )
 
 
@@ -129,6 +130,17 @@ def activity_summary(entry, *, include_kind=True):
     kind = {"check": "完整驗證", "merge": "整合驗證", "baseline": "基準重跑"}[entry["kind"]] if include_kind else ""
     urgent = "【急件】" if entry.get("priority") == "urgent" else ""
     slow = "【偏慢】" if entry.get("slow") else ""
+    if entry.get("waiting_machine"):
+        mw = entry.get("machine_wait") or {}
+        parts = []
+        pos = mw.get("position")
+        if isinstance(pos, int) and pos > 0:
+            parts.append(f"第 {pos} 位")
+        holder_brief = mw.get("holder_brief")
+        if holder_brief:
+            parts.append(f"佔用者：{holder_brief}")
+        detail = f"（{'，'.join(parts)}）" if parts else ""
+        return f"{urgent}{kind}等待機器准入{detail}"
     if "elapsed_seconds" not in entry:
         pos = entry.get("queue_position")
         waited = entry.get("waited_seconds")
@@ -524,12 +536,17 @@ def acquire_slot(
     verification: Optional[Verification] = None,
     priority: str = "normal",
     trust_check: Optional[Callable[[], None]] = None,
+    machine_admission: Optional[bool] = None,
 ):
     """取得跨分派驗證槽位（支援 normal／urgent 優先序，同級 FIFO），離開（含例外／KeyboardInterrupt／SystemExit）時必釋放。"""
     control_root = Path(control_root).resolve()
     directory = slots_dir(control_root, dirname=dirname)
     effective_limit = _normalize_limit(control_root, limit)
     effective_priority = verification.priority if verification is not None else normalize_priority(priority)
+    use_machine = (
+        machine_admission if machine_admission is not None
+        else (verification is not None and dirname == SLOTS_DIRNAME)
+    )
     emit = output or (lambda msg: print(msg, flush=True))
 
     if stop_check is not None and stop_check():
@@ -597,7 +614,11 @@ def acquire_slot(
                         trust_check()
                     started_at = jobs.now_str()
                     started_monotonic = time.monotonic()
-                    slot_entry = {**entry, "started_at": started_at, "started_ts": time.time()}
+                    slot_entry = (
+                        {**entry, "waiting_machine": True}
+                        if use_machine
+                        else {**entry, "started_at": started_at, "started_ts": time.time()}
+                    )
                     _write_entry(slot_path, slot_entry)
                     wait_path.unlink(missing_ok=True)
                     acquired = True
@@ -608,9 +629,6 @@ def acquire_slot(
                     ahead_text = _format_ahead(ahead)
 
             if acquired:
-                prefix = "已取得驗證槽位，開始驗證" if waited else "開始驗證"
-                priority_tag = "急件；" if cur_priority == "urgent" else ""
-                emit(f"{prefix}（{priority_tag}{started_at}；槽位 {active_count}/{effective_limit}）")
                 break
 
             waited = True
@@ -624,13 +642,78 @@ def acquire_slot(
                 last_priority = cur_priority
             time.sleep(poll_interval)
 
-        yield {
-            "seq": seq,
-            "pid": pid,
-            "slot_path": slot_path,
-            "started_at": started_at,
-            "started_monotonic": started_monotonic,
-            "limit": effective_limit,
-        }
+        priority_tag = "急件；" if cur_priority == "urgent" else ""
+        if not use_machine:
+            prefix = "已取得驗證槽位，開始驗證" if waited else "開始驗證"
+            emit(f"{prefix}（{priority_tag}{started_at}；槽位 {active_count}/{effective_limit}）")
+            yield {
+                "seq": seq,
+                "pid": pid,
+                "slot_path": slot_path,
+                "started_at": started_at,
+                "started_monotonic": started_monotonic,
+                "limit": effective_limit,
+            }
+        else:
+            machine_waited = False
+            source_label = f"{control_root.name}/{label}" if label and label != control_root.name else (label or control_root.name)
+            q_timeout = config.machine_queue_timeout_seconds(control_root)
+
+            def _machine_stop() -> bool:
+                if stop_check is not None and stop_check():
+                    return True
+                if verification is not None:
+                    with _queue_lock(directory):
+                        cur = _read_entry(slot_path) or {}
+                        if cur.get("abort_check"):
+                            verification.status = "aborted"
+                            return True
+                return False
+
+            def _on_machine_wait(info: dict) -> None:
+                nonlocal machine_waited
+                machine_waited = True
+                holder_brief = machine.format_holder_brief(info.get("holder"))
+                with _queue_lock(directory):
+                    cur = _read_entry(slot_path) or slot_entry
+                    _write_entry(slot_path, {
+                        **cur,
+                        "waiting_machine": True,
+                        "machine_wait": {"position": info.get("position"), "holder_brief": holder_brief},
+                    })
+                emit(f"等待機器准入中（第 {info.get('position')} 位，目前持有者：{holder_brief}）")
+
+            try:
+                with machine.acquire_admission(
+                    source=source_label,
+                    job_class=machine.DEFAULT_CLASS,
+                    queue_timeout=q_timeout,
+                    stop_check=_machine_stop,
+                    on_wait=_on_machine_wait,
+                    poll_interval=poll_interval,
+                    report_interval=report_interval,
+                ):
+                    started_at = jobs.now_str()
+                    started_monotonic = time.monotonic()
+                    with _queue_lock(directory):
+                        cur = _read_entry(slot_path) or slot_entry
+                        cur.pop("waiting_machine", None)
+                        cur.pop("machine_wait", None)
+                        _write_entry(slot_path, {**cur, "started_at": started_at, "started_ts": time.time()})
+                    prefix = (
+                        "已取得機器准入，開始驗證" if machine_waited
+                        else ("已取得驗證槽位，開始驗證" if waited else "開始驗證")
+                    )
+                    emit(f"{prefix}（{priority_tag}{started_at}；槽位 {active_count}/{effective_limit}）")
+                    yield {
+                        "seq": seq,
+                        "pid": pid,
+                        "slot_path": slot_path,
+                        "started_at": started_at,
+                        "started_monotonic": started_monotonic,
+                        "limit": effective_limit,
+                    }
+            except machine.MachineAdmissionAborted as exc:
+                raise CheckStopped(str(exc)) from None
     finally:
         _cleanup(directory, slot_path, wait_path)

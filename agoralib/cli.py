@@ -42,7 +42,7 @@ try:
 except ImportError:  # Python 3.9 and 3.10
     tomllib = None
 
-from agoralib import __version__, approval, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, timeline, trust, worktree
+from agoralib import __version__, approval, bridge, checkqueue, checksummary, commitdoc, completions, config, consent, ghapp, jobs, machine, merge, models, prune, quota, report, routing, sandbox, shares, snapshot, targeted, timeline, trust, worktree
 from agoralib import baseline as failure_baseline
 from agoralib import detach, executables
 from agoralib.atomicfile import atomic_write_text
@@ -5908,6 +5908,15 @@ def activity(ws: Workspace) -> List[dict]:
             if queued_entry is not None:
                 item["verification"] = queued_entry
             items.append(item)
+    try:
+        m_status = machine.get_status()
+    except machine.MachineAdmissionError:
+        m_status = None
+    if m_status:
+        if m_status.get("held") and m_status.get("holder"):
+            items.append({"type": "machine_holder", "machine_id": m_status["machine_id"], **m_status["holder"]})
+        for w in m_status.get("waiters") or []:
+            items.append({"type": "machine_waiter", "machine_id": m_status["machine_id"], **w})
     return items
 
 
@@ -6003,6 +6012,12 @@ def cmd_activity(ws: Workspace, args):
                 details = checkqueue.integration_progress_details(it, it.get("verification"))
                 urgent = "【急件】" if it.get("priority") == "urgent" else ""
                 print(f"🔍 {urgent}{it['thread']}｜{it['topic']}｜整合驗證進行中（分派 {it['dispatch_id']}、{details}）")
+        elif it["type"] == "machine_holder":
+            elapsed = machine.format_duration(it["elapsed_seconds"]) if it.get("elapsed_seconds") is not None else "未知"
+            print(f"🔒 機器准入持有者｜{it['source']}｜類別 {it['class']}｜PID {it.get('pid') or '未知'}（{it.get('pid_status', '未知')}）｜已執行 {elapsed}")
+        elif it["type"] == "machine_waiter":
+            waited = machine.format_duration(it["waited_seconds"]) if it.get("waited_seconds") is not None else "未知"
+            print(f"⏳ 機器准入排隊第 {it['position']} 位｜{it['source']}｜類別 {it['class']}｜PID {it.get('pid') or '未知'}（{it.get('pid_status', '未知')}）｜已等 {waited}")
         else:
             wait = f"，等到 {quota.fmt_time(it['waiting_until'])}" if it.get("waiting_until") else ""
             urgent = "【急件】" if (it.get("priority") == "urgent" or checkqueue.record_priority(it) == "urgent") else ""
@@ -7394,9 +7409,10 @@ def _main(argv):
 
     node.register_cli(sub)
     nodes.register_cli(sub)
+    machine.register_cli(sub)
     args = parser.parse_args(argv)
-    if args.command in ("node", "nodes"):
-        (node if args.command == "node" else nodes).run_cli(args)
+    if args.command in ("node", "nodes", "machine"):
+        ({"node": node, "nodes": nodes, "machine": machine}[args.command]).run_cli(args)
         if sys.stdout is not None:
             sys.stdout.flush()
         return

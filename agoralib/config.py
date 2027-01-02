@@ -52,6 +52,7 @@ SANDBOX_PARTIES = ("codex",)
 CHECK_FRAMEWORK_OUTPUTS = ("unittest", "pytest")
 CHECK_FRAMEWORK_TARGET_FORMATS = ("path", "module")
 DEFAULT_CHECK_TIMEOUT_SECONDS = 7200
+DEFAULT_MACHINE_QUEUE_TIMEOUT_SECONDS = 14400
 DEFAULT_PREVENT_SLEEP_DURING_CHECK = True
 DEFAULT_DEPENDENCY_CACHE_HOURS = 24
 DEFAULT_SLOW_THRESHOLDS = {
@@ -438,6 +439,16 @@ def check_timeout_seconds(data: dict) -> int:
     if type(value) is not int or value < 0:
         raise ValueError("check_timeout_seconds 必須是非負整數（0 表示不限）")
     return value
+
+
+def machine_queue_timeout_seconds(root: Path, data: Optional[dict] = None) -> int:
+    """機器准入排隊上限（秒）；0 表示不限，預設 14400 秒（4 小時，足以容納多輪重負載排隊且避免無限卡死）。"""
+    raw = (load(root) if data is None else data).get(
+        "machine_queue_timeout_seconds", DEFAULT_MACHINE_QUEUE_TIMEOUT_SECONDS
+    )
+    if type(raw) is not int or raw < 0:
+        raise ValueError("machine_queue_timeout_seconds 必須是非負整數（0 表示不限）")
+    return raw
 
 
 def slow_thresholds(root: Path, data: Optional[dict] = None) -> dict:

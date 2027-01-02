@@ -62,7 +62,8 @@ def _cmd_check_worker(work_root: str, env_overrides: dict, out_file: str):
     """子程序：執行 cli.cmd_check，將 stdout/stderr 與 exit code 寫入 out_file。"""
     buf = io.StringIO()
     code = 0
-    with patch.dict(os.environ, env_overrides, clear=True), patch("sys.stdout", buf), patch("sys.stderr", buf):
+    merged_env = {"AGORA_MACHINE_LOCK_PATH": str(Path(work_root) / ".agora" / "machine-test.lock"), **env_overrides}
+    with patch.dict(os.environ, merged_env, clear=True), patch("sys.stdout", buf), patch("sys.stderr", buf):
         try:
             ws = cli.Workspace(Path(work_root))
             cli.cmd_check(ws, argparse.Namespace(task=None))

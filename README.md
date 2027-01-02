@@ -105,6 +105,8 @@ $A check-priority <id> [--dispatch-id <分派ID>] {normal|urgent} --priority-rea
 $A recall <id> [--wait [秒數]]                       # 請接手方停止；--wait 等到真的停止（預設最多 600 秒）
 $A recall <id> --abort-check [--wait [秒數]]         # 主持方要求中止該討論串的驗證（狀態為 check_aborted，成果保留）
 $A check                                            # 工作區驗證（語法檢查＋測試）
+$A machine run [--class heavy] [--source <來源>] [--queue-timeout <秒>] -- <命令…>  # 取得單機重負載准入並執行命令
+$A machine status [--json]                          # 顯示目前機器准入的持有者與排隊者
 $A commit-check <訊息檔> | --rev <commit>            # 依 commit_doc 檢查提交訊息（可選用為 git commit-msg hook）
 $A test                                             # 隔離分派內跑相關測試（讀 test-targets.txt 或依變更自動挑選；不作為提交依據）
 $A build                                            # 專案建置（.agora/config.json 的 build 指令）
@@ -233,6 +235,7 @@ manifest 保存兩份診斷結果、時間、log 及核准理由；commit 記錄
 - `recall` 依當時狀態說明多久會停：等待額度時約 1 分鐘內（每分鐘檢查一次）；正在執行某一輪時，要等這一輪結束（會顯示第幾輪、已執行多久）。
   可用 `agora recall <討論串> --wait 540` 等到真的停止。停止或完成時 exit code 0，以其他狀態結束為 1，逾時為 2。
 - **驗證排隊與不要中斷**：`agora check` 跨分派依控制根目錄 `.agora/config.json` 的 `check_concurrency`（預設 1）排隊，支援兩級優先序 `normal`（預設）與 `urgent`（急件）：升格順序為 `(urgent 優先, seq 遞增)`，同級維持 FIFO，只重排等待者，不中斷執行中批次、不做 aging。排隊訊息與 `activity` 會標示「急件」。排隊或執行中不要中斷，也不要因為耗時久就改判失敗。
+  - **單機重負載准入（machine admission）**：完整驗證（`agora check`、收尾、整合驗證、`agora check --task`）在取得專案槽之後、實際執行驗證指令前，會再向本機共用目錄（Windows 預設 `C:\ProgramData\agora\machine\heavy.lock`，macOS／Linux 為 `/tmp/agora/machine/heavy.lock`，可用 `AGORA_MACHINE_LOCK_PATH` 覆寫）取得單機獨占准入，並將執行逾時自取得准入後起算；`agora test` 局部測試不納入。排隊上限可由 `.agora/config.json` 的 `machine_queue_timeout_seconds` 設定（預設 14400 秒／4 小時，0 表示不限）；外部工具或壓測可經 `agora machine run --source <來源> -- <命令…>` 共用同一准入（設 `AGORA_MACHINE_ADMISSION` 支援同機同程序樹巢狀沿用），`agora machine status` 與 `agora activity` 會顯示持有者與排隊者。
   - **主持方限定優先序**：`assign`（含 `--resume`）、`finalize`、`merge` 可加 `--priority {normal,urgent} --priority-reason "<理由>"`（`urgent` 理由必填，不共用既有 `--reason`）；已排隊項目可用 `agora check-priority <討論串> [--dispatch-id <分派ID>] {normal,urgent} --priority-reason "<理由>"` 原地調整排隊順序與分派紀錄（之後的收尾與重跑沿用）。分派環境（`AGORA_DISPATCH_MANIFEST`／`AGORA_DISPATCH_ID`／`AGORA_WORKTREE`）或 `AGORA_INVOKED=1` 一律拒絕。基準重跑繼承所屬收尾的優先序；`merge` 預設繼承分派優先序，可用 `--priority` 覆寫。優先序紀錄為 `check_priority={level, reason, by, time}` 並寫入 `progress.md`。
   - **中止／逾時狀態與恢復**：完整驗證明顯異常時，主持方可執行 `agora recall <討論串> --abort-check`。排隊中的驗證會退出，執行中的驗證會自行結束程序樹，確認退出後釋放槽位。中止要求僅適用於當下的批次。主持方中止後的終態為 `check_aborted`、驗證逾時為 `check_timeout`（皆不起草問題回報，成果保留，`status`／`activity`／`watch` 顯示「驗證已由主持方中止（成果保留）」／「驗證逾時（上限 N 秒，成果保留）」並附恢復指令，且於 relay 寫入 `recovery_command`）。恢復指令依階段：完整驗證用 `agora finalize "<討論串>" --dispatch-id <分派ID>`；`merge` 整合驗證中止用 `agora merge "<討論串>" --dispatch-id <分派ID>`；基準重跑中止則維持 `check_failed` 並標示「基準比對未完成」，不覆蓋為主驗證中止。
 - **驗證期間防自動睡眠**。控制根目錄的 `.agora/config.json` 中，`prevent_sleep_during_check` 預設為 `true`。Windows 執行完整驗證指令期間會阻止系統因閒置而自動睡眠，指令結束後恢復原本的執行狀態。排隊、手動睡眠與關機均不受影響。設為 `false` 可停用，Linux 和 macOS 不會呼叫電源 API。
