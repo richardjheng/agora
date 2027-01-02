@@ -15,17 +15,14 @@
 - **進行中**：討論串顯示誰正在回覆（例如「Codex 回覆中 3 分鐘」），狀態列顯示進行中的討論與分派數量，完成或中斷時通知。
   討論在背景執行，關閉視窗也會繼續；進度通知按取消只是停止等待，要停止討論請在討論串上按右鍵「停止討論」。
 - **即時回覆**：AI 回覆或接手工作時，討論串上的「開啟即時回覆」按鈕會開啟進行中的內容（文字與讀檔、執行指令等動作），完成後才正式寫進逐字稿；進度通知也會顯示目前的動作。
-- **工作區信任與受限模式**：`.agora` 設定視同程式碼。VS Code 處於 Restricted Mode 時，擴充套件會停用執行設定指令與啟動任務的功能。當 Agora 拒絕未信任的工作區時，可按「審閱並信任（agora trust）」開啟整合終端，在終端審閱設定並輸入 `y`。指令結束後，擴充套件會重新查詢信任狀態。
-- **版本**：面板底部顯示 Agora 核心與擴充套件的版本；兩者不一致時提示重新打包安裝擴充套件。
+- **工作區信任與受限模式**：VS Code 處於 Restricted Mode 時，Agora 面板停用 CLI 指令，可用「管理工作區信任」調整。Agora 也會在執行專案設定的命令或套用受保護權限前檢查自己的信任紀錄。既有工作區升級後須由使用者本人核准，受保護設定變更後須重新核准。收到 Agora 的信任提示時，按「審閱並信任（agora trust）」開啟整合終端，審閱設定後輸入 `y`。指令結束後，擴充套件會重新查詢信任狀態。
+- **版本**：面板底部顯示 Agora 核心與擴充套件版本，方便確認目前使用的版本。
 - **狀態列**：顯示參與中 AI 的剩餘額度，低於門檻時變色。
-
-所有動作都透過 `agora.py` 執行，擴充套件本身不保存任何設定。
+  額度面板列出 AGY 模型額度池、目前模型、剩餘百分比與更新時間。按「更新模型與額度」可重新取得清單。「此專案近 7 天用量」取自 Agora 觀測紀錄。
 
 ## 安裝
 
-v0.2.24：額度面板直接列出所有 AGY 模型額度池，標示目前模型、剩餘百分比小數與更新時間。按「更新模型與額度」可重新取得清單；「此專案近 7 天用量」僅包含 Agora 觀測紀錄，不代表帳號總用量。
-
-只需要 Python 3.9 以上與這個擴充套件：
+使用內建核心需要 Python 3.9 以上。
 
 第一次安裝：下載並安裝 [GitHub Releases](https://github.com/richardjheng/agora/releases) 最新的 `.vsix`（Antigravity 等 VSCode 分支把 `code` 換成它們自己的指令）。
 
@@ -41,10 +38,14 @@ url=$(curl -fsSL https://api.github.com/repos/richardjheng/agora/releases/latest
 curl -fsSL "$url" -o /tmp/agora.vsix && code --install-extension /tmp/agora.vsix
 ```
 
-之後由擴充套件自己更新：用 `.vsix` 安裝的擴充套件不在擴充套件商店上，VSCode 本身的自動更新不會更新它，
-所以 Agora 啟動後與每 6 小時查一次 GitHub 最新的 Release，有新版就下載安裝，重新載入視窗後生效。
-設定 `agora.autoUpdate` 可改成只通知（`notify`）或關閉（`off`）；隨時可以執行「Agora: 檢查擴充套件更新」。
-從原始碼載入（開發模式）時不檢查更新。發佈新版時，Release 的 tag 要是 `v<版本>`，並附上 `agora-<版本>.vsix`。
+## 更新與修復
+
+- **定期檢查更新**：擴充套件預設在啟動後與每 6 小時檢查 GitHub Releases，有新版便會下載、驗證與安裝，完成後提示重新載入視窗。`agora.autoUpdate` 可設為 `notify`（只通知）或 `off`（關閉定期檢查）。也可從指令面板執行「Agora: 檢查擴充套件更新」。從原始碼載入時停用定期檢查和這項指令。
+- **更新 Agora**：面板的一鍵更新會在安裝新版擴充套件後自動重新載入視窗，再同步內建核心、執行 `agora install` 更新此專案的 skills、hook 與權限，並以 `agora install --status` 驗收。若沒有新版，會直接補齊專案檔案。有討論或分派進行時，可以選擇等工作結束再更新。若面板使用其他版本的核心，例如透過 `pip install -e` 安裝的開發版，會先詢問要切換到內建核心或繼續使用目前核心。
+- **重新下載修復**：從面板或指令面板執行，可重新下載並安裝同版 VSIX，再補齊專案檔案。
+- **VSIX 驗證**：上述流程透過擴充套件下載 VSIX 時，GitHub Release 的 `.vsix` 資產須提供有效的 SHA-256 `digest`，且須與下載檔案相符，通過後才交由 VS Code 安裝。缺少有效 digest 或比對不符時會中止，並提供開啟 Releases 頁面的選項。發佈新版時，Release 標籤採 `v<版本>` 並附上 `agora-<版本>.vsix`。
+
+## 核心與執行檔
 
 設定 `agora.pythonPath` 保持預設的 `python` 時，擴充套件會自動尋找 Python：PATH 上的 Python（略過 Microsoft Store 的佔位程式）→ 常見安裝位置 → `py` 啟動器。
 都找不到時面板會說明找不到 Python；可以在設定中填入 `python.exe` 的完整路徑。
@@ -56,8 +57,10 @@ curl -fsSL "$url" -o /tmp/agora.vsix && code --install-extension /tmp/agora.vsix
 執行 Agora 的方式依序為：
 
 1. 設定 `agora.root` 指定的資料夾（含 `agora.py`）
-2. PATH 上的 `agora` 指令（在 Agora 原始碼資料夾執行 `pip install -e .`，適合修改 Agora 本身時使用）
+2. 可信 PATH 上的 `agora` 指令（在 Agora 原始碼資料夾執行 `pip install -e .`，適合修改 Agora 本身時使用）
 3. 內建的核心（`~/.agora/core`）
+
+擴充套件從 PATH 尋找 `agora` 或 Git 時會排除相對路徑及工作區與分派 worktree 內的執行檔。若需指定 Python，請在使用者設定填入可信安裝的完整路徑。核心也會驗證 `CLAUDE_PATH`、`CODEX_PATH` 和 `AGY_PATH` 指向工作區外可執行的絕對路徑。Windows 上取消等待時，擴充套件會從 System32 呼叫 `taskkill.exe` 終止用於等待的程序樹，無法呼叫時會改為終止直接啟動的程序。
 
 自己打包：
 
