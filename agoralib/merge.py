@@ -49,6 +49,7 @@ IN_PROGRESS_FILES = (
 MERGE_ACTIVE = ("starting", "running", "merging", "checking", "cleaning")
 MERGE_TERMINAL = ("done", "failed", "interrupted", "check_aborted", "check_timeout")
 MERGE_START_GRACE = 60
+MANIFEST_READ_RETRY_TIMEOUT = 5.0
 
 
 class MergeError(RuntimeError):
@@ -2321,17 +2322,26 @@ def wait_merge_worker(
     job_id: str,
     *,
     poll_interval: float = 0.1,
+    read_retry_timeout: float = MANIFEST_READ_RETRY_TIMEOUT,
 ) -> dict:
     """Poll a launched merge worker until completion, takeover, or interruption."""
     from agoralib import cli
 
     root = ws.control_root.resolve()
     manifest_path = thread / "dispatches" / dispatch_id / "manifest.json"
+    read_failed_since: Optional[float] = None
     while True:
         try:
             meta = completions.read_object(manifest_path)
         except (OSError, ValueError):
-            meta = {}
+            now = time.monotonic()
+            if read_failed_since is None:
+                read_failed_since = now
+            if now - read_failed_since >= read_retry_timeout:
+                raise
+            time.sleep(poll_interval)
+            continue
+        read_failed_since = None
         merge_rec = meta.get("merge_record") or {}
         job = merge_rec.get("job")
         if not isinstance(job, dict) or job.get("job_id") != job_id:

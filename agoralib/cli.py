@@ -2386,14 +2386,25 @@ def cmd_finalize(ws: Workspace, args):
             print(f"finalize 背景作業 {job_id} 已接手（PID {takeover.pid}）。")
             print(f'查詢：{agora_cmd()} status "{thread.name}" 或 {agora_cmd()} watch')
             return
+        read_failed_since: Optional[float] = None
         while True:
-            result = completions.read_object(result_path)
-            if "exit_code" in result:
-                print(result["stdout"], end="")
-                if result["exit_code"]:
-                    sys.exit(result["error"] or result["exit_code"])
-                return
-            current = load_state(thread).get("finalizer") or {}
+            try:
+                result = completions.read_object(result_path)
+                if "exit_code" in result:
+                    print(result["stdout"], end="")
+                    if result["exit_code"]:
+                        sys.exit(result["error"] or result["exit_code"])
+                    return
+                current = load_state(thread).get("finalizer") or {}
+            except (OSError, ValueError):
+                now = time.monotonic()
+                if read_failed_since is None:
+                    read_failed_since = now
+                if now - read_failed_since >= merge.MANIFEST_READ_RETRY_TIMEOUT:
+                    raise
+                time.sleep(0.1)
+                continue
+            read_failed_since = None
             if current.get("job_id") != job_id:
                 current = {**job, "status": "checking", "pid": takeover.pid,
                            "pid_started": takeover.pid_started}

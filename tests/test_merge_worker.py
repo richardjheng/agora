@@ -737,6 +737,82 @@ class TestMergeWorkerInterruptionRecoveryAndGuards(MergeWorkerTestBase):
             self.assertIn(f"PID {os.getpid()}", srendered)
             self.assertIn("第 2 位", srendered)
 
+    def test_wait_merge_worker_retries_transient_manifest_read_errors(self):
+        self.make_committed_dispatch("d1")
+        mpath = self.thread / "dispatches" / "d1" / "manifest.json"
+        active_meta = json.loads(mpath.read_text(encoding="utf-8"))
+        active_meta["merge_record"] = {
+            "job": {
+                "job_id": "merge-retry-1",
+                "dispatch_id": "d1",
+                "status": "checking",
+                "pid": os.getpid(),
+                "pid_started": jobs.pid_started(os.getpid()),
+                "host": socket.gethostname(),
+                "requested_ts": time.time(),
+            }
+        }
+        done_meta = {
+            **active_meta,
+            "merge_record": {
+                "job": {
+                    **active_meta["merge_record"]["job"],
+                    "status": "done",
+                    "exit_code": 0,
+                }
+            },
+        }
+        responses = [
+            PermissionError("sharing violation"),
+            json.JSONDecodeError("Expecting value", "", 0),
+            active_meta,
+            OSError("transient read failure"),
+            done_meta,
+        ]
+        calls = 0
+
+        def _flaky_read(path):
+            nonlocal calls
+            item = responses[calls]
+            calls += 1
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        with patch.object(merge.completions, "read_object", side_effect=_flaky_read):
+            job = merge.wait_merge_worker(
+                self.ws, self.thread, "d1", "merge-retry-1", poll_interval=0.01,
+            )
+        self.assertEqual(calls, 5)
+        self.assertEqual(job["status"], "done")
+
+    def test_wait_merge_worker_raises_when_manifest_read_errors_exceed_timeout(self):
+        self.make_committed_dispatch("d1")
+        with patch.object(merge.completions, "read_object", side_effect=OSError("locked")):
+            with self.assertRaises(OSError):
+                merge.wait_merge_worker(
+                    self.ws,
+                    self.thread,
+                    "d1",
+                    "merge-retry-timeout",
+                    poll_interval=0.01,
+                    read_retry_timeout=0.03,
+                )
+
+    def test_wait_merge_worker_raises_busy_on_actual_takeover_or_missing_job(self):
+        self.make_committed_dispatch("d1")
+        with patch.object(
+            merge.completions,
+            "read_object",
+            return_value={"merge_record": {"job": {"job_id": "other-job", "status": "checking"}}},
+        ):
+            with self.assertRaises(merge.MergeCheckBusy):
+                merge.wait_merge_worker(self.ws, self.thread, "d1", "merge-job-1", poll_interval=0.01)
+
+        with patch.object(merge.completions, "read_object", return_value={}):
+            with self.assertRaises(merge.MergeCheckBusy):
+                merge.wait_merge_worker(self.ws, self.thread, "d1", "merge-job-1", poll_interval=0.01)
+
 
 if __name__ == "__main__":
     unittest.main()
