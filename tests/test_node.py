@@ -218,3 +218,95 @@ class NodeTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as output:
                 cli.main(["node", "prune", "--yes"])
             self.assertEqual(json.loads(output.getvalue())[0]["action"], "removed")
+
+    def test_unknown_pid_created_time_is_not_alive(self):
+        record = self.node.accept(task())
+        record.update(status="running", pid=99999, pid_started=None, started_at=node._now().isoformat())
+        self.node._write(record)
+        with patch.object(node.jobs, "pid_alive", return_value=True), \
+                patch.object(node.jobs, "pid_started", return_value=None):
+            self.assertEqual(node.pid_status(record), "unknown")
+            self.assertFalse(node._owner_alive(record))
+            self.node.serve(once=True, executor=pass_task)
+        self.assertEqual(self.node.get_task("job-1")["status"], "interrupted")
+
+    def test_local_executor_timeout_sets_timeout_status_and_recovery(self):
+        self.configure(
+            checks={"unit": [sys.executable, "-c", "import time; time.sleep(5)"]},
+            timeout_seconds=0.2,
+        )
+        self.node.accept(task())
+        self.node.serve(once=True)
+        record = self.node.get_task("job-1")
+        self.assertEqual(record["status"], "timeout")
+        self.assertIn("驗證逾時", record["error"])
+        self.assertTrue(record.get("recovery"))
+
+    def test_snapshot_executor_rejects_sha_project_and_trust_mismatches(self):
+        from agoralib import dispatchnode, trust
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        repo = base / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "--quiet"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+        (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "--quiet", "-m", "init"], cwd=repo, check=True)
+
+        snap = dispatchnode.create_snapshot(repo, base / "scratch", "snap-1")
+        bundle_bytes = snap.bundle_path.read_bytes()
+        trust_store = base / "trusted_workspaces.json"
+        trusted_ws = base / "node-ws"
+        trusted_ws.mkdir()
+        (trusted_ws / ".agora").mkdir()
+        (trusted_ws / ".agora" / "config.json").write_text("{}", encoding="utf-8")
+
+        checks = {"unit": [sys.executable, "-c", "print('snap-ok')"]}
+        executor = node.SnapshotExecutor(self.node, checks, trust_store_path=trust_store)
+
+        # 1. SHA mismatch
+        self.node.accept_snapshot(task("job-sha", project="Agora", sha="0" * 40), bundle_bytes)
+        self.node.serve(once=True, executor=executor)
+        rec = self.node.get_task("job-sha")
+        self.assertEqual(rec["status"], "rejected")
+        self.assertIn("SHA 不符", rec["error"])
+
+        # 2. node-project.json missing / mismatch
+        self.node.accept_snapshot(task("job-proj", project="Agora", sha=snap.commit_sha), bundle_bytes)
+        self.node.serve(once=True, executor=executor)
+        rec = self.node.get_task("job-proj")
+        self.assertEqual(rec["status"], "rejected")
+        self.assertIn("node-project.json 不符", rec["error"])
+
+        # Register node-project.json with matching workspace, but untrusted
+        self.node.project_config_path("Agora").parent.mkdir(parents=True, exist_ok=True)
+        self.node.project_config_path("Agora").write_text(
+            json.dumps({
+                "version": 1,
+                "project": "Agora",
+                "workspace": str(trusted_ws),
+                "repo_id": trust.repo_identity(repo),
+            }),
+            encoding="utf-8",
+        )
+
+        # 3. agora trust mismatch
+        self.node.accept_snapshot(task("job-trust", project="Agora", sha=snap.commit_sha), bundle_bytes)
+        self.node.serve(once=True, executor=executor)
+        rec = self.node.get_task("job-trust")
+        self.assertEqual(rec["status"], "rejected")
+        self.assertIn("agora trust 不符", rec["error"])
+
+        # 4. Grant trust -> passes
+        trust.grant(trusted_ws, store_path=trust_store)
+        self.node.accept_snapshot(task("job-ok", project="Agora", sha=snap.commit_sha), bundle_bytes)
+        self.node.serve(once=True, executor=executor)
+        rec = self.node.get_task("job-ok")
+        self.assertEqual(rec["status"], "passed")
+        self.assertEqual(rec["actual_sha"], snap.commit_sha)
+        self.assertTrue(rec["node_trust"]["trusted"])
+        self.assertTrue(rec["node_project"]["valid"])
