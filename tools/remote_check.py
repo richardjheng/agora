@@ -1,10 +1,12 @@
-"""Run Agora's full unittest check on a configured Windows SSH host."""
+"""Run Agora's unittest checks on a configured Windows SSH host."""
 
+import argparse
 import base64
 from contextlib import ExitStack, contextmanager
 import csv
 import datetime
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -28,6 +30,9 @@ LEASE_SECONDS = 30
 POLL_SECONDS = 0.25
 TASK_START_SECONDS = 20
 TASK_STOP_SECONDS = 5
+TARGET_LOCK_SECONDS = 60
+TARGET_READY_SECONDS = 100
+TARGET_UPLOAD_SECONDS = 60
 TASK_PREFIX = "agora-remote-check-"
 LOGIN_REQUIRED = "測試機需要 Richard 保持登入（螢幕可鎖定）"
 READY = b"AGORA_REMOTE_CHECK_READY"
@@ -185,20 +190,20 @@ def forward_output(source, destination, *, log=None, ready=None):
         destination.flush()
 
 
-def send_bundle(config, bundle, run_id):
+def send_bundle(config, bundle, run_id, *, timeout=300):
     path = (PureWindowsPath(config["root"]) / "runs" / run_id / "snapshot.bundle").as_posix()
     result = subprocess.run(
         ["scp", "-q", *SSH_OPTIONS, bundle.name, f"{config['host']}:/{path}"],
         cwd=bundle.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        timeout=300, **NO_WINDOW,
+        timeout=timeout, **NO_WINDOW,
     )
     if result.returncode:
         raise CheckError(f"scp transfer failed (exit {result.returncode})")
 
 
-def run_remote(config, bundle, run_id):
+def run_remote(config, bundle, run_id, ids=()):
     job = json.dumps({
-        "root": config["root"], "run_id": run_id,
+        "root": config["root"], "run_id": run_id, "ids": list(ids),
         "source": Path(__file__).read_text(encoding="utf-8"),
     }).encode("ascii")
     proc = subprocess.Popen(
@@ -230,6 +235,7 @@ def run_remote(config, bundle, run_id):
     reader = threading.Thread(target=relay, daemon=True)
     sender = threading.Thread(target=heartbeat, daemon=True)
     try:
+        deadline = time.monotonic() + TARGET_READY_SECONDS if ids else None
         send(job)
         reader.start()
         sender.start()
@@ -238,7 +244,9 @@ def run_remote(config, bundle, run_id):
                 raise CheckError(f"SSH or remote startup failed (exit {proc.returncode})")
             if output_errors:
                 raise CheckError(f"forwarding SSH output failed: {output_errors[0]}")
-        send_bundle(config, bundle, run_id)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise CheckError("timed out waiting for the test machine to accept the snapshot")
+        send_bundle(config, bundle, run_id, timeout=TARGET_UPLOAD_SECONDS if ids else 300)
         send(b"uploaded")
         while proc.poll() is None:
             if output_errors:
@@ -297,13 +305,14 @@ class ClientLease:
 
 
 @contextmanager
-def node_lock(root, lease):
+def node_lock(root, lease, *, timeout=None):
     import msvcrt
 
     # Keep this file in place. Windows releases its byte-range lock when the
     # owning handle closes, including when the supervisor process dies.
     with (root / "check.lock").open("a+b") as lock:
         waiting = False
+        deadline = time.monotonic() + timeout if timeout is not None else None
         while True:
             lease.check()
             lock.seek(0)
@@ -313,6 +322,8 @@ def node_lock(root, lease):
             except OSError as exc:
                 if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                     raise
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise CheckError(f"test machine busy: node lock still held after {timeout:g} seconds")
                 if not waiting:
                     print("Agora remote check: waiting for the node lock", flush=True)
                     waiting = True
@@ -467,6 +478,39 @@ def process_job(name=None):
         close(handle)
 
 
+def prepare_venv(run, checkout, env):
+    """Seed a private venv with a cached copy of Python's bundled pip."""
+    executable = Path(sys.executable).resolve()
+    identity = [str(executable), executable.stat().st_mtime_ns, sys.version]
+    digest = hashlib.sha256(json.dumps(identity).encode("utf-8"))
+    for name in ("pyproject.toml", "setup.cfg", "setup.py"):
+        manifest = checkout / name
+        if manifest.is_file():
+            digest.update(name.encode("ascii") + b"\0" + hashlib.sha256(manifest.read_bytes()).digest())
+    cache = run.parent.parent / "venv-seeds"
+    cache.mkdir(exist_ok=True)
+    seed = cache / digest.hexdigest()
+    hit = seed.is_dir()
+    if not hit:
+        # Publish only after ensurepip succeeds. A cancelled Job leaves its
+        # staging files inside the run, where the supervisor already cleans up.
+        staging = run / "venv-seed"
+        subprocess.run([sys.executable, "-m", "venv", str(staging)],
+                       cwd=checkout, env=env, check=True, **NO_WINDOW)
+        packages = staging / "Lib" / "site-packages"
+        try:
+            packages.rename(seed)
+        except FileExistsError:
+            if not seed.is_dir():
+                raise
+    venv = checkout / ".venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)],
+                   cwd=checkout, env=env, check=True, **NO_WINDOW)
+    shutil.copytree(seed, venv / "Lib" / "site-packages", dirs_exist_ok=True)
+    print(f"Agora remote check: venv seed cache {'hit' if hit else 'miss'}", flush=True)
+    return venv / "Scripts" / "python.exe"
+
+
 def remote_worker(run):
     # No commands or descendants can be started before the job is assigned.
     if sys.stdin.buffer.read(1) != b"\x01":
@@ -481,7 +525,6 @@ def remote_worker(run):
     checkout = run / "checkout"
     checkout.mkdir()
     ref = f"refs/agora-remote-check/{run.name}"
-    python = checkout / ".venv" / "Scripts" / "python.exe"
     step = "initializing remote Git repository"
     try:
         for key, value in (("user.name", "Agora Remote Check"),
@@ -494,17 +537,20 @@ def remote_worker(run):
         git(["fetch", "--quiet", str(run / "snapshot.bundle"), ref], checkout, env)
         git(["switch", "--quiet", "--detach", "FETCH_HEAD"], checkout, env)
         step = "creating the remote virtual environment"
-        if not python.is_file():
-            subprocess.run([sys.executable, "-m", "venv", ".venv"],
-                           cwd=checkout, env=env, check=True, **NO_WINDOW)
+        python = prepare_venv(run, checkout, env)
         env.update(VIRTUAL_ENV=str(python.parent.parent),
                    PATH=str(python.parent) + os.pathsep + env.get("PATH", ""))
         step = "installing the remote editable package"
         subprocess.run([str(python), "-m", "pip", "install", "-e", "."],
                        cwd=checkout, env=env, check=True, **NO_WINDOW)
         step = "running remote unittest"
-        code = subprocess.run([str(python), *DISCOVER], cwd=checkout, env=env,
+        ids = json.loads((run / "ids.json").read_text(encoding="utf-8"))
+        args = ("tools/run_unittest.py", "--", *ids) if ids else DISCOVER
+        started = time.monotonic()
+        code = subprocess.run([str(python), *args], cwd=checkout, env=env,
                               stdin=subprocess.DEVNULL, **NO_WINDOW).returncode
+        if ids:
+            print(f"Agora remote check: unittest process {time.monotonic() - started:.2f}s", flush=True)
         if code in TEST_CODES.values():
             return 64 + code
         raise CheckError(f"unittest exited abnormally ({code})")
@@ -797,8 +843,11 @@ def remote_main(job):
     try:
         if not re.fullmatch(r"[0-9a-f]{32}", run_id):
             raise CheckError("invalid remote run ID")
+        ids = job.get("ids", [])
+        if not isinstance(ids, list) or any(not valid_test_name(name) for name in ids):
+            raise CheckError("invalid unittest module or test ID")
         root.mkdir(parents=True, exist_ok=True)
-        with node_lock(root, lease):
+        with node_lock(root, lease, timeout=TARGET_LOCK_SECONDS if ids else None):
             runs = root / "runs"
             logs = root / "logs"
             runs.mkdir(exist_ok=True)
@@ -817,6 +866,7 @@ def remote_main(job):
             remove_current = True
             try:
                 (run / "runner.py").write_text(job["source"], encoding="utf-8")
+                (run / "ids.json").write_text(json.dumps(ids), encoding="utf-8")
                 print(READY.decode("ascii"), flush=True)
                 while not lease.uploaded.wait(0.25):
                     lease.check()
@@ -850,18 +900,30 @@ def remote_main(job):
         return INFRA_FAILURE
 
 
-def main(config_path=None):
+def valid_test_name(name):
+    return isinstance(name, str) and all(part.isidentifier() for part in name.split("."))
+
+
+def main(config_path=None, *, ids=()):
     try:
+        started = time.monotonic()
+        if any(not valid_test_name(name) for name in ids):
+            raise CheckError("expected dotted unittest module names or test IDs")
         if config_path is None:
             config_path = Path.home() / ".agora" / "remote-check.json"
         config = load_config(config_path)
         if config is None:
+            if ids:
+                raise CheckError("targeted unittest requires ~/.agora/remote-check.json")
             print("Agora remote check: no remote-check.json; running unittest locally", flush=True)
             return subprocess.run([sys.executable, *DISCOVER], **NO_WINDOW).returncode
         run_id = uuid.uuid4().hex
         with tempfile.TemporaryDirectory(prefix="agora-remote-check-") as directory:
             bundle = create_bundle(Path.cwd(), Path(directory), run_id)
-            return run_remote(config, bundle, run_id)
+            code = run_remote(config, bundle, run_id, ids)
+        if ids:
+            print(f"Agora remote check: end-to-end {time.monotonic() - started:.2f}s", flush=True)
+        return code
     except (CheckError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"Agora remote check infrastructure error: {exc}", file=sys.stderr, flush=True)
         return INFRA_FAILURE
@@ -873,4 +935,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--interactive"]:
         launch_worker(Path(__file__).resolve().parent)
         sys.exit(0)
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ids", nargs="+", default=(), metavar="ID",
+                        help="run only the given unittest module names or test IDs")
+    sys.exit(main(ids=parser.parse_args().ids))
