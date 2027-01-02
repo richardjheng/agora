@@ -4,6 +4,7 @@ import base64
 import binascii
 import errno
 import getpass
+import sys
 import hashlib
 import json
 import os
@@ -605,11 +606,12 @@ def register_cli(subparsers):
     policy.add_argument("--types", nargs="*", choices=TYPES)
     policy.add_argument("--networks", nargs="*", choices=NETWORKS)
     policy.add_argument("--clear", action="store_true")
-    disp = commands.add_parser("dispatch", help="發布快照並派工至個人節點 (resident)")
+    disp = commands.add_parser("dispatch", help="發布快照並派工至 SSH 節點")
     disp.add_argument("id")
     disp.add_argument("--project", required=True)
     disp.add_argument("--checks", nargs="+", required=True)
     disp.add_argument("--task-id")
+    disp.add_argument("--token-stdin", action="store_true", help="輸入公司端一次性權杖，互動輸入時不回顯")
     disp.add_argument("--path")
     disp.add_argument("--workspace")
     disp.add_argument("--wait", action="store_true")
@@ -626,6 +628,8 @@ def register_cli(subparsers):
     tfetch.add_argument("--path")
     tfetch.add_argument("--sha")
     tfetch.add_argument("--no-ack", action="store_true")
+    audit = commands.add_parser("check-company-lan", help="測試公司網段代表性 TCP 端點")
+    audit.add_argument("--endpoint", required=True, action="append", help="IPv4:port 或 [IPv6]:port，可重複指定")
 
 
 def _required(value, label):
@@ -677,6 +681,10 @@ def _test_node(node, args):
 
 def _dispatch(registry, args):
     action = args.nodes_action
+    if action == "check-company-lan":
+        from agoralib.manualnode import probe_endpoints
+
+        return probe_endpoints(args.endpoint)
     if action == "history":
         return registry.history()
     if action == "add":
@@ -700,9 +708,17 @@ def _dispatch(registry, args):
 
         if action == "dispatch":
             workspace = Path(args.workspace) if args.workspace else Path.cwd()
+            token = None
+            if args.token_stdin:
+                if not args.task_id:
+                    raise ValueError("使用一次性權杖時須指定公司端核准的 --task-id")
+                token = (getpass.getpass("一次性權杖：") if sys.stdin.isatty()
+                         else sys.stdin.readline()).strip()
+                if not token:
+                    raise ValueError("未收到一次性權杖")
             submitted = dispatchnode.submit_dispatch(
                 workspace, args.project, args.id, args.checks,
-                task_id=args.task_id, path_id=args.path, registry=registry,
+                task_id=args.task_id, path_id=args.path, registry=registry, token=token,
             )
             if args.wait:
                 return dispatchnode.wait_and_fetch(

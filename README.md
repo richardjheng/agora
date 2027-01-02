@@ -881,7 +881,7 @@ agora nodes history
 - `add` 可重複傳入 `--path-json`，`set` 每次可用它新增或替換一條路徑，例如 `{"id":"relay","type":"relay-repo","priority":200}`。SSH 路徑再填 `network`、`host`、`user`、`port`、`identity_files` 和 `fingerprint`。指紋格式為 OpenSSH 的 `SHA256:…`。手動登錄的 SSH 路徑預設標記為未驗證。
 - `route` 只判斷指定節點，輸出設定版本、候選路徑及每條排除路徑的原因。候選依 `priority` 由小到大排列，同分依路徑 ID 排列。沒有合規路徑時以結束碼 1 回報拒絕。用 `policy <專案> --clear` 清除專案限制。中繼路徑可登錄並套用規則，實際傳輸屬於後續批次。
 - `test` 預設探活一次。若同節點有多條已啟用的 SSH 路徑，請用 `--path` 選擇一條。用 `--attempts 2` 或 `3` 可在逾時或連線被拒時僅重試同一路徑。診斷輸出 JSON，失敗時傳回非零結束碼並標明發生步驟。
-- **個人節點派工（D2b，僅支援 `mode: resident` 與 `ssh` 路徑）**：
+- **個人節點派工（D2b，`mode: resident`）**：
   ```text
   agora nodes dispatch <節點id> --project <專案> --checks unit [--wait] [--wait-timeout 300]
   agora nodes task-status <節點id> <任務id>
@@ -890,6 +890,32 @@ agora nodes history
   - **驗證前發佈**：打包派工當下的工作樹快照（含未追蹤、非忽略檔，排除 `.venv`、`venv`、`.agora`）並計算 SHA，經 D2a 路由守門選出最高優先序的 `ssh` 路徑送出。路由拒絕或 SSH 連線失敗時明確報錯，不自動改派至其他節點或路徑。
   - **斷線重送去重與派工紀錄**：派工紀錄存於 `~/.agora/node-dispatches/`（可用 `AGORA_NODE_DISPATCHES_HOME` 覆寫），記錄 D2a 設定版本號、路徑 ID、SHA 與節點回報的 `node-project.json`／`agora trust` 狀態（絕不記錄金鑰內容或權杖）。送出後若 SSH 回覆遺失，以同一任務 ID 與內容重送時會取回原受理紀錄，不重複執行。
   - **取回核對與逾時**：`fetch` 取回 unittest 輸出與結束碼時會核對同一 SHA。遠端執行逾時（節點 `config.json` 的 `timeout_seconds`）會記錄為 `timeout` 並附恢復說明；等待逾時則回傳恢復查詢指令，保留遠端任務繼續執行。
+
+### 公司電腦手動受理（D2c，Windows LAN）
+
+沿用 dual-pc-dev 的 `ssh company` 直接連線與既有主機金鑰。公司端本機在節點的 `config.json` 設定 `"mode": "manual"` 與核准的 `checks`，執行 `agora node register-project <專案> --workspace <可信專案路徑>`，並在該專案路徑核准 `agora trust`。使用獨立的驗證工作區，dual-pc-dev 的 `D:\testbench` 收發與交接流程可照常使用。
+
+由公司端人員在 Windows 本機互動主控台為指定任務執行下列兩個指令。受理期限預設 600 秒，可指定 1 到 3600 秒。第一個指令只在當次主控台顯示權杖，請私下交給該任務的送件者。第二個指令啟動無視窗 worker，等候該任務，執行一次後結束。SSH 斷線時 worker 繼續執行，未入列的任務到期後 worker 退出。
+
+```text
+agora node accept --once --project Agora --task-id company-001 --ttl 600
+agora node serve --once --task-id company-001
+```
+
+個人端先匯入既有別名並驗證指紋，再派工。互動輸入權杖時會隱藏回顯，權杖只經 SSH stdin 傳送。Agora 在公司端只存雜湊，派工紀錄不含權杖。
+
+```text
+agora nodes import-ssh company --id company --name Company --platform windows --mode manual --network lan
+agora nodes dispatch company --project Agora --checks unit --task-id company-001 --token-stdin
+agora nodes task-status company company-001
+agora nodes fetch company company-001
+```
+
+派工落盤即核銷。同一送件者在相同工作樹以相同節點、專案、檢查、任務 ID 與內容重送，會取得原紀錄，可省略 `--token-stdin`。尚未受理的任務須提供有效權杖。逾時僅重試原 LAN SSH 路徑一次，若仍逾時會提示「可能受公司 VPN 阻擋本地網路」。
+
+本機互動主控台是 CLI 層級的限制。Agora 會拒絕在 SSH 或網路登入階段開啟受理。既有具管理員權限的 SSH 殼層屬於信任範圍，持有人技術上仍可繞過這項限制。真正的權限隔離須由 MIS 核准獨立收件帳號或入口，另案處理。
+
+實機前由公司端人員或 MIS 查核 sshd 監聽範圍、防火牆、路由、IPv4／IPv6 forwarding、橋接與 ICS。在公司端執行 `agora node audit-lan --ssh-port 22`，輸出監聽的 IP 版本與位址類別，以及轉送、橋接與 ICS 計數。個人端以自訂清單執行 `agora nodes check-company-lan --endpoint <IPv4:埠> --endpoint <[IPv6]:埠>`。TCP 逾時代表該次未連通，連線成功或結果不確定須由 MIS 查核。這兩項檢查只讀取狀態或嘗試 TCP 連線。
 
 ## 本機驗證節點
 
